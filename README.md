@@ -208,25 +208,52 @@ The Docker image includes MCP. For a Python installation, install
 to your existing `mira serve` command, or set `MIRA_MCP=read-only`. The endpoint
 is disabled by default. It runs at `/mcp` on the dashboard port.
 
-Send the value of a valid dashboard `mira_session` cookie as a bearer token.
-The HTTP endpoint ignores browser cookies. When the session expires or you log
-out, supply a fresh token. Reverse proxies should forward the original Host,
-scheme and Authorization header. Browser clients must use the same origin.
+For a gateway, open the dashboard account menu → **MCP API keys**
+(`/account/mcp-keys`). Name the key, choose its expiration and confirm your
+current password. Copy it once into the gateway's secret store. Mira stores only
+a hash. Send the key as `Authorization: Bearer <key>` on every request to `/mcp`.
 
-For Codex, export the token as `MIRA_SESSION` in the client environment and add
-this to your user configuration, adjusting the URL for your deployment.
+Keys default to **read-only** and **never expire**. Logging out or changing a
+password does not rotate them. Use the same page to revoke a key. Deleting the
+owner removes their keys. Keys inherit the owner's current permissions, so use
+an admin account for global settings. Only admins can issue
+read-write keys, and those keys can change data only in server read-write mode.
+
+For standalone agentgateway, supply the raw key in its `MIRA_API_KEY` environment
+variable. Add this target under `mcp.targets` and adjust the backend URL.
+Protect the gateway itself since its clients share the key's privileges.
+
+```yaml
+mcp:
+  targets:
+    - name: mira
+      mcp:
+        host: https://mira.example.com/mcp
+      policies:
+        backendAuth:
+          key: "$MIRA_API_KEY"
+```
+
+For Codex, export the key as `MIRA_API_KEY` in the client environment and add
+this to your user configuration.
 
 ```toml
 [mcp_servers.mira]
 url = "https://mira.example.com/mcp"
-bearer_token_env_var = "MIRA_SESSION"
+bearer_token_env_var = "MIRA_API_KEY"
 ```
+
+The value of a valid dashboard `mira_session` cookie still works as a short-lived
+bearer token. The endpoint ignores browser cookies. Reverse proxies should
+forward the original Host, scheme and Authorization header. Browser clients
+must use the same origin.
 
 ### Local stdio
 
 Install `pip install -e ".[mcp]"` on the agent's machine. The `mira mcp` command
 calls the dashboard API directly and works when the HTTP MCP endpoint is off.
-Set `MIRA_SESSION` as above, or supply `MIRA_USERNAME` and `MIRA_PASSWORD` to
+MCP API keys are scoped to HTTP `/mcp`. For stdio, set `MIRA_SESSION` to the
+`mira_session` cookie value, or supply `MIRA_USERNAME` and `MIRA_PASSWORD` to
 log in at startup and log out on shutdown. For Codex, use this configuration
 instead of the HTTP entry, adjusting the URL and executable path.
 

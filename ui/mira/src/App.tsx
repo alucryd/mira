@@ -21,6 +21,7 @@ import { ReposPage } from "@/pages/repos"
 import { SettingsPage } from "@/pages/settings"
 import { SetupPage } from "@/pages/setup"
 import { RulesPage } from "@/pages/rules"
+import { McpKeysPage } from "@/pages/mcp-keys"
 import { ChangePasswordPage } from "@/pages/change-password"
 import { ResetUserPasswordPage } from "@/pages/reset-user-password"
 import { UserFormPage } from "@/pages/user-form"
@@ -210,7 +211,10 @@ export function App() {
           <Route path="repos" element={<ReposPage />} />
           <Route path="repos/*" element={<RepoDetailPage />} />
           <Route path="contributors" element={<ContributorsPage />} />
-          <Route path="contributors/:login" element={<ContributorDetailPage />} />
+          <Route
+            path="contributors/:login"
+            element={<ContributorDetailPage />}
+          />
           <Route path="packages" element={<PackagesPage />} />
           <Route path="relationships" element={<RelationshipsPage />} />
           <Route path="rules" element={<RulesPage />} />
@@ -224,6 +228,7 @@ export function App() {
             path="users/:id/password"
             element={<ResetUserPasswordPage />}
           />
+          <Route path="account/mcp-keys" element={<McpKeysPage />} />
           <Route path="account/password" element={<ChangePasswordPage />} />
           <Route
             path="settings"

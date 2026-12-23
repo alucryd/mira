@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Literal
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, SecretStr
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from mira.dashboard.db import AppDatabase
@@ -33,6 +34,13 @@ class UserResponse(BaseModel):
     is_admin: bool
     theme: str = "dark"
     last_login_at: float = 0
+
+
+class CreateMCPKey(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    access: Literal["read-only", "read-write"] = "read-only"
+    expires_in_days: int | None = Field(default=None, gt=0, le=3650, strict=True)
+    current_password: SecretStr
 
 
 class SetThemeRequest(BaseModel):
@@ -116,6 +124,30 @@ def create_auth_router(db: AppDatabase) -> APIRouter:
             )
         db.set_user_theme(user.id, body.theme)
         return {"ok": True, "theme": body.theme}
+
+    @router.get("/mcp-keys")
+    def list_mcp_keys(request: Request) -> list[dict]:
+        return db.list_mcp_keys(request.state.user.id)
+
+    @router.post("/mcp-keys", status_code=201)
+    def create_mcp_key(body: CreateMCPKey, request: Request, response: Response) -> dict:
+        user = request.state.user
+        if not body.name.strip():
+            raise HTTPException(400, "A key name is required")
+        if body.access == "read-write" and not user.is_admin:
+            raise HTTPException(403, "Admin access required")
+        if db.authenticate(user.username, body.current_password.get_secret_value()) is None:
+            raise HTTPException(403, "Current password is incorrect")
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "key": db.create_mcp_key(user.id, body.name.strip(), body.access, body.expires_in_days)
+        }
+
+    @router.delete("/mcp-keys/{key_id}")
+    def revoke_mcp_key(key_id: str, request: Request) -> dict:
+        if not db.revoke_mcp_key(request.state.user.id, key_id):
+            raise HTTPException(404, "Key not found")
+        return {"ok": True}
 
     @router.post("/change-password")
     def change_password(body: ChangePasswordRequest, request: Request) -> dict:
@@ -211,6 +243,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
         # Non-API paths (frontend assets) don't need auth
         if not request.url.path.startswith("/api/"):
+            return await call_next(request)
+
+        # Set only by the in-process MCP transport, never by HTTP headers.
+        mcp_user = request.scope.get("mira.mcp_user")
+        if mcp_user is not None:
+            request.state.user = mcp_user
             return await call_next(request)
 
         token = request.cookies.get(SESSION_COOKIE)
