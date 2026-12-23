@@ -248,6 +248,7 @@ flag any that conflict with our current review settings.”
 | --- | --- |
 | `list_learnings`, `get_learning` | Pending by default. Filter by approval status and inspect a rule by owner, repo and ID. |
 | `list_repositories`, `list_reviews` | Indexing status and recent review outcomes, finding counts and token usage. |
+| `list_review_logs` | Review failures, delivery status and per-chunk diagnostics (admin). |
 | `get_settings`, `get_models` | Global filters and review overrides (admin), model choices and defaults. |
 
 To enable changes, set `MIRA_MCP=read-write` or `mira serve --mcp read-write`
@@ -263,6 +264,27 @@ dashboard admin. Review proposed changes before approving tool calls.
   full overrides in one request.
 - `set_models` replaces **all** model settings and marks setup complete. Inspect
   `get_models` first. Use empty model IDs and a null temperature to inherit defaults.
+
+### Diagnosing structured output failures
+
+Update the Mira server and, if using stdio, the local MCP installation. Ask your agent to run
+`list_review_logs` with `{"owner":"acme","repo":"web","pr_number":42}`. Omit
+`pr_number` to search the latest 200 repository reviews. The tool returns the
+10 latest failures by default (up to 50). Use `failures_only: false` to compare
+with successful runs. No write permission is needed.
+
+For example, `["hop_cap", "submit_1:missing_tool_call", "submit_2:output_token_limit"]`
+means that the investigation reached the hop limit. The first forced submission
+lacked the required tool call and the corrective retry ran out of output tokens.
+`auto_choice` indicates the provider used automatic tool selection after rejecting
+forced choice. `hop_failed:http_429` indicates rate limiting during investigation.
+
+New review events store the review model, configured fallback, API style, chunk
+counts and up to 20 failures with up to 8 paths each. Older reviews may have
+coverage and delivery status only. A null diagnostics field means those details
+are unavailable. The tool reads persisted review events, so it cannot show
+crashes before an event was written. It excludes process logs, prompts, model
+response bodies and exception messages.
 
 ## Configuration
 
