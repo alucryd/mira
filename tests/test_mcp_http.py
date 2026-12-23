@@ -77,6 +77,20 @@ async def test_http_session_and_origin(db):
         assert (await http.post("/mcp", headers=headers)).status_code == 401
 
 
+async def test_http_review_logs_require_admin_even_in_read_only_mode(db):
+    app = create_app(mcp_mode="read-only")
+    viewer = db.create_session(db.create_user("viewer", "password").id)
+    admin = db.create_session(db.authenticate("admin", "admin").id)
+    args = {"owner": "acme", "repo": "web"}
+    async with app.router.lifespan_context(app):
+        async with connect(app, viewer) as session:
+            result = await session.call_tool("list_review_logs", args)
+            assert result.isError and "403" in result.content[0].text
+        async with connect(app, admin) as session:
+            result = await session.call_tool("list_review_logs", args)
+            assert result.structuredContent["result"] == []
+
+
 async def test_http_users_keep_their_own_permissions(db):
     app = create_app(mcp_mode="read-write")
     viewer = db.create_session(db.create_user("viewer", "password").id)
