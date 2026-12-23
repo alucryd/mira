@@ -95,6 +95,24 @@ def create_server(
         )
 
     @server.tool(annotations=_READ)
+    async def list_review_logs(
+        owner: str,
+        repo: str,
+        pr_number: PositiveInt | None = None,
+        failures_only: bool = True,
+        limit: Annotated[int, Field(ge=1, le=50)] = 10,
+    ) -> list[dict[str, Any]]:
+        """Diagnose failed or incomplete reviews and delivery issues (admin). Search the latest
+        200 runs or one PR's history. Set failures_only=false to compare successes. Diagnostics
+        show each failed chunk's path, hops and ordered submit attempts. Null means unavailable."""
+        params = {"failures_only": failures_only, "limit": limit}
+        if pr_number is not None:
+            params["pr_number"] = pr_number
+        return await request(
+            "GET", f"/api/repos/{_repo_path(owner, repo)}/review-logs", params=params
+        )
+
+    @server.tool(annotations=_READ)
     async def list_learnings(
         status: Literal["pending", "approved", "rejected", "all"] = "pending",
         limit: Annotated[int, Field(ge=1, le=2000)] = 50,

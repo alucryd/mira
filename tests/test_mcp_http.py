@@ -97,3 +97,17 @@ async def test_http_users_keep_their_own_permissions(db):
         assert denied.isError and "403" in denied.content[0].text
         assert not allowed.isError
         assert db.get_global_review_overrides() == {"filter": {"max_comments": 7}}
+
+
+async def test_http_review_logs_require_admin_even_in_read_only_mode(db):
+    app = create_app(mcp_mode="read-only")
+    viewer = db.create_session(db.create_user("viewer", "password").id)
+    admin = db.create_session(db.authenticate("admin", "admin").id)
+    args = {"owner": "acme", "repo": "web"}
+    async with app.router.lifespan_context(app):
+        async with connect(app, viewer) as session:
+            result = await session.call_tool("list_review_logs", args)
+            assert result.isError and "403" in result.content[0].text
+        async with connect(app, admin) as session:
+            result = await session.call_tool("list_review_logs", args)
+            assert result.structuredContent["result"] == []

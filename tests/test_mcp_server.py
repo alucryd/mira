@@ -9,9 +9,13 @@ from click.testing import CliRunner
 from fastapi import FastAPI
 
 from mira.cli import main
+from mira.config import LLMConfig
 from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.index.store import IndexStore
+from mira.models import ChunkFailure, ReviewResult
+from mira.review_logs import stored_outcome
+from mira.review_outcome import DeliveryStatus, ReviewOutcome
 
 pytest.importorskip("mcp")
 from mcp import ClientSession, StdioServerParameters
@@ -47,6 +51,7 @@ async def test_read_only_default(dashboard):
         assert {t.name for t in tools} == {
             "list_repositories",
             "list_reviews",
+            "list_review_logs",
             "list_learnings",
             "get_learning",
             "get_settings",
@@ -130,6 +135,8 @@ async def test_dashboard_permissions_apply(dashboard):
         result = await session.call_tool("update_settings", args)
         assert result.isError and "403" in result.content[0].text
         assert db.get_global_review_overrides() == {}
+        denied = await session.call_tool("list_review_logs", {"owner": "acme", "repo": "web"})
+        assert denied.isError and "403" in denied.content[0].text
         dashboard.cookies.clear()
         result = await session.call_tool("list_repositories")
         assert result.isError and "401" in result.content[0].text
@@ -182,3 +189,59 @@ def test_cli_password_session_lifetime(monkeypatch):
         result = CliRunner().invoke(main, ["mcp"])
     assert result.exit_code == 0
     assert paths == ["/api/auth/login", "/api/auth/logout"]
+
+
+async def test_review_logs_filter_and_protect_private_data(dashboard):
+    store = IndexStore.open("acme", "web")
+    outcome = ReviewOutcome(0, 0, 0, 0, 0, DeliveryStatus.NOT_ATTEMPTED, "failed")
+    result = ReviewResult(
+        total_chunks=1,
+        failed_chunks=[
+            ChunkFailure(
+                chunk_index=0,
+                paths=["a.py"],
+                reason="structured output failed",
+                hops=3,
+                diagnostics=[
+                    "hop_cap",
+                    "submit_1:missing_tool_call",
+                    "submit_2:output_token_limit",
+                ],
+                excerpt="SECRET response",
+            )
+        ],
+        audit=[{"prompt": "SECRET prompt"}],
+    )
+    raw = stored_outcome(outcome, result, LLMConfig(model="local"))
+    assert "SECRET" not in raw
+    assert ReviewOutcome.from_json(raw) == outcome
+    try:
+        for i, data in enumerate(
+            (
+                raw,
+                outcome.to_json(),
+                "",
+                ReviewOutcome(0, 0, 0, 0, 0, DeliveryStatus.COMPLETE, "complete").to_json(),
+            ),
+            start=1,
+        ):
+            store.record_review(i, "PR", "", 0, 0, 0, created_at=i, outcome_json=data)
+    finally:
+        store.close()
+    args = {"owner": "acme", "repo": "web"}
+    async with connect(create_server(dashboard)) as session:
+        logs = await session.call_tool("list_review_logs", args)
+        assert not logs.isError, logs.content
+        old, new = logs.structuredContent["result"]
+        assert old["pr_number"] == 2 and old["diagnostics"] is None
+        failure = new["diagnostics"]["failures"][0]
+        assert failure["diagnostics"][-1] == "submit_2:output_token_limit"
+        assert failure["chunk"] == 1 and failure["paths"] == ["a.py"]
+        specific = await session.call_tool("list_review_logs", args | {"pr_number": 1})
+        assert specific.structuredContent["result"] == [new]
+        all_runs = await session.call_tool(
+            "list_review_logs", args | {"failures_only": False, "limit": 2}
+        )
+        assert [e["pr_number"] for e in all_runs.structuredContent["result"]] == [4, 3]
+        public = await session.call_tool("list_reviews", args)
+        assert "diagnostics" not in str(public.structuredContent)
