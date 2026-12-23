@@ -7,6 +7,7 @@ import {
   Database,
   GitFork,
   KeyRound,
+  KeySquare,
   LayoutDashboard,
   LogOut,
   Moon,
@@ -378,6 +379,12 @@ function UserMenu() {
           >
             {isDark ? <Sun /> : <Moon />}
             {isDark ? "Light mode" : "Dark mode"}
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            onClick={() => navigate("/account/mcp-keys")}
+            className="gap-2 py-1 text-xs [&_svg]:size-3.5"
+          >
+            <KeySquare /> MCP API keys
           </DropdownMenuItem>
           <DropdownMenuItem
             onClick={() => navigate("/account/password")}

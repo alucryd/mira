@@ -97,3 +97,87 @@ async def test_http_users_keep_their_own_permissions(db):
         assert denied.isError and "403" in denied.content[0].text
         assert not allowed.isError
         assert db.get_global_review_overrides() == {"filter": {"max_comments": 7}}
+
+
+async def test_key_survives_login_expiry_but_cannot_manage_dashboard(db, monkeypatch):
+    app = create_app(mcp_mode="read-write")
+    async with app.router.lifespan_context(app), client(app) as http:
+        path = "/api/auth/mcp-keys"
+        login = {"username": "admin", "password": "admin"}
+        assert (await http.get(path)).status_code == 401
+        await http.post("/api/auth/login", json=login)
+        body = {"name": "agentgateway", "current_password": "wrong"}
+        assert (await http.post(path, json=body)).status_code == 403
+        body["current_password"] = "admin"
+        created = await http.post(path, json=body)
+        assert created.status_code == 201 and created.headers["cache-control"] == "no-store"
+        key = created.json()["key"]
+        assert key.startswith("mira_mcp_")
+        listed = await http.get(path)
+        assert key not in listed.text and "token_hash" not in listed.text
+        [entry] = listed.json()
+        assert entry["name"] == "agentgateway" and entry["access"] == "read-only"
+        assert entry["expires_at"] is None
+        await http.post("/api/auth/logout")
+        async with client(app, key) as gateway:
+            assert (await gateway.get(path)).status_code == 401
+            gateway.cookies.set("mira_session", key)
+            assert (await gateway.get("/api/admin/settings")).status_code == 401
+        with monkeypatch.context() as clock:
+            clock.setattr("mira.dashboard.db.time.time", lambda: entry["created_at"] + 86400 * 30)
+            async with connect(app, key) as session:
+                assert all(t.annotations.readOnlyHint for t in (await session.list_tools()).tools)
+                assert not (await session.call_tool("get_settings")).isError
+                args = {"section": "filter", "changes": {"max_comments": 4}}
+                assert (await session.call_tool("update_settings", args)).isError
+        assert db.get_global_review_overrides() == {}
+        await http.post("/api/auth/login", json=login)
+        assert (await http.delete(f"{path}/{entry['id']}")).is_success
+        assert (await http.get(path)).json() == []
+        async with client(app, key) as gateway:
+            assert (await gateway.post("/mcp")).status_code == 401
+
+
+async def test_keys_are_owner_scoped_and_server_mode_caps_writes(db):
+    app = create_app(mcp_mode="read-write")
+    viewer = db.create_user("viewer", "password")
+    owner = db.authenticate("admin", "admin")
+    async with app.router.lifespan_context(app), client(app) as http:
+        path = "/api/auth/mcp-keys"
+        http.cookies.set("mira_session", db.create_session(owner.id))
+        body = {"name": "gateway", "access": "read-write", "current_password": "admin"}
+        for bad in [{"name": " "}, {"expires_in_days": 0}, {"access": "owner"}]:
+            assert (await http.post(path, json=body | bad)).status_code in (400, 422)
+        key = (await http.post(path, json=body)).json()["key"]
+        [entry] = (await http.get(path)).json()
+        http.cookies.set("mira_session", db.create_session(viewer.id))
+        assert (await http.get(path)).json() == []
+        assert (await http.delete(f"{path}/{entry['id']}")).status_code == 404
+        body["current_password"] = "password"
+        assert (await http.post(path, json=body)).status_code == 403
+        viewer_key = (await http.post(path, json=body | {"access": "read-only"})).json()["key"]
+        async with connect(app, viewer_key) as session:
+            assert (await session.call_tool("get_settings")).isError
+        db.delete_user(viewer.id)
+        assert db.validate_mcp_key(viewer_key) is None
+        async with connect(app, key) as session:
+            args = {"section": "filter", "changes": {"max_comments": 3}}
+            assert not (await session.call_tool("update_settings", args)).isError
+        assert db.get_global_review_overrides() == {"filter": {"max_comments": 3}}
+    app = create_app(mcp_mode="read-only")
+    async with app.router.lifespan_context(app), connect(app, key) as session:
+        assert all(t.annotations.readOnlyHint for t in (await session.list_tools()).tools)
+        assert (await session.call_tool("update_settings", args)).isError
+
+
+def test_key_hash_persistence_and_expiry(db, monkeypatch):
+    user = db.authenticate("admin", "admin")
+    key = db.create_mcp_key(user.id, "short-lived", "read-only", 1)
+    assert db._sqlite_conn.execute("SELECT token_hash FROM mcp_api_keys").fetchone()[0] != key
+    reopened = AppDatabase(url="", admin_password="admin")
+    assert reopened.validate_mcp_key(key)[0].id == user.id
+    assert reopened.validate_mcp_key(key + "x") is None
+    [entry] = reopened.list_mcp_keys(user.id)
+    assert entry["expires_at"] == entry["created_at"] + 86400
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: entry["expires_at"])
+    assert reopened.validate_mcp_key(key) is None

@@ -397,6 +397,23 @@ CREATE TABLE IF NOT EXISTS pr_reviewers (
 );
 """
 
+# MCP credentials have a separate lifetime and cannot authenticate dashboard sessions.
+_MCP_KEY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS mcp_api_keys (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT UNIQUE NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    access TEXT NOT NULL CHECK (access IN ('read-only', 'read-write')),
+    created_at DOUBLE PRECISION NOT NULL,
+    expires_at DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS mcp_api_keys_owner ON mcp_api_keys(user_id);
+"""
+_SQLITE_SCHEMA += _MCP_KEY_SCHEMA
+_PG_SCHEMA += _MCP_KEY_SCHEMA
+
+MCP_KEY_PREFIX = "mira_mcp_"
 SESSION_DURATION = 86400 * 7  # 7 days
 WEBHOOK_SKIP_LIMIT = 500
 WEBHOOK_SKIP_MAX_DELAY = 86400
@@ -958,6 +975,72 @@ class AppDatabase:
             if row:
                 return User(id=row[0], username=row[1], is_admin=bool(row[2]), theme=row[3])
             return None
+
+    def _mcp_key_query(self, sql: str, params: tuple) -> list[tuple]:
+        """Run an MCP key query. Mutations return the affected key ID."""
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            rows = self._sqlite_conn.execute(sql, params).fetchall()
+            if not sql.startswith("SELECT"):
+                self._sqlite_conn.commit()
+            return rows
+        with self._pg_cursor() as cur:
+            cur.execute(sql.replace("?", "%s"), params)
+            return cur.fetchall()
+
+    def create_mcp_key(
+        self, user_id: int, name: str, access: str, expires_in_days: int | None
+    ) -> str:
+        token = MCP_KEY_PREFIX + secrets.token_urlsafe(32)
+        now = time.time()
+        expires = now + expires_in_days * 86400 if expires_in_days is not None else None
+        self._mcp_key_query(
+            "INSERT INTO mcp_api_keys (id, token_hash, user_id, name, access, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (
+                secrets.token_hex(12),
+                hashlib.sha256(token.encode()).hexdigest(),
+                user_id,
+                name,
+                access,
+                now,
+                expires,
+            ),
+        )
+        return token
+
+    def list_mcp_keys(self, user_id: int) -> list[dict]:
+        rows = self._mcp_key_query(
+            "SELECT id, name, access, created_at, expires_at FROM mcp_api_keys "
+            "WHERE user_id = ? ORDER BY created_at DESC",
+            (user_id,),
+        )
+        return [
+            {"id": r[0], "name": r[1], "access": r[2], "created_at": r[3], "expires_at": r[4]}
+            for r in rows
+        ]
+
+    def revoke_mcp_key(self, user_id: int, key_id: str) -> bool:
+        return bool(
+            self._mcp_key_query(
+                "DELETE FROM mcp_api_keys WHERE user_id = ? AND id = ? RETURNING id",
+                (user_id, key_id),
+            )
+        )
+
+    def validate_mcp_key(self, token: str) -> tuple[User, bool] | None:
+        # Resolve current permissions on every request, including after a role change.
+        rows = self._mcp_key_query(
+            "SELECT u.id, u.username, u.is_admin, k.access FROM mcp_api_keys k "
+            "JOIN users u ON u.id = k.user_id "
+            "WHERE k.token_hash = ? AND (k.expires_at IS NULL OR k.expires_at > ?)",
+            (hashlib.sha256(token.encode()).hexdigest(), time.time()),
+        )
+        if not rows:
+            return None
+        user_id, username, is_admin, access = rows[0]
+        user = User(id=user_id, username=username, is_admin=bool(is_admin))
+        return user, user.is_admin and access == "read-write"
 
     def set_user_theme(self, user_id: int, theme: str) -> None:
         if self._backend == "sqlite":

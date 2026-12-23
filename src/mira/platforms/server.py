@@ -129,7 +129,7 @@ def create_app(
             )
         )
 
-        async with mcp.server.session_manager.run() if mcp else nullcontext():
+        async with mcp.run() if mcp else nullcontext():
             yield
         if backfill_task is not None and not backfill_task.done():
             backfill_task.cancel()
