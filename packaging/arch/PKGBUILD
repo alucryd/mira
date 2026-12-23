@@ -1,0 +1,82 @@
+pkgname=mira-reviewer-git
+pkgver=0.11.1.r1131.g4aecd5c
+pkgrel=1
+pkgdesc='AI pull request reviewer with a web dashboard and MCP support'
+arch=(x86_64)
+url=https://github.com/alucryd/mira
+license=(Apache-2.0)
+# Rebuild for a new Arch Python minor release (compiled wheels).
+_minor=$(/usr/bin/python -c 'import sys; print(sys.version_info.minor)' 2>/dev/null || echo 14)
+depends=(ca-certificates glibc libgcc zlib "python>=3.$_minor" "python<3.$((_minor + 1))")
+makedepends=(git nodejs npm uv)
+optdepends=('openai-codex: use the codex-cli model provider')
+provides=("mira-reviewer=$pkgver")
+conflicts=(mira-reviewer)
+backup=(etc/mira/mira.env etc/mira/mira.yaml)
+options=(!debug !strip)
+
+# Build unpublished fork commits when running in a checkout. A standalone
+# copy of this directory can fetch the same branch from GitHub.
+_repo="$url.git"
+if _checkout=$(git rev-parse --show-toplevel 2>/dev/null) && [[ -f $_checkout/src/mira/cli.py ]]; then
+  _repo="file://$_checkout"
+fi
+source=("mira-reviewer::git+${MIRA_REPO_URL:-$_repo}#branch=${MIRA_BRANCH:-feat/mcp}"
+        mira.service
+        mira.sysusers
+        mira.env
+        mira.yaml)
+sha256sums=('SKIP'
+            '142b8b3974e713f666b568998a9b45d9dc98ce985e442d219d9d88bdf1150986'
+            '55b36e650ab0537684aa474e546443f293d5243d24ff0fa1af8bb9832e9df047'
+            '96942580fef05200d966e422ab6d56e6b241a8135daae5bec6bdcc02e13a44b0'
+            'b61d2568c98ecf814f7672e223157886e1ddd22a4ebbf259577eaf3f8d759a8d'
+)
+
+pkgver() {
+  cd mira-reviewer
+  local version
+  version=$(/usr/bin/python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd mira-reviewer
+  # The locked MCP 1.x SDK and binary extensions live outside system site-packages.
+  UV_PROJECT_ENVIRONMENT="$srcdir/venv" uv sync --locked --no-dev --no-editable \
+    --reinstall-package mira-reviewer \
+    --python /usr/bin/python --no-python-downloads --link-mode copy \
+    --extra serve --extra mcp --extra bedrock
+  cd ui/mira
+  npm ci --include=dev --no-audit --no-fund
+  npm run build
+}
+
+check() {
+  test -s mira-reviewer/ui/mira/dist/index.html
+  venv/bin/mira serve --help | grep -q -- '--mcp'
+  env -i PATH=/usr/bin MIRA_INDEX_DIR="$srcdir/check-index" ADMIN_PASSWORD=build-test \
+    venv/bin/python -I -B -c 'from mira.platforms.server import create_app; create_app(mcp_mode="read-only")'
+}
+
+package() {
+  local root="$pkgdir/usr/lib/mira"
+  install -d "$root/bin" "$pkgdir/usr/bin" "$pkgdir/usr/share/mira"
+  cp -a venv/lib venv/pyvenv.cfg "$root/"
+  ln -s /usr/bin/python "$root/bin/python"
+  # Regenerate the entry point without the absolute path to the build venv.
+  printf '%s\n' '#!/usr/lib/mira/bin/python -I' 'from mira.cli import main' 'main()' > "$pkgdir/usr/bin/mira"
+  chmod 755 "$pkgdir/usr/bin/mira"
+  # Drop uv's build-time records, including the absolute source directory.
+  local metadata="$root/lib/python3.$_minor/site-packages"
+  rm -f "$metadata"/mira_reviewer-*.dist-info/{direct_url,uv_build,uv_cache}.json
+  sed -i -E '/^(\.\.\/)+bin\//d; /\/(direct_url|uv_build|uv_cache)\.json,/d' "$metadata"/*.dist-info/RECORD
+  find "$root/lib" -type d -name __pycache__ -prune -exec rm -r -- {} +
+  cp -a mira-reviewer/ui/mira/dist "$pkgdir/usr/share/mira/ui"
+
+  install -Dm644 mira.service "$pkgdir/usr/lib/systemd/system/mira.service"
+  install -Dm644 mira.sysusers "$pkgdir/usr/lib/sysusers.d/mira.conf"
+  install -Dm600 mira.env "$pkgdir/etc/mira/mira.env"
+  install -Dm600 mira.yaml "$pkgdir/etc/mira/mira.yaml"
+  install -Dm644 mira-reviewer/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

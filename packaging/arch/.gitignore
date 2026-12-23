@@ -1,0 +1,6 @@
+/mira-reviewer/
+/src/
+/pkg/
+*.pkg.tar.*
+*.src.tar.*
+*.log

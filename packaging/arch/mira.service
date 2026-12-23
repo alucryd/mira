@@ -1,0 +1,32 @@
+[Unit]
+Description=Mira pull request reviewer and dashboard
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=mira
+Group=mira
+StateDirectory=mira
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/mira
+Environment=HOME=/var/lib/mira
+Environment=MIRA_INDEX_DIR=/var/lib/mira/indexes
+Environment=MIRA_UI_DIST=/usr/share/mira/ui
+Environment=MIRA_HOST=127.0.0.1
+EnvironmentFile=/etc/mira/mira.env
+LoadCredential=mira.yaml:/etc/mira/mira.yaml
+ExecStart=/usr/bin/mira serve --host ${MIRA_HOST} --config %d/mira.yaml
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

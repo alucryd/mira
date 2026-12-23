@@ -1,0 +1,4 @@
+# Deployment defaults. Put provider credentials in /etc/mira/mira.env.
+# llm:
+#   review_model: "anthropic/claude-sonnet-4-6"
+#   indexing_model: "anthropic/claude-haiku-4-5"
