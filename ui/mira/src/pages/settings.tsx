@@ -829,7 +829,8 @@ export function SettingsPage() {
               <code className="text-xs">mira.yaml</code> and apply to every repo
               this Mira instance reviews. Per-repo{" "}
               <code className="text-xs">.mira.yml</code> files still take
-              precedence for individual repos, except for custom instructions.
+              precedence for individual repos, except for custom instructions
+              and the concurrent review limit.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
@@ -917,9 +918,17 @@ export function SettingsPage() {
                 )}
                 {numField(
                   "review",
+                  "max_concurrent_reviews",
+                  "Max concurrent reviews",
+                  "PRs reviewed at once across all repositories per server process. Extra reviews wait in order. Set to 0 for unlimited.",
+                  "1",
+                  0
+                )}
+                {numField(
+                  "review",
                   "max_concurrent_chunks",
                   "Max concurrent chunks",
-                  "Parallelism for chunk reviews (1–20). Raise if your LLM provider can handle it.",
+                  "Parallel chunks per review (1–20). Raise if your LLM provider can handle it.",
                   "1",
                   1,
                   20

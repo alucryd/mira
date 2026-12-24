@@ -182,6 +182,26 @@ class TestEndpointValidation:
             "review": {"auto_resolve_conversations": False}
         }
 
+    def test_review_limit_validation_and_reset(self, in_memory_db, monkeypatch):
+        from mira.core.review_status import tracker
+
+        limits = []
+        monkeypatch.setattr(tracker, "set_limit", limits.append)
+        monkeypatch.setattr(
+            mira_config, "_global_defaults", {"review": {"max_concurrent_reviews": 2}}
+        )
+
+        def save(overrides):
+            set_global_settings(GlobalSettingsUpdate(overrides=overrides), _admin_request())
+
+        save({"review": {"max_concurrent_reviews": 1}})
+        assert load_config().review.max_concurrent_reviews == 1
+        with pytest.raises(HTTPException) as exc:
+            save({"review": {"max_concurrent_reviews": -1}})
+        assert exc.value.detail["field"] == "review.max_concurrent_reviews"
+        save({})
+        assert limits == [1, 2]
+
     def test_allowed_sections_constant(self):
         assert {"filter", "review"} == _ALLOWED_OVERRIDE_SECTIONS
 

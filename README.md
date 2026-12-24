@@ -326,6 +326,31 @@ filter:
 
 → Full schema and every key: [Configuration docs](https://docs.miracode.ai/configuration).
 
+### Limiting concurrent reviews
+
+For a local model, start with one review and one chunk at a time in the
+deployment file passed to `mira serve --config` or under **Settings → Review
+behaviour overrides** in the dashboard.
+
+```yaml
+review:
+  max_concurrent_reviews: 1
+  max_concurrent_chunks: 1
+```
+
+`max_concurrent_reviews` defaults to `0` (unlimited). Each server process
+shares one in-memory queue across repositories and platforms. Automatic
+reviews, manual reviews and `review-rest` wait in arrival order. Repeated
+requests for a queued or running PR are skipped. Raising the limit lets
+waiting reviews start immediately. Lowering it lets running reviews finish.
+Restarting the process discards the queue. A repository's own `.mira.yaml`
+cannot change this limit.
+
+`max_concurrent_chunks` controls parallel chunks within each review. Other
+model work such as indexing and answering questions runs independently.
+
+### Model settings
+
 For code-index summaries over an OpenAI-compatible Chat or Responses endpoint,
 `llm.indexing_temperature` defaults to `0.0`. Set it to `omit` to leave the
 temperature field out of requests, or to a finite nonnegative number supported

@@ -287,6 +287,8 @@ class ReviewConfig(BaseModel):
     code_context: bool = True
     python_call_verification: bool = False
     context_token_budget: int = 8_000
+    # Shared across webhook reviews in this server process. Zero is unlimited.
+    max_concurrent_reviews: int = Field(default=0, ge=0)
     max_concurrent_chunks: int = Field(default=5, ge=1, le=20)
     # Review each chunk N times and keep only majority-vote findings.
     # 1 = off (single pass, exact current behavior). 3 is the sweet spot:
@@ -490,6 +492,8 @@ def _strip_deployment_only_settings(overlay: dict[str, Any]) -> dict[str, Any]:
     if isinstance(review, dict):
         cleaned_review = dict(review)
         cleaned_review.pop("custom_instructions", None)
+        # A repository cannot change capacity shared with other repositories.
+        cleaned_review.pop("max_concurrent_reviews", None)
         cleaned["review"] = cleaned_review
     return cleaned
 

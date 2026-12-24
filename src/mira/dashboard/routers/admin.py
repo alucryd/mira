@@ -302,7 +302,7 @@ def set_global_settings(body: GlobalSettingsUpdate, request: Request) -> dict:
 
     merged = _deep_merge(_global_defaults, body.overrides)
     try:
-        MiraConfig.model_validate(merged)
+        config = MiraConfig.model_validate(merged)
     except ValidationError as exc:
         first = exc.errors()[0]
         raise HTTPException(
@@ -317,7 +317,10 @@ def set_global_settings(body: GlobalSettingsUpdate, request: Request) -> dict:
             status_code=400, detail={"message": f"Invalid overrides: {exc}"}
         ) from exc
 
+    from mira.core.review_status import tracker
+
     _api._app_db.set_global_review_overrides(body.overrides)
+    tracker.set_limit(config.review.max_concurrent_reviews)
     return {"ok": True}
 
 

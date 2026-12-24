@@ -124,6 +124,11 @@ commands:
   # reject: {}
 
 review:
+  # Deployment config only (mira serve --config). Queue excess PR reviews
+  # across all repositories in this process. 0 means unlimited.
+  # max_concurrent_reviews: 1
+  # Parallel chunks within each review (1–20).
+  max_concurrent_chunks: 5
   # Verify supported Python call-binding changes across chunks using committed
   # source and explicit imports. Local branch review also checks a bounded set
   # of unchanged importers. Requires code_context.
