@@ -1,7 +1,7 @@
 //! Serialize webhook decisions and worker completions. A cancellation is only
 //! a request to stop. Capacity is returned when JoinSet confirms cleanup.
 use crate::{
-    Result, Shared,
+    Result, Shared, command,
     delivery::{Check, Delivery, Review},
     github::{State, Target},
     webhook::Trigger,
@@ -25,6 +25,15 @@ use tokio::{
 pub(crate) enum Command {
     Delivery(Trigger, oneshot::Sender<&'static str>),
     Head(RunId, String),
+    /// A manual review that already passed authorization.
+    Review(PullRequest, Option<u64>),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Job {
+    installation: Option<u64>,
+    /// Manual reviews bypass the automatic review filters and the pause label.
+    manual: bool,
 }
 
 struct Worker {
@@ -68,7 +77,7 @@ struct Dispatcher {
     tx: mpsc::Sender<Command>,
     scheduler: Scheduler,
     seen: Deliveries,
-    pending: HashMap<PullRequest, Option<u64>>,
+    pending: HashMap<PullRequest, Job>,
     workers: HashMap<Id, Worker>,
     tasks: JoinSet<Result<Value>>,
 }
@@ -79,8 +88,24 @@ impl Dispatcher {
             return "ignored";
         }
         let pr = trigger.pr;
+        if let Some((verb, actor)) = trigger.command {
+            // Shares the review tasks' set so shutdown waits for its writes.
+            let work = command::run(
+                self.shared.clone(),
+                self.tx.clone(),
+                pr,
+                trigger.installation,
+                verb,
+                actor,
+            );
+            self.tasks.spawn(async {
+                work.await;
+                Ok(Value::Null)
+            });
+            return "processing";
+        }
         if trigger.merged {
-            self.apply(Event::Merged { pr }, None);
+            self.apply(Event::Merged { pr }, Job::default());
             return "processing";
         }
         if let Some(sha) = trigger.push {
@@ -89,28 +114,32 @@ impl Dispatcher {
                     pr: pr.clone(),
                     sha,
                 },
-                None,
+                Job::default(),
             );
         }
         if let Some(skip) = trigger.skip {
             return skip;
         }
-        self.apply(Event::Request { pr }, trigger.installation);
+        let job = Job {
+            installation: trigger.installation,
+            manual: false,
+        };
+        self.apply(Event::Request { pr }, job);
         "processing"
     }
 
-    fn apply(&mut self, event: Event, installation: Option<u64>) {
+    fn apply(&mut self, event: Event, job: Job) {
         for action in self.scheduler.apply(event) {
             match action {
                 Action::Start { pr, run } => {
-                    let installation = self.pending.remove(&pr).unwrap_or(installation);
+                    let job = self.pending.remove(&pr).unwrap_or(job);
                     let (stop, cancelled) = oneshot::channel();
                     let task = self.tasks.spawn(review(
                         self.shared.clone(),
                         self.tx.clone(),
                         pr.clone(),
                         run,
-                        installation,
+                        job,
                         cancelled,
                     ));
                     self.workers.insert(
@@ -123,7 +152,7 @@ impl Dispatcher {
                     );
                 }
                 Action::Queue { pr } => {
-                    self.pending.insert(pr, installation);
+                    self.pending.insert(pr, job);
                 }
                 Action::DropMerged { pr } => {
                     self.pending.remove(&pr);
@@ -135,7 +164,14 @@ impl Dispatcher {
                         let _ = stop.send(());
                     }
                 }
-                Action::Duplicate { .. } => {}
+                Action::Duplicate { pr } => {
+                    // A manual request upgrades the automatic one already waiting.
+                    if job.manual
+                        && let Some(waiting) = self.pending.get_mut(&pr)
+                    {
+                        waiting.manual = true;
+                    }
+                }
             }
         }
     }
@@ -151,7 +187,7 @@ impl Dispatcher {
                 eprintln!("Could not write review result");
             }
         }
-        self.apply(Event::Finished { run: worker.run }, None);
+        self.apply(Event::Finished { run: worker.run }, Job::default());
     }
 }
 
@@ -176,7 +212,8 @@ pub(crate) async fn serve(
             _=&mut stop=>break,
             Some(command)=rx.recv()=>match command{
                 Command::Delivery(trigger,respond)=>{let _=respond.send(dispatcher.delivery(trigger));}
-                Command::Head(run,sha)=>dispatcher.apply(Event::Head{run,sha},None),
+                Command::Head(run,sha)=>dispatcher.apply(Event::Head{run,sha},Job::default()),
+                Command::Review(pr,installation)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true}),
             },
             Some(joined)=dispatcher.tasks.join_next_with_id(),if !dispatcher.tasks.is_empty()=>match joined{
                 Ok((id,result))=>dispatcher.finished(id,result),
@@ -190,12 +227,21 @@ pub(crate) async fn serve(
     while dispatcher.tasks.join_next().await.is_some() {}
 }
 
-fn eligible(shared: &Shared, pr: &PullRequest, state: &State) -> bool {
-    !state.merged
-        && state.state == "open"
-        && shared
+async fn eligible(shared: &Shared, pr: &PullRequest, state: &State, manual: bool) -> bool {
+    if state.merged || state.state != "open" {
+        return false;
+    }
+    let body = state.body.as_deref();
+    manual
+        || shared
             .policy
-            .skip(&pr.repo, &state.base, state.body.as_deref(), &state.labels)
+            .skip(
+                &pr.repo,
+                &state.base,
+                body,
+                &state.labels,
+                &shared.names(body.unwrap_or_default()).await,
+            )
             .is_none()
 }
 
@@ -204,7 +250,7 @@ async fn review(
     tx: mpsc::Sender<Command>,
     pr: PullRequest,
     run: RunId,
-    installation: Option<u64>,
+    job: Job,
     mut cancelled: oneshot::Receiver<()>,
 ) -> Result<Value> {
     let github = &shared.github;
@@ -212,13 +258,13 @@ async fn review(
         biased;
         _=&mut cancelled=>return Ok(json!({"status":"cancelled"})),
         result=async{
-            let token=github.token(installation).await?;
+            let token=github.token(job.installation).await?;
             let state=github.state(&pr,&token).await?;
             tx.send(Command::Head(run,state.head.sha.clone())).await.map_err(|_|"scheduler stopped")?;
             Result::Ok((token,state))
         }=>result?,
     };
-    if !eligible(&shared, &pr, &state) {
+    if !eligible(&shared, &pr, &state, job.manual).await {
         return Ok(json!({"status":"skipped"}));
     }
     let target = Target {
@@ -237,7 +283,7 @@ async fn review(
     let processed = tokio::select! {
         biased;
         _=&mut cancelled=>Ok((json!({"status":"cancelled"}),Check::cancelled())),
-        result=analyze(&shared,&target,&state)=>result,
+        result=analyze(&shared,&target,&state,job.manual)=>result,
     };
     let (mut output, check) = processed
         .unwrap_or_else(|reason| (json!({"status":"failed","reason":reason}), Check::failed()));
@@ -265,7 +311,12 @@ async fn review(
     Ok(output)
 }
 
-async fn analyze(shared: &Shared, target: &Target<'_>, state: &State) -> Result<(Value, Check)> {
+async fn analyze(
+    shared: &Shared,
+    target: &Target<'_>,
+    state: &State,
+    manual: bool,
+) -> Result<(Value, Check)> {
     let github = target.github;
     let pr = target.pr;
     let diff = github.diff(pr, target.token).await?;
@@ -284,7 +335,7 @@ async fn analyze(shared: &Shared, target: &Target<'_>, state: &State) -> Result<
     };
     let review = Review::prepare(&report, threads.as_deref(), shared.minimum);
     let latest = github.state(pr, target.token).await?;
-    if latest.head.sha != target.sha || !eligible(shared, pr, &latest) {
+    if latest.head.sha != target.sha || !eligible(shared, pr, &latest, manual).await {
         return Ok((json!({"status":"stale"}), Check::cancelled()));
     }
     let delivery = if !shared.publish {

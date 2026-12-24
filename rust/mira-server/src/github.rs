@@ -6,12 +6,14 @@ use mira_core::scheduler::PullRequest;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::OnceCell;
 
 pub(crate) struct Github {
     base: String,
     client: Client,
     credentials: Credentials,
+    slug: OnceCell<String>,
 }
 
 enum Credentials {
@@ -77,6 +79,7 @@ impl Github {
             client,
             base,
             credentials,
+            slug: OnceCell::new(),
         })
     }
 
@@ -89,21 +92,13 @@ impl Github {
             Credentials::Token(token) => Ok(token.clone()),
             Credentials::App { id, key } => {
                 let installation = installation.ok_or("missing installation")?;
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| "invalid clock")?
-                    .as_secs();
-                let claims =
-                    json!({"iat":now.saturating_sub(60),"exp":now+540,"iss":id.to_string()});
-                let jwt = encode(&Header::new(Algorithm::RS256), &claims, key)
-                    .map_err(|_| "app signing failed")?;
                 let response = self
                     .client
                     .post(format!(
                         "{}/app/installations/{installation}/access_tokens",
                         self.base
                     ))
-                    .bearer_auth(jwt)
+                    .bearer_auth(app_jwt(*id, key)?)
                     .send()
                     .await
                     .and_then(|r| r.error_for_status())
@@ -118,6 +113,68 @@ impl Github {
                     .map_err(|_| "invalid installation token response")
             }
         }
+    }
+
+    /// The App's own handle. A failed lookup is retried on the next mention.
+    pub async fn slug(&self) -> Option<&str> {
+        let Credentials::App { id, key } = &self.credentials else {
+            return None;
+        };
+        let lookup = self.slug.get_or_try_init(|| async {
+            #[derive(Deserialize)]
+            struct App {
+                slug: String,
+            }
+            let response = self
+                .client
+                .get(format!("{}/app", self.base))
+                .bearer_auth(app_jwt(*id, key)?)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|_| "app lookup failed")?;
+            serde_json::from_slice::<App>(&limited_body(response, 1024 * 1024).await?)
+                .map(|app| app.slug)
+                .map_err(|_| "invalid app response")
+        });
+        match lookup.await {
+            Ok(slug) => Some(slug),
+            Err(reason) => {
+                eprintln!("Mira App handle unavailable: {reason}");
+                None
+            }
+        }
+    }
+
+    /// Any lookup failure except an unknown collaborator is an error.
+    pub async fn can_write(&self, repo: &str, login: &str, token: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Access {
+            permission: String,
+        }
+        let response = self
+            .client
+            .get(format!(
+                "{}/repos/{repo}/collaborators/{login}/permission",
+                self.base
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| "permission lookup failed")?;
+        if response.status() == 404 {
+            return Ok(false);
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|_| "permission lookup failed")?;
+        let access: Access = serde_json::from_slice(&limited_body(response, 1024 * 1024).await?)
+            .map_err(|_| "invalid permission response")?;
+        Ok(matches!(
+            access.permission.as_str(),
+            "admin" | "maintain" | "push" | "write"
+        ))
     }
 
     async fn get(&self, pr: &PullRequest, token: &str, accept: &str) -> Result<Vec<u8>> {
@@ -150,6 +207,23 @@ impl Github {
     }
 }
 
+fn app_jwt(id: u64, key: &EncodingKey) -> Result<String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "invalid clock")?
+        .as_secs();
+    let claims = json!({"iat":now.saturating_sub(60),"exp":now+540,"iss":id.to_string()});
+    encode(&Header::new(Algorithm::RS256), &claims, key).map_err(|_| "app signing failed")
+}
+
+/// Safe as one URL path segment.
+pub fn valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
 pub fn valid_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -169,7 +243,7 @@ impl Target<'_> {
             .client
             .request(method, url)
             .bearer_auth(self.token)
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(Duration::from_secs(10))
     }
 
     pub async fn start(&self) -> Result<u64> {
@@ -232,6 +306,28 @@ impl Target<'_> {
             .await
             .ok()
             .map(|r| r.status().as_u16())
+    }
+
+    /// Write to the pull request's issue. Removing a missing label succeeds.
+    pub async fn issue(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<()> {
+        let missing_ok = method == reqwest::Method::DELETE;
+        let status = self
+            .request(method, &format!("issues/{}/{path}", self.pr.number))
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| "GitHub write unconfirmed")?
+            .status();
+        if status.is_success() || (missing_ok && status == 404) {
+            Ok(())
+        } else {
+            Err("GitHub write rejected")
+        }
     }
 
     pub async fn threads(&self) -> Result<Vec<Thread>> {

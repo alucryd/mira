@@ -96,8 +96,32 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title. It does not resolve threads automatically.
-  Security and verification passes, manual commands and persisted delivery
-  history are still pending.
+  Security and verification passes and persisted delivery history are still
+  pending.
+
+## Use pull request commands
+
+Subscribe the GitHub App or webhook to **Issue comments**. Mention the bot by
+`--bot-name` or by the App's own handle in a pull request comment.
+
+| Command | Effect |
+| --- | --- |
+| `@mira review` | Review the current commit. Also retries a failed review. |
+| `@mira pause` | Stop automatic reviews by adding the `mira-paused` label. |
+| `@mira resume` | Remove the label. The next push is reviewed. |
+| `@mira help` | List the commands. |
+
+A manual review joins the same queue and bypasses the author, branch, pause and
+`ignore` filters. It is a no-op while that pull request is already under review.
+Without `--publish` only `review` is accepted, because the others write to GitHub.
+
+Repository write access is required by default. The deployment YAML accepts the
+same `commands` section as Python: `allowed_users`, `blocked_users`,
+`allow_repo_write_access` and overrides per command. A failed permission lookup
+denies the command. Denials and failures are logged to stderr, not posted.
+
+`review-rest`, free-form questions and replies to inline comments are ignored
+for now.
 
 ### Controlling load
 

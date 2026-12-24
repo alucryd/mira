@@ -1,4 +1,5 @@
 //! Server preview. Only an explicit command-line flag enables GitHub writes.
+mod command;
 mod delivery;
 mod dispatch;
 mod github;
@@ -41,6 +42,8 @@ struct Deployment {
     filter: webhook::Filters,
     #[serde(default)]
     review: Scheduling,
+    #[serde(default)]
+    commands: command::Access,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -56,12 +59,28 @@ struct Shared {
     on_sync: bool,
     config: Config,
     policy: webhook::Policy,
+    access: command::Access,
+    bot: String,
     github: github::Github,
     model: model::Model,
     show_findings: bool,
     publish: bool,
     minimum: Option<Score>,
     walkthrough: bool,
+}
+
+impl Shared {
+    /// Handles that address the bot: the configured name and the App's slug.
+    /// Text without a mention needs no lookup.
+    async fn names(&self, text: &str) -> Vec<&str> {
+        let mut names = vec![self.bot.as_str()];
+        if text.contains('@')
+            && let Some(slug) = self.github.slug().await
+        {
+            names.push(slug);
+        }
+        names
+    }
 }
 
 fn base_url(raw: &str) -> Result<String> {
@@ -134,7 +153,9 @@ async fn listen(options: Options) -> Result<()> {
             options.private_key,
             options.token,
         )?,
-        policy: webhook::Policy::new(deployment.filter, options.bot_name)?,
+        policy: webhook::Policy::new(deployment.filter, &options.bot_name)?,
+        access: deployment.commands,
+        bot: options.bot_name,
         config,
         show_findings: options.show_findings,
     });

@@ -1,7 +1,8 @@
 use crate::{
     Result, Shared,
+    command::{Actor, PAUSE_LABEL, Verb, ignores, parse},
     dispatch::Command,
-    github::{Branch, Head, Label, valid_sha},
+    github::{Branch, Head, Label, valid_name, valid_sha},
 };
 use axum::{
     Json,
@@ -13,7 +14,6 @@ use axum::{
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use hmac::{Hmac, Mac};
 use mira_core::scheduler::{Platform, PullRequest};
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
@@ -32,7 +32,6 @@ pub(crate) struct Filters {
 pub(crate) struct Policy {
     filters: Filters,
     bot: String,
-    ignore: Regex,
     branches: GlobSet,
     overrides: HashMap<String, GlobSet>,
 }
@@ -46,9 +45,7 @@ fn patterns(list: &[String]) -> Result<GlobSet> {
 }
 
 impl Policy {
-    pub fn new(filters: Filters, bot: String) -> Result<Self> {
-        let ignore = Regex::new(&format!(r"(?i)@{}[ \t]+ignore\b", regex::escape(&bot)))
-            .map_err(|_| "invalid bot name")?;
+    pub fn new(filters: Filters, bot: &str) -> Result<Self> {
         let branches = patterns(&filters.allowed_base_branches)?;
         let mut overrides = HashMap::new();
         for (repo, list) in &filters.allowed_base_branch_overrides {
@@ -57,10 +54,13 @@ impl Policy {
         Ok(Self {
             filters,
             bot: format!("{bot}[bot]"),
-            ignore,
             branches,
             overrides,
         })
+    }
+
+    pub fn is_self(&self, login: &str) -> bool {
+        login == self.bot
     }
 
     fn accepts_sender(&self, sender: &str) -> bool {
@@ -77,15 +77,16 @@ impl Policy {
         branch: &Branch,
         body: Option<&str>,
         labels: &[Label],
+        names: &[&str],
     ) -> Option<&'static str> {
         let allowed = if let Some(globs) = self.overrides.get(&repo.to_lowercase()) {
             globs.is_match(&branch.name)
         } else {
             self.branches.is_empty() || self.branches.is_match(&branch.name)
         };
-        if !allowed || self.ignore.is_match(body.unwrap_or_default()) {
+        if !allowed || ignores(body.unwrap_or_default(), names) {
             Some("ignored")
-        } else if labels.iter().any(|l| l.name == "mira-paused") {
+        } else if labels.iter().any(|l| l.name == PAUSE_LABEL) {
             Some("paused")
         } else {
             None
@@ -101,6 +102,26 @@ struct Delivery {
     installation: Option<Installation>,
     sender: Option<User>,
     after: Option<String>,
+}
+#[derive(Deserialize)]
+struct CommentDelivery {
+    action: String,
+    repository: Repository,
+    issue: Issue,
+    comment: Comment,
+    installation: Option<Installation>,
+}
+#[derive(Deserialize)]
+struct Issue {
+    number: NonZeroU64,
+    // Present only when the issue is a pull request.
+    pull_request: Option<serde_json::Value>,
+}
+#[derive(Deserialize)]
+struct Comment {
+    #[serde(default)]
+    body: String,
+    user: Option<Actor>,
 }
 #[derive(Deserialize)]
 struct Installation {
@@ -135,6 +156,7 @@ pub(crate) struct Trigger {
     pub push: Option<String>,
     pub merged: bool,
     pub skip: Option<&'static str>,
+    pub command: Option<(Verb, Actor)>,
 }
 
 #[derive(Clone)]
@@ -165,13 +187,6 @@ fn verified(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {
     mac.verify_slice(&signature).is_ok()
 }
 
-fn valid_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..")
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-}
-
 fn status(s: &str) -> Response {
     Json(json!({"status":s})).into_response()
 }
@@ -188,58 +203,15 @@ pub(crate) async fn receive(
         )
             .into_response();
     }
-    if header(&headers, "x-github-event") != "pull_request" {
-        return status("ignored");
-    }
-    let Ok(data) = serde_json::from_slice::<Delivery>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let parsed = match header(&headers, "x-github-event") {
+        "pull_request" => pull_request(&endpoint.shared, &headers, &body).await,
+        "issue_comment" => comment(&endpoint.shared, &headers, &body).await,
+        _ => return status("ignored"),
     };
-    let merged = data.action == "closed" && data.pull_request.merged;
-    if !merged && !matches!(data.action.as_str(), "opened" | "reopened" | "synchronize") {
-        return status("ignored");
-    }
-    if !valid_name(&data.repository.owner.login) || !valid_name(&data.repository.name) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let repo = format!("{}/{}", data.repository.owner.login, data.repository.name);
-    let pr = data.pull_request;
-    let push = if data.action == "synchronize" {
-        let Some(sha) = pr
-            .head
-            .map(|h| h.sha)
-            .or(data.after)
-            .filter(|sha| valid_sha(sha))
-        else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        Some(sha)
-    } else {
-        None
-    };
-    let shared = &endpoint.shared;
-    let sender = data.sender.map(|u| u.login).unwrap_or_default();
-    let skip = if !shared.policy.accepts_sender(&sender) || (push.is_some() && !shared.on_sync) {
-        Some("ignored")
-    } else {
-        shared
-            .policy
-            .skip(&repo, &pr.base, pr.body.as_deref(), &pr.labels)
-    };
-    let installation = data.installation.map(|i| i.id).filter(|id| *id != 0);
-    if !merged && skip.is_none() && shared.github.needs_installation() && installation.is_none() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let trigger = Trigger {
-        delivery: header(&headers, "x-github-delivery").to_owned(),
-        pr: PullRequest {
-            platform: Platform::Github,
-            repo,
-            number: pr.number,
-        },
-        installation,
-        push,
-        merged,
-        skip,
+    let trigger = match parsed {
+        Ok(Some(trigger)) => trigger,
+        Ok(None) => return status("ignored"),
+        Err(code) => return code.into_response(),
     };
     let (respond, answer) = oneshot::channel();
     if endpoint
@@ -253,4 +225,111 @@ pub(crate) async fn receive(
         Ok(reply) => status(reply),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+impl Repository {
+    fn path(&self) -> std::result::Result<String, StatusCode> {
+        if valid_name(&self.owner.login) && valid_name(&self.name) {
+            Ok(format!("{}/{}", self.owner.login, self.name))
+        } else {
+            Err(StatusCode::BAD_REQUEST)
+        }
+    }
+}
+
+fn installation(
+    shared: &Shared,
+    value: Option<Installation>,
+    required: bool,
+) -> std::result::Result<Option<u64>, StatusCode> {
+    let id = value.map(|i| i.id).filter(|id| *id != 0);
+    if required && shared.github.needs_installation() && id.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(id)
+}
+
+async fn comment(
+    shared: &Shared,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> std::result::Result<Option<Trigger>, StatusCode> {
+    let data: CommentDelivery =
+        serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Some(actor) = data.comment.user else {
+        return Ok(None);
+    };
+    if data.action != "created"
+        || data.issue.pull_request.is_none()
+        || actor.kind == "Bot"
+        || shared.policy.is_self(&actor.login)
+    {
+        return Ok(None);
+    }
+    let text = &data.comment.body;
+    let Some(verb) = parse(text, &shared.names(text).await) else {
+        return Ok(None);
+    };
+    // Every command except a review only writes to GitHub.
+    if verb != Verb::Review && !shared.publish {
+        return Ok(None);
+    }
+    Ok(Some(Trigger {
+        delivery: header(headers, "x-github-delivery").to_owned(),
+        pr: PullRequest {
+            platform: Platform::Github,
+            repo: data.repository.path()?,
+            number: data.issue.number,
+        },
+        installation: installation(shared, data.installation, true)?,
+        push: None,
+        merged: false,
+        skip: None,
+        command: Some((verb, actor)),
+    }))
+}
+
+async fn pull_request(
+    shared: &Shared,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> std::result::Result<Option<Trigger>, StatusCode> {
+    let data: Delivery = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let merged = data.action == "closed" && data.pull_request.merged;
+    if !merged && !matches!(data.action.as_str(), "opened" | "reopened" | "synchronize") {
+        return Ok(None);
+    }
+    let repo = data.repository.path()?;
+    let pr = data.pull_request;
+    let push = if data.action == "synchronize" {
+        let sha = pr.head.map(|h| h.sha).or(data.after);
+        Some(
+            sha.filter(|sha| valid_sha(sha))
+                .ok_or(StatusCode::BAD_REQUEST)?,
+        )
+    } else {
+        None
+    };
+    let sender = data.sender.map(|u| u.login).unwrap_or_default();
+    let skip = if !shared.policy.accepts_sender(&sender) || (push.is_some() && !shared.on_sync) {
+        Some("ignored")
+    } else {
+        let names = shared.names(pr.body.as_deref().unwrap_or_default()).await;
+        shared
+            .policy
+            .skip(&repo, &pr.base, pr.body.as_deref(), &pr.labels, &names)
+    };
+    Ok(Some(Trigger {
+        delivery: header(headers, "x-github-delivery").to_owned(),
+        installation: installation(shared, data.installation, !merged && skip.is_none())?,
+        pr: PullRequest {
+            platform: Platform::Github,
+            repo,
+            number: pr.number,
+        },
+        push,
+        merged,
+        skip,
+        command: None,
+    }))
 }

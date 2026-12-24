@@ -126,9 +126,16 @@ one at a time.
 
 ### 4 · Complete day-to-day GitHub workflows
 
-- Add manual review and retry commands, stored delivery records, review
-  diagnostics and automatic thread resolution. Keep drafted, retained,
-  delivered and unknown outcomes distinct.
+- Done. [Comment commands](README.md#use-pull-request-commands) cover `review`
+  (also the manual retry), `pause`, `resume` and `help` with Python's
+  authorization rules. Two intentional differences: a handle must match in
+  full, so `@mira-bot review` works when the bot is also named `mira`, and
+  `help` lists only the commands Rust supports.
+- Add stored delivery records, review diagnostics and automatic thread
+  resolution. Keep drafted, retained, delivered and unknown outcomes distinct.
+- Add the remaining commands. `review-rest` needs stored review progress,
+  `reject` needs thread resolution and stored feedback, and free-form questions
+  need a conversation prompt.
 - Complete [configuration](../src/mira/config.py) precedence tests for deployment
   YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
   environment fallbacks. Keep commands, model execution, author metadata,

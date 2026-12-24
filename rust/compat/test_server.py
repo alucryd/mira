@@ -7,6 +7,7 @@ import select
 import socket
 import subprocess
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -57,6 +58,11 @@ class Services(BaseHTTPRequestHandler):
     def do_GET(self):
         sim = self.server.sim
         sim.gets.append((self.path, self.headers.get("Authorization")))
+        if self.path == "/app":
+            return self.send(200, {"slug": "acme-reviewer"})
+        if self.path.endswith("/permission"):
+            code, permission = sim.permissions.get(self.path.split("/")[-2], (404, ""))
+            return self.send(code, {"permission": permission})
         if self.headers.get("Accept") == "application/vnd.github.diff":
             return self.send(200, sim.diff)
         return self.send(
@@ -67,6 +73,7 @@ class Services(BaseHTTPRequestHandler):
                 "base": {"ref": "main"},
                 "title": "Test PR",
                 "body": "Synthetic description",
+                "labels": [{"name": name} for name in sim.labels],
             },
         )
 
@@ -86,10 +93,15 @@ class Services(BaseHTTPRequestHandler):
             sim.sha = sim.new_head_after_batch
         if self.path.endswith(("/reviews", "/comments")):
             return self.send(next(sim.delivery_codes, 200), {"id": 200})
+        if "/labels" in self.path:
+            return self.send(sim.label_status, {})
         sim.unexpected.append(self.path)
         return self.send(400, {})
 
     def do_PATCH(self):
+        return self.github_write()
+
+    def do_DELETE(self):
         return self.github_write()
 
     def do_POST(self):
@@ -124,6 +136,9 @@ class Simulation:
     def __init__(self):
         self.sha = "a" * 40
         self.diff = DIFF
+        self.labels = []
+        self.label_status = 200
+        self.permissions = {"dev": (200, "write"), "reader": (200, "read"), "broken": (500, "")}
         self.gets = []
         self.writes = []
         self.graphql = []
@@ -193,6 +208,21 @@ class Simulation:
                 "installation": {"id": 17},
             }
         ).encode()
+        return self.deliver("pull_request", body, path, secret, delivery)
+
+    def comment(self, n, text, user="dev", *, kind="User", is_pr=True, delivery=None):
+        body = json.dumps(
+            {
+                "action": "created",
+                "repository": {"owner": {"login": "demo"}, "name": "repo"},
+                "issue": {"number": n, **({"pull_request": {}} if is_pr else {})},
+                "comment": {"body": text, "user": {"login": user, "id": 5, "type": kind}},
+                "installation": {"id": 17},
+            }
+        ).encode()
+        return self.deliver("issue_comment", body, delivery=delivery)[1]["status"]
+
+    def deliver(self, event, body, path="/github/webhook", secret=SECRET, delivery=None):
         signature = hmac.digest(secret.encode(), body, "sha256").hex()
         return self.request(
             "POST",
@@ -200,10 +230,16 @@ class Simulation:
             body,
             {
                 "X-Hub-Signature-256": "sha256=" + signature,
-                "X-GitHub-Event": "pull_request",
+                "X-GitHub-Event": event,
                 "X-GitHub-Delivery": delivery or uuid.uuid4().hex,
             },
         )
+
+    def wait_writes(self, count):
+        deadline = time.monotonic() + 4
+        while len(self.writes) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(self.writes) == count, self.writes
 
     def call(self):
         return self.calls.get(timeout=5)
@@ -215,7 +251,16 @@ class Simulation:
 @pytest.fixture
 def serve(mira, tmp_path):
     @contextmanager
-    def launch(*, review=None, filters=None, llm=None, show=False, app=False, publish=False):
+    def launch(
+        *,
+        review=None,
+        filters=None,
+        commands=None,
+        llm=None,
+        show=False,
+        app=False,
+        publish=False,
+    ):
         sim = Simulation()
         with ThreadingHTTPServer(("127.0.0.1", 0), Services) as http:
             http.sim = sim
@@ -236,6 +281,7 @@ def serve(mira, tmp_path):
                         },
                         "review": {"max_concurrent_reviews": 1, **(review or {})},
                         "filter": filters or {},
+                        "commands": commands or {},
                     }
                 )
             )
@@ -730,3 +776,119 @@ def test_missed_push_before_fallback_cancels_the_check(serve):
         assert result["status"] == "stale"
         assert sim.writes[-1][1]["conclusion"] == "cancelled"
         assert not any(path.endswith("/comments") for path, _, _ in sim.writes)
+
+
+def test_manual_review_bypasses_filters_and_retries(serve):
+    with serve(filters={"allowed_base_branches": ["release"]}) as sim:
+        sim.labels = ["mira-paused"]
+        assert sim.webhook(1)[1]["status"] == "ignored"
+        assert sim.comment(1, "@miracodeai review", delivery="one") == "processing"
+        sim.call().reply(status=400)
+        assert sim.result()["result"]["status"] == "incomplete"
+        assert sim.comment(1, "@miracodeai review", delivery="one") == "ignored"
+        assert sim.comment(1, "@MiraCodeAI Review this PR") == "processing"
+        sim.call().reply()
+        assert sim.result()["result"]["status"] == "completed"
+        assert sim.writes == []
+
+
+def test_manual_request_upgrades_a_waiting_automatic_review(serve):
+    with serve() as sim:
+        sim.webhook(1)
+        first = sim.call()
+        sim.webhook(2)
+        sim.comment(2, "@miracodeai review")
+        # Automatic reviews of PR 2 are paused before a slot becomes free.
+        deadline = time.monotonic() + 3
+        while not any(p.endswith("/permission") for p, _ in sim.gets):
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        time.sleep(0.2)
+        sim.labels = ["mira-paused"]
+        first.reply()
+        assert sim.result()["pr"]["number"] == 1
+        sim.call().reply()
+        second = sim.result()
+        assert (second["pr"]["number"], second["result"]["status"]) == (2, "completed")
+        assert sim.calls.empty()
+
+
+def test_ignored_comments(serve):
+    with serve(publish=True) as sim:
+        for args in [
+            {"text": "review"},
+            {"text": "@miracodeai2 review"},
+            {"text": "@miracodeai why is this unsafe?"},
+            {"text": "@miracodeai review", "kind": "Bot"},
+            {"text": "@miracodeai review", "user": "miracodeai[bot]"},
+            {"text": "@miracodeai review", "is_pr": False},
+        ]:
+            assert sim.comment(1, **args) == "ignored"
+        assert sim.gets == [] and sim.writes == []
+
+
+@pytest.mark.parametrize(
+    ("user", "commands", "reason"),
+    [
+        ("reader", {}, "user not allowed"),
+        ("stranger", {}, "user not allowed"),
+        ("broken", {}, "permission lookup failed"),
+        ("../../x", {}, "invalid user"),
+        ("dev", {"blocked_users": ["DEV"]}, "user not allowed"),
+        ("dev", {"allow_repo_write_access": False}, "user not allowed"),
+    ],
+)
+def test_unauthorized_commands_do_nothing(serve, user, commands, reason):
+    with serve(publish=True, commands=commands) as sim:
+        sim.expected_error = reason
+        for verb in ("review", "help", "pause", "resume"):
+            assert sim.comment(1, f"@miracodeai {verb}", user) == "processing"
+        time.sleep(0.2)
+    assert sim.writes == [] and sim.calls.empty()
+
+
+def test_pause_resume_and_help(serve):
+    with serve(app=True, publish=True, commands={"allowed_users": ["reader"]}) as sim:
+        # GitHub autocompletes the App's slug, which can differ from the bot name.
+        assert sim.comment(3, "@acme-reviewer pause", "reader") == "processing"
+        sim.wait_writes(2)
+        assert sim.comment(3, "@miracodeai resume please") == "processing"
+        sim.wait_writes(4)
+        sim.label_status = 404
+        sim.comment(3, "@miracodeai resume")
+        sim.wait_writes(6)
+        sim.comment(3, "@miracodeai help")
+        sim.wait_writes(7)
+        issue = "/repos/demo/repo/issues/3"
+        assert [p for p, _, _ in sim.writes] == [
+            f"{issue}/labels",
+            f"{issue}/comments",
+            f"{issue}/labels/mira-paused",
+            f"{issue}/comments",
+            f"{issue}/labels/mira-paused",
+            f"{issue}/comments",
+            f"{issue}/comments",
+        ]
+        assert sim.writes[0][1:] == ({"labels": ["mira-paused"]}, "Bearer installation-key")
+        assert "`@miracodeai review`" in sim.writes[1][1]["body"]
+        assert sim.writes[3][1]["body"] == "Automatic reviews resumed."
+        assert sim.writes[6][1]["body"].startswith("### Mira commands")
+        assert [p for p, _ in sim.gets].count("/app") == 1
+        assert sim.webhook(3, description="@acme-reviewer ignore")[1]["status"] == "ignored"
+
+
+def test_failed_pause_does_not_claim_success(serve):
+    with serve(publish=True) as sim:
+        sim.expected_error = "GitHub write rejected"
+        sim.label_status = 403
+        sim.comment(1, "@miracodeai pause")
+        sim.wait_writes(1)
+        time.sleep(0.1)
+        assert len(sim.writes) == 1
+
+
+def test_read_only_server_only_accepts_review_commands(serve):
+    with serve() as sim:
+        for verb in ("help", "pause", "resume"):
+            assert sim.comment(1, f"@miracodeai {verb}") == "ignored"
+        assert sim.gets == [] and sim.writes == []
