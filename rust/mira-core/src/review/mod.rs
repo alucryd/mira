@@ -2,6 +2,7 @@
 //! transport and owns the future for the entire review.
 mod diff;
 mod findings;
+mod operator;
 mod prompt;
 mod select;
 pub mod talk;
@@ -10,6 +11,7 @@ pub mod verify;
 use crate::confidence::Severity;
 pub use findings::{Comment, review_object, without_thoughts};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+pub use operator::instruct;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -68,6 +70,8 @@ pub struct Review {
     pub context_lines: u32,
     pub include_summary: bool,
     pub focus_only_on_problems: bool,
+    /// Trusted text for every prompt. Never read it from a repository.
+    pub custom_instructions: Option<String>,
 }
 impl Default for Review {
     fn default() -> Self {
@@ -78,6 +82,7 @@ impl Default for Review {
             context_lines: 3,
             include_summary: true,
             focus_only_on_problems: false,
+            custom_instructions: None,
         }
     }
 }
@@ -111,7 +116,20 @@ pub struct Config {
     /// Restrict the pass to files an earlier review left out.
     #[serde(skip)]
     pub only_paths: Option<BTreeSet<String>>,
+    /// Preferences learned from feedback on earlier reviews.
+    #[serde(skip)]
+    pub learned_rules: Vec<String>,
+    /// Rules written by the team.
+    #[serde(skip)]
+    pub custom_rules: Vec<Rule>,
 }
+
+#[derive(Clone, Serialize)]
+pub struct Rule {
+    pub title: String,
+    pub content: String,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -122,7 +140,18 @@ impl Default for Config {
             description: String::new(),
             round: 1,
             only_paths: None,
+            learned_rules: vec![],
+            custom_rules: vec![],
         }
+    }
+}
+impl Config {
+    pub fn instructions(&self) -> &str {
+        self.review
+            .custom_instructions
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
     }
 }
 
@@ -171,6 +200,9 @@ impl Plan {
         let filter = &config.filter;
         if !(1..=20).contains(&config.review.max_concurrent_chunks) {
             return Err("review.max_concurrent_chunks must be 1–20");
+        }
+        if config.instructions().chars().count() > operator::MAX_CHARS {
+            return Err("review.custom_instructions must be at most 4000 characters");
         }
         if filter.max_comments == 0 {
             return Err("filter.max_comments must be positive");

@@ -149,8 +149,12 @@ one at a time.
   severity and title, because Python leaves them blank and then skips the event
   when it learns rules. Only Mira's own open findings can be rejected, model
   calls for comments run one at a time, and long diffs are cut to the context.
-- Apply learned rules and `review.custom_instructions` to reviews. Rust ignores
-  both today.
+- Done. [Rules and custom instructions](README.md#guide-reviews) from the YAML
+  and the dashboard reach the same prompts as in Python. Learning new rules
+  still happens in the Python server.
+- Learn rules in Rust. Python does this after each review it posts and on each
+  merge, when it also records accepted findings and human review comments. With
+  webhooks routed to Rust alone, rejections are stored but no new rules appear.
 - Complete [configuration](../src/mira/config.py) precedence tests for deployment
   YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
   environment fallbacks. Keep commands, model execution, author metadata,

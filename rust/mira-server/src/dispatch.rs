@@ -361,16 +361,17 @@ async fn analyze(
     let github = target.github;
     let pr = target.pr;
     let diff = github.diff(pr, target.token).await?;
-    let mut cfg = shared.config.clone();
+    let mut cfg = shared.configured(pr).await;
     cfg.title = state.title.clone();
     cfg.description = state.body.clone().unwrap_or_default();
     cfg.only_paths = only;
+    let instructions = cfg.instructions().to_owned();
     let plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
     let usage = Usage::default();
     // A failure here leaves threads open and must not stop the review.
     let resolution = if shared.auto_resolve {
         Some(
-            resolve::run(shared, target, &usage)
+            resolve::run(shared, target, &instructions, &usage)
                 .await
                 .unwrap_or_else(|reason| json!({"error":reason})),
         )

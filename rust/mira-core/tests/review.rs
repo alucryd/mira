@@ -149,3 +149,12 @@ fn a_server_can_move_the_review_future_between_worker_threads() {
     fn assert_send<T: Send + 'static>(_: T) {}
     assert_send(three_chunks().execute(|_, _| async { Ok(None) }, None));
 }
+
+#[test]
+fn overlong_instructions_are_refused() {
+    let mut config = Config::default();
+    config.review.custom_instructions = Some(format!(" {} ", "é".repeat(4000)));
+    assert!(Plan::prepare("", config.clone(), |_| 0).is_ok());
+    config.review.custom_instructions = Some("é".repeat(4001));
+    assert!(Plan::prepare("", config, |_| 0).is_err());
+}

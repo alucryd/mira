@@ -1,11 +1,19 @@
 //! Close Mira's own threads once the model confirms the finding is gone.
 //! Runs before the review so it never adds a parallel model request.
 use crate::{Result, Shared, delivery::severity, github::Target, model::Usage};
-use mira_core::review::verify::{FileIssues, Issue, requests};
+use mira_core::review::{
+    instruct,
+    verify::{FileIssues, Issue, requests},
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub(crate) async fn run(shared: &Shared, target: &Target<'_>, usage: &Usage) -> Result<Value> {
+pub(crate) async fn run(
+    shared: &Shared,
+    target: &Target<'_>,
+    instructions: &str,
+    usage: &Usage,
+) -> Result<Value> {
     let mut files: Vec<FileIssues> = vec![];
     let mut checked = 0;
     for thread in target.threads().await? {
@@ -41,9 +49,14 @@ pub(crate) async fn run(shared: &Shared, target: &Target<'_>, usage: &Usage) -> 
     }
     let mut fixed = BTreeSet::new();
     let mut failed = 0;
-    for request in requests(&readable, shared.config.llm.max_context_tokens, |s| {
-        s.chars().count() / 4
-    }) {
+    let count = |s: &str| s.chars().count() / 4;
+    let room = shared
+        .config
+        .llm
+        .max_context_tokens
+        .saturating_sub(count(instructions));
+    for mut request in requests(&readable, room, count) {
+        instruct(&mut request.messages, instructions);
         let reply = shared
             .model
             .complete(request.messages.clone(), usage, Some(0.0), true)

@@ -4,10 +4,13 @@ import json
 import subprocess
 import time
 
-from test_server import DIFF, REPLY, add_thread, serve, walkthrough  # noqa: F401
+from test_server import DIFF, REPLY, add_thread, serve, verdicts, walkthrough  # noqa: F401
 
 from mira.analysis.feedback import synthesize_rules
+from mira.config import MiraConfig
 from mira.dashboard.db import PRReviewProgress
+from mira.llm.prompts.operator import render_operator_instructions
+from mira.llm.prompts.review import build_review_prompt
 from mira.review_logs import read_diagnostics
 from mira.review_outcome import ReviewOutcome
 
@@ -237,3 +240,89 @@ def test_python_learns_from_rejected_findings(serve, database):  # noqa: F811
         900,
     )
     assert synthesize_rules(index) == 1
+
+
+def rules_section(messages):
+    text = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    start = text.index("## Custom Review Rules")
+    return text[start : text.index("\n## ", text.index("## Team Preferences", start))].rstrip()
+
+
+def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # noqa: F811
+    url, app, index = database
+    with index._cursor() as cur:
+        cur.execute("DELETE FROM learned_rules")
+    for n in range(12):
+        rule = index.upsert_learned_rule(f"learned {n}", "reject_pattern", f"c{n}", "", n + 1)
+        index.set_learned_rule_status(rule.id, "approved")
+    index.upsert_learned_rule("PENDING", "reject_pattern", "style", "", 99)
+    paused = index.create_learned_rule("PAUSED", "security", "")
+    index.set_learned_rule_active(paused.id, False)
+    globals_ = [app.upsert_global_rule(f"Global {n}", f"Text {n}") for n in range(3)]
+    app.toggle_global_rule(globals_[1].id)
+    contexts = [index.upsert_review_context(f"Repo {n}", f"Text {n}") for n in range(2)]
+    app.set_global_review_overrides({"review": {"custom_instructions": "From the dashboard."}})
+    yaml = {"custom_instructions": "From the YAML."}
+    block = render_operator_instructions("From the dashboard.")
+    try:
+        with serve(publish=True, database=url, review=yaml) as sim:
+            add_thread(sim, "open")
+            sim.files = {"src/cart.rs": "one\ntwo\n"}
+            sim.webhook(40)
+            verify = sim.call()
+            verify.reply(verdicts(open=False))
+            review = sim.call()
+            review.reply(json.dumps({"summary": "", "comments": []}))
+            summary = sim.call()
+            summary.reply("{}")
+            sim.result()
+            before = len(sim.writes)
+            sim.comment(40, "@miracodeai why?")
+            question = sim.call()
+            question.reply("Because.")
+            sim.inline(40, "@miracodeai why?")
+            thread = sim.call()
+            thread.reply(json.dumps({"intent": "question", "reply": "Because."}))
+            sim.wait_writes(before + 2)
+        for call in (verify, review, summary, question, thread):
+            system = [m for m in call.body["messages"] if m["role"] == "system"]
+            assert system[-1]["content"].endswith(block)
+            assert "From the YAML" not in str(call.body["messages"])
+        custom = []
+        for text in app.get_global_rules_text():
+            title, content = text.split(": ", 1)
+            custom.insert(0, {"title": title, "content": content})
+        custom += [{"title": c.title, "content": c.content} for c in index.list_review_context()]
+        assert len(custom) == 4
+        python = build_review_prompt(
+            [],
+            MiraConfig(),
+            learned_rules=index.get_learned_rules_text(),
+            custom_rules=custom,
+        )
+        section = rules_section(review.body["messages"])
+        assert section == rules_section(python)
+        assert section.count("- learned") == 10 and "PENDING" not in section
+        assert "PAUSED" not in section and "Global 1" not in section
+
+        # A database problem must not stop the review.
+        with serve(database=url, review={**yaml, "walkthrough": False}) as sim:
+            sim.expected_error = "rules and instructions not loaded for demo/repo#41"
+            app._exec("ALTER TABLE global_rules RENAME COLUMN content TO moved")
+            try:
+                sim.webhook(41)
+                call = sim.call()
+                call.reply()
+                assert sim.result()["result"]["status"] == "completed"
+            finally:
+                app._exec("ALTER TABLE global_rules RENAME COLUMN moved TO content")
+            fallback = render_operator_instructions("From the YAML.")
+            assert call.body["messages"][-2]["content"].endswith(fallback)
+    finally:
+        app.set_global_review_overrides({})
+        for rule in globals_:
+            app.delete_global_rule(rule.id)
+        for context in contexts:
+            index.delete_review_context(context.id)
+        with index._cursor() as cur:
+            cur.execute("DELETE FROM learned_rules")

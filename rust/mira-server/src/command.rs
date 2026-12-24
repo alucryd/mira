@@ -350,6 +350,7 @@ async fn execute(
                 &diff,
                 &state.title,
                 state.body.as_deref().unwrap_or_default(),
+                shared.configured(pr).await.instructions(),
                 room(shared),
             )?;
             let answer = complete(shared, messages, None, false, closing).await?;
@@ -472,10 +473,12 @@ async fn discuss(
         None => ReviewComment::default(),
     };
     let finding: String = root.body.chars().take(1500).collect();
-    if text.chars().count() + 4000 > room(shared) {
+    let config = shared.configured(target.pr).await;
+    let instructions = config.instructions();
+    if text.chars().count() + instructions.chars().count() + 5000 > room(shared) {
         return Err("comment does not fit the model context");
     }
-    let messages = talk::thread_reply(text, &finding)?;
+    let messages = talk::thread_reply(text, &finding, instructions)?;
     let raw = complete(shared, messages, Some(0.0), true, closing).await?;
     let data = review_object(&raw).ok_or("invalid model answer")?;
     let reply = data["reply"]

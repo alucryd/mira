@@ -99,6 +99,26 @@ without a check. The local `conclusion` describes the intended result.
   anchor, severity and title.
   Security and verification passes are still pending.
 
+## Guide reviews
+
+Set `review.custom_instructions` in the deployment YAML to control the language,
+tone and style of everything Mira writes, for example `Write in French.` The
+limit is 4,000 characters. As in Python, the prompt tells the model that these
+instructions never change which findings it reports.
+
+With the [shared database](#share-review-history-with-python), each review also
+follows what is set in the Python dashboard.
+
+- Custom instructions on the Settings page replace the ones in the YAML. Rust
+  ignores all other dashboard settings for now.
+- Enabled global rules (the 20 most recently updated) and all rules of the
+  repository are added to the review prompt.
+- Learned rules apply once approved. The ten with the most samples are used.
+
+Changes take effect on the next review without a restart. If the database is
+unavailable, the review runs with the YAML instructions only and stderr says so.
+Rules come on top of `llm.max_context_tokens`, so leave room for long ones.
+
 ## Resolve fixed threads
 
 Before each review, Mira asks the model whether its own unresolved findings are
@@ -154,8 +174,8 @@ resolved.
 
 With the [shared database](#share-review-history-with-python), replies appear in
 the Python dashboard and each rejection is stored with the finding's category,
-severity and title. The Python server turns repeated rejections into review
-rules. Rust reviews do not apply those rules yet.
+severity and title. The Python server turns repeated rejections into
+[learned rules](#guide-reviews) that wait for approval in the dashboard.
 
 Questions and replies need `--publish` and the `ask` permission. They use the
 review model one at a time, so allow for one request on top of the

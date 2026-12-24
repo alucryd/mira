@@ -8,7 +8,11 @@ use crate::{
     delivery::metadata,
     github::Thread,
 };
-use mira_core::{confidence::Severity, review::Comment, scheduler::PullRequest};
+use mira_core::{
+    confidence::Severity,
+    review::{Comment, Config, Rule},
+    scheduler::PullRequest,
+};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
@@ -108,6 +112,10 @@ impl Store {
             .await
             .map_err(failed)?;
         for check in [
+            "SELECT owner, repo, rule_text, sample_count, active, status FROM learned_rules LIMIT 0",
+            "SELECT owner, repo, title, content, updated_at FROM review_context LIMIT 0",
+            "SELECT title, content, enabled, updated_at FROM global_rules LIMIT 0",
+            "SELECT key, value FROM settings LIMIT 0",
             "SELECT owner, repo, pr_number, comment_category, signal, actor FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
@@ -128,6 +136,63 @@ impl Store {
     pub async fn progress(&self, pr: &PullRequest) -> Result<Option<Progress>> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         load(&mut tx, pr).await
+    }
+
+    /// Add what admins set in the dashboard. Leaves `config` alone on failure.
+    pub async fn configure(&self, pr: &PullRequest, config: &mut Config) -> Result<()> {
+        let (owner, repo, _) = coordinates(pr)?;
+        let load = async {
+            // The limits and order match Python.
+            let learned: Vec<String> = sqlx::query_scalar(
+                "SELECT rule_text FROM learned_rules WHERE owner=$1 AND repo=$2 AND active=1 \
+                 AND status='approved' ORDER BY sample_count DESC LIMIT 10",
+            )
+            .bind(owner)
+            .bind(repo)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut rules: Vec<(String, String)> = sqlx::query_as(
+                "SELECT title, content FROM global_rules WHERE enabled \
+                 ORDER BY updated_at DESC LIMIT 20",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            rules.reverse();
+            rules.extend(
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT title, content FROM review_context WHERE owner=$1 AND repo=$2 \
+                     ORDER BY updated_at DESC",
+                )
+                .bind(owner)
+                .bind(repo)
+                .fetch_all(&self.pool)
+                .await?,
+            );
+            let settings: Option<String> = sqlx::query_scalar(
+                "SELECT value FROM settings WHERE key='global_review_overrides'",
+            )
+            .fetch_optional(&self.pool)
+            .await?;
+            Ok((learned, rules, settings))
+        };
+        let (learned, rules, settings) = tokio::time::timeout(Duration::from_secs(20), load)
+            .await
+            .map_err(|_| "database timed out")?
+            .map_err(failed)?;
+        config.learned_rules = learned;
+        config.custom_rules = rules
+            .into_iter()
+            .map(|(title, content)| Rule { title, content })
+            .collect();
+        // shortcut: the only dashboard setting honored so far. Merge the whole
+        // object once configuration precedence is ported.
+        let settings: Value = settings
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if let Some(value) = settings["review"].get("custom_instructions") {
+            config.review.custom_instructions = value.as_str().map(str::to_owned);
+        }
+        Ok(())
     }
 
     /// A person's comment on a thread, shown in the dashboard's timeline.

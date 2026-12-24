@@ -1,6 +1,7 @@
 use super::{
     Config, DATA, Message,
     diff::{Change, File},
+    instruct,
 };
 use minijinja::{Environment, context};
 use regex::Regex;
@@ -131,6 +132,8 @@ pub(super) fn messages(files: &[File], config: &Config) -> Result<Vec<Message>, 
             pr_title=>config.title,
             pr_description=>config.description,
             footguns=>footguns(files),
+            learned_rules=>config.learned_rules,
+            custom_rules=>config.custom_rules,
         ))
         .map_err(|_| "could not render review prompt")?;
     let mut messages = vec![];
@@ -153,6 +156,7 @@ pub(super) fn messages(files: &[File], config: &Config) -> Result<Vec<Message>, 
         role: "user",
         content: redact(&body),
     });
+    instruct(&mut messages, config.instructions());
     Ok(messages)
 }
 
@@ -196,7 +200,7 @@ pub(super) fn walkthrough<'a>(
         .find(|line| line.starts_with("Use the `submit_walkthrough` tool"))
         .ok_or("missing walkthrough output instruction")?;
     let content = rendered.replacen(tool_line, OUTPUT, 1);
-    Ok(vec![
+    let mut messages = vec![
         Message {
             role: "system",
             content: redact(&content),
@@ -205,5 +209,7 @@ pub(super) fn walkthrough<'a>(
             role: "user",
             content: "Generate the walkthrough for this PR. Respond with JSON only.".into(),
         },
-    ])
+    ];
+    instruct(&mut messages, config.instructions());
+    Ok(messages)
 }

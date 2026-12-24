@@ -15,6 +15,7 @@ use axum::{
 };
 use mira_core::confidence::Score;
 use mira_core::review::{Config, Plan};
+use mira_core::scheduler::PullRequest;
 use reqwest::{Client, Url, redirect};
 use serde::Deserialize;
 use serde_json::json;
@@ -78,6 +79,21 @@ struct Shared {
 }
 
 impl Shared {
+    /// The deployment config with the dashboard's rules and instructions.
+    /// Like Python, review without them if the database is unavailable.
+    async fn configured(&self, pr: &PullRequest) -> Config {
+        let mut config = self.config.clone();
+        if let Some(store) = &self.store
+            && let Err(reason) = store.configure(pr, &mut config).await
+        {
+            eprintln!(
+                "Mira rules and instructions not loaded for {}#{}: {reason}",
+                pr.repo, pr.number
+            );
+        }
+        config
+    }
+
     /// Handles that address the bot: the configured name and the App's slug.
     /// Text without a mention needs no lookup.
     async fn names(&self, text: &str) -> Vec<&str> {
