@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -13,7 +20,7 @@ class ReviewStatus:
     pr_number: int
     pr_title: str
     pr_url: str
-    status: str  # "reviewing", "completed", "failed"
+    status: str  # "queued", "reviewing", "completed", "failed"
     started_at: float = 0.0
     finished_at: float = 0.0
     error: str = ""
@@ -31,56 +38,88 @@ class ReviewTracker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, ReviewStatus] = {}
+        self._limit = 0
+        self._running = 0
+        self._waiting: OrderedDict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = (
+            OrderedDict()
+        )
 
     def _key(self, repo: str, pr_number: int) -> str:
         return f"{repo}#{pr_number}"
 
-    def start(self, repo: str, pr_number: int, pr_title: str, pr_url: str) -> None:
-        with self._lock:
-            key = self._key(repo, pr_number)
-            self._jobs[key] = ReviewStatus(
-                repo=repo,
-                pr_number=pr_number,
-                pr_title=pr_title,
-                pr_url=pr_url,
-                status="reviewing",
-                started_at=time.time(),
-            )
-
-    def try_start(self, repo: str, pr_number: int, pr_title: str, pr_url: str) -> bool:
-        """Atomically check and register. Returns False if already reviewing."""
+    def try_start(
+        self, repo: str, pr_number: int, pr_title: str, pr_url: str, limit: int
+    ) -> asyncio.Event | None:
+        """Register a review and return its admission signal, or None for a duplicate."""
         with self._lock:
             self._evict_old()
             key = self._key(repo, pr_number)
             existing = self._jobs.get(key)
-            if existing and existing.status == "reviewing":
-                return False
-            self._jobs[key] = ReviewStatus(
-                repo=repo,
-                pr_number=pr_number,
-                pr_title=pr_title,
-                pr_url=pr_url,
-                status="reviewing",
-                started_at=time.time(),
-            )
-            return True
+            if existing and existing.status in {"queued", "reviewing"}:
+                return None
 
-    def complete(self, repo: str, pr_number: int) -> None:
-        with self._lock:
-            key = self._key(repo, pr_number)
-            job = self._jobs.get(key)
-            if job:
-                job.status = "completed"
-                job.finished_at = time.time()
+            # During a burst, live dashboard edits take precedence over
+            # settings read by requests before they finished authorization.
+            if not self._running:
+                self._limit = limit
+            ready = asyncio.Event()
+            job = ReviewStatus(repo, pr_number, pr_title, pr_url, "queued")
+            self._jobs[key] = job
+            if self._limit and self._running >= self._limit:
+                self._waiting[key] = (asyncio.get_running_loop(), ready)
+                logger.info("Queued review for %s (%d waiting)", key, len(self._waiting))
+            else:
+                self._admit(job)
+                ready.set()
+            return ready
 
-    def fail(self, repo: str, pr_number: int, error: str = "") -> None:
+    def set_limit(self, limit: int) -> None:
+        """Resize the live queue from the dashboard's worker thread."""
         with self._lock:
-            key = self._key(repo, pr_number)
-            job = self._jobs.get(key)
-            if job:
-                job.status = "failed"
-                job.error = error
+            self._limit = limit
+            self._admit_waiters()
+
+    def _admit(self, job: ReviewStatus) -> None:
+        self._running += 1
+        job.status = "reviewing"
+        job.started_at = time.time()
+
+    def _admit_waiters(self) -> None:
+        # Reserve capacity under the lock before waking tasks, so a new
+        # arrival cannot take a slot promised to an older request.
+        while self._waiting and (not self._limit or self._running < self._limit):
+            key, (loop, ready) = self._waiting.popitem(last=False)
+            self._admit(self._jobs[key])
+            loop.call_soon_threadsafe(ready.set)
+
+    @asynccontextmanager
+    async def slot(
+        self, repo: str, number: int, title: str, url: str, limit: int
+    ) -> AsyncIterator[bool]:
+        """Claim a PR before waiting so duplicate pushes never join the queue."""
+        ready = self.try_start(repo, number, title, url, limit)
+        if not ready:
+            yield False
+            return
+
+        key = self._key(repo, number)
+        error = None
+        try:
+            await ready.wait()
+            yield True
+        except BaseException as exc:
+            error = str(exc)
+            raise
+        finally:
+            with self._lock:
+                job = self._jobs[key]
+                job.status = "completed" if error is None else "failed"
+                job.error = error or ""
                 job.finished_at = time.time()
+                # A cancelled waiter may already have been granted a slot.
+                if self._waiting.pop(key, None) is None:
+                    self._running -= 1
+                self._admit_waiters()
 
     def get_active(self) -> list[ReviewStatus]:
         with self._lock:

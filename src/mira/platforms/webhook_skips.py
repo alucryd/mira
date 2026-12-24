@@ -27,7 +27,7 @@ class SkipReason(Enum):
     PAUSED = "mira-paused", "Reviews are paused on this request."
     DENIED = "commands", "The command policy did not authorize this review request."
     NO_REMAINING = "review_rest", "There are no remaining files to review."
-    BUSY = "review_tracker", "A review is already running for this request."
+    BUSY = "review_tracker", "A review is already queued or running for this request."
     BOT = "bot", "Bot activity is ignored to prevent loops."
     NO_MENTION = "mention", "The comment does not mention Mira."
     NOT_PR = "comment", "The comment is not on a pull or merge request."

@@ -12,7 +12,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
-from mira.config import load_config
+from mira.config import MiraConfig, load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
@@ -98,6 +98,18 @@ def _help_message(bot_name: str) -> str:
     )
 
 
+def _review_engine(config: MiraConfig, provider: Any, bot_name: str) -> ReviewEngine:
+    """Allocate model clients only after a review has a slot."""
+    return ReviewEngine(
+        config=config,
+        llm=create_llm(llm_config_for("review", config.llm)),
+        provider=provider,
+        bot_name=bot_name,
+        indexing_llm=create_llm(llm_config_for("indexing", config.llm)),
+        security_llm=create_llm(llm_config_for("security", config.llm)),
+    )
+
+
 async def run_pr_review(
     provider: Any,
     owner: str,
@@ -118,47 +130,30 @@ async def run_pr_review(
     """
     repo_full = f"{owner}/{repo}"
 
-    # Atomically claim the slot — avoids stacking redundant runs when
-    # two concurrent webhooks arrive. Returns False if already reviewing.
-    if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
-        on_skip(SkipReason.BUSY)
-        logger.info("Review already in progress for %s, skipping", pr_url)
-        return
-
     config = load_config()
-    from mira.dashboard.models_config import llm_config_for
+    async with review_tracker.slot(
+        repo_full, number, pr_title, pr_url, config.review.max_concurrent_reviews
+    ) as admitted:
+        if not admitted:
+            on_skip(SkipReason.BUSY)
+            logger.info("Review already queued or running for %s, skipping", pr_url)
+            return
+        engine = _review_engine(config, provider, bot_name)
 
-    llm = create_llm(llm_config_for("review", config.llm))
-    indexing_llm = create_llm(llm_config_for("indexing", config.llm))
-    security_llm = create_llm(llm_config_for("security", config.llm))
-    engine = ReviewEngine(
-        config=config,
-        llm=llm,
-        provider=provider,
-        bot_name=bot_name,
-        indexing_llm=indexing_llm,
-        security_llm=security_llm,
-    )
+        from mira.dashboard.api import _app_db
 
-    from mira.dashboard.api import _app_db
+        # Keep visibility current — the blast-radius filter relies on it to avoid
+        # naming private repos in a public repo's review.
+        try:
+            _app_db.set_repo_visibility(owner, repo, is_private, platform=platform)
+        except sqlite3.OperationalError as exc:
+            logger.debug("set_repo_visibility failed (ignored): %s", exc)
 
-    # Keep visibility current — the blast-radius filter relies on it to avoid
-    # naming private repos in a public repo's review.
-    try:
-        _app_db.set_repo_visibility(owner, repo, is_private, platform=platform)
-    except sqlite3.OperationalError as exc:
-        logger.debug("set_repo_visibility failed (ignored): %s", exc)
+        repo_record = _app_db.get_repo(owner, repo, platform=platform)
+        is_indexed = bool(repo_record and repo_record.status == "ready")
 
-    repo_record = _app_db.get_repo(owner, repo, platform=platform)
-    is_indexed = bool(repo_record and repo_record.status == "ready")
-
-    logger.info("Reviewing %s (indexed=%s)", pr_url, is_indexed)
-    try:
+        logger.info("Reviewing %s (indexed=%s)", pr_url, is_indexed)
         result = await engine.review_pr(pr_url)
-        review_tracker.complete(repo_full, number)
-    except Exception as exc:
-        review_tracker.fail(repo_full, number, str(exc))
-        raise
 
     # The walkthrough comment already carries the "more accurate after indexing"
     # nudge for unindexed repos, so we don't post a separate note here — that
@@ -231,12 +226,6 @@ async def run_pr_command(
         logger.warning("Command %r cannot run through run_pr_command", command)
         return
 
-    from mira.dashboard.models_config import llm_config_for
-
-    llm = create_llm(llm_config_for("review", config.llm))
-    indexing_llm = create_llm(llm_config_for("indexing", config.llm))
-    security_llm = create_llm(llm_config_for("security", config.llm))
-
     is_review = command == "review"
     is_review_rest = command == "review_rest"
     is_help = command == "help"
@@ -247,6 +236,7 @@ async def run_pr_command(
         logger.info("Help requested on %s by @%s", pr_url, actor)
         return
 
+    remaining_paths = None
     if is_review_rest:
         from mira.dashboard.api import _app_db
 
@@ -260,49 +250,24 @@ async def run_pr_command(
                 "PR has already been covered. 🎉",
             )
             return
-        engine = ReviewEngine(
-            config=config,
-            llm=llm,
-            provider=provider,
-            bot_name=bot_name,
-            indexing_llm=indexing_llm,
-            security_llm=security_llm,
-        )
-        engine._review_only_paths = set(progress.skipped_paths)  # type: ignore[attr-defined]
-        if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
-            on_skip(SkipReason.BUSY)
-            logger.info("Review already in progress for %s, skipping", pr_url)
-            return
-        logger.info(
-            "review-rest on %s by @%s — %d file(s)", pr_url, actor, len(progress.skipped_paths)
-        )
-        try:
+
+        remaining_paths = set(progress.skipped_paths)
+
+    if is_review or is_review_rest:
+        async with review_tracker.slot(
+            repo_full, number, pr_title, pr_url, config.review.max_concurrent_reviews
+        ) as admitted:
+            if not admitted:
+                on_skip(SkipReason.BUSY)
+                logger.info("Review already queued or running for %s, skipping", pr_url)
+                return
+            engine = _review_engine(config, provider, bot_name)
+            if remaining_paths is not None:
+                engine._review_only_paths = remaining_paths  # type: ignore[attr-defined]
+            logger.info("%s triggered for %s by @%s", command, pr_url, actor)
             await engine.review_pr(pr_url)
-            review_tracker.complete(repo_full, number)
-        except Exception as exc:
-            review_tracker.fail(repo_full, number, str(exc))
-            raise
-    elif is_review:
-        engine = ReviewEngine(
-            config=config,
-            llm=llm,
-            provider=provider,
-            bot_name=bot_name,
-            indexing_llm=indexing_llm,
-            security_llm=security_llm,
-        )
-        if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
-            on_skip(SkipReason.BUSY)
-            logger.info("Review already in progress for %s, skipping", pr_url)
-            return
-        logger.info("Re-review triggered for %s by @%s", pr_url, actor)
-        try:
-            await engine.review_pr(pr_url)
-            review_tracker.complete(repo_full, number)
-        except Exception as exc:
-            review_tracker.fail(repo_full, number, str(exc))
-            raise
     else:
+        llm = create_llm(llm_config_for("review", config.llm))
         pr_info = await provider.get_pr_info(pr_url)
         diff_text = await provider.get_pr_diff(pr_info)
         messages = build_conversation_prompt(

@@ -116,7 +116,7 @@ async def test_handle_pr_event(
     mock_app_auth: AsyncMock,
 ) -> None:
     """PR event creates engine and calls review_pr."""
-    mock_config.return_value = MagicMock()
+    mock_config.return_value = MiraConfig()
     mock_engine = AsyncMock()
     mock_engine.review_pr = AsyncMock(return_value=ReviewResult(summary="ok"))
     mock_engine_cls.return_value = mock_engine
@@ -186,7 +186,7 @@ async def test_completed_review_fires_review_completed(
 ) -> None:
     """A finished review fires review.completed with repo/PR/count data (and
     NOT high-severity when the comments are below warning)."""
-    mock_config.return_value = MagicMock()
+    mock_config.return_value = MiraConfig()
     result = ReviewResult(
         summary="ok",
         comments=[_comment(Severity.SUGGESTION)],
@@ -214,7 +214,7 @@ async def test_completed_review_payload_keeps_delivery_separate_from_findings(
 ):
     from mira.review_outcome import DeliveryStatus, ReviewOutcome
 
-    mock_config.return_value = MagicMock()
+    mock_config.return_value = MiraConfig()
     result = ReviewResult(comments=[_comment(Severity.SUGGESTION)])
     result.outcome = ReviewOutcome(2, 1, 0, 0, 1, DeliveryStatus.UNKNOWN, "complete")
     dispatch = await _run_pr_handler(result, mock_engine_cls, mock_app_auth)
@@ -237,7 +237,7 @@ async def test_blocker_comment_also_fires_high_severity(
     mock_app_auth: AsyncMock,
 ) -> None:
     """A review with a blocker/warning fires both completed and high_severity."""
-    mock_config.return_value = MagicMock()
+    mock_config.return_value = MiraConfig()
     result = ReviewResult(
         summary="bad",
         comments=[_comment(Severity.BLOCKER), _comment(Severity.NITPICK)],
@@ -262,7 +262,7 @@ async def test_failed_review_fires_review_failed(
     mock_app_auth: AsyncMock,
 ) -> None:
     """A review that raises fires review.failed (and not review.completed)."""
-    mock_config.return_value = MagicMock()
+    mock_config.return_value = MiraConfig()
     mock_dispatch = await _run_pr_handler(RuntimeError("boom"), mock_engine_cls, mock_app_auth)
 
     events = _events(mock_dispatch)
