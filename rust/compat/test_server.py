@@ -72,6 +72,11 @@ class Services(BaseHTTPRequestHandler):
             assert ref == sim.sha
             content = sim.files.get(unquote(path))
             return self.send(404 if content is None else 200, content or "")
+        if "/comments?" in self.path:
+            if sim.review_comments is None:
+                return self.send(500, "private-canary")
+            page = int(self.path.rsplit("page=", 1)[1]) - 1
+            return self.send(200, sim.review_comments[page * 100 :][:100])
         if "/pulls/comments/" in self.path:
             index = int(self.path.rsplit("/", 1)[1]) - 100
             if index >= len(sim.threads):
@@ -172,6 +177,7 @@ class Simulation:
         self.resolved = []
         self.unresolvable = set()
         self.threads = []
+        self.review_comments = []
         self.history = {
             "data": {
                 "viewer": {"login": "mira[bot]"},
@@ -229,6 +235,9 @@ class Simulation:
                     "number": n,
                     "head": {"sha": self.sha},
                     "merged": action == "closed",
+                    "merged_by": {"login": "merger"} if action == "closed" else None,
+                    "html_url": f"https://github.com/demo/repo/pull/{n}",
+                    "user": {"login": "author"},
                     "base": {"ref": branch},
                     "body": description,
                     "labels": [{"name": name} for name in labels],
@@ -958,11 +967,13 @@ MARKER = "<!-- mira:reply -->"
 WARNING = "**Bug**  \n⚠️ Warning\n\n**{title}**\n\nThe total is **wrong**.\n\n```suggestion\nx\n```"
 
 
-def add_thread(sim, name, path="src/cart.rs", *, line=2, body=None, outdated=False, **author):
+def add_thread(
+    sim, name, path="src/cart.rs", *, line=2, body=None, outdated=False, resolved=False, **author
+):
     sim.threads.append(
         {
             "id": name,
-            "isResolved": False,
+            "isResolved": resolved,
             "isOutdated": outdated,
             "comments": {
                 "nodes": [

@@ -1,12 +1,22 @@
 """History written by either backend must be readable by the other."""
 
+import asyncio
 import json
 import subprocess
 import time
 
-from test_server import DIFF, REPLY, add_thread, serve, verdicts, walkthrough  # noqa: F401
+from test_server import (  # noqa: F401
+    DIFF,
+    MARKER,
+    REPLY,
+    WARNING,
+    add_thread,
+    serve,
+    verdicts,
+    walkthrough,
+)
 
-from mira.analysis.feedback import synthesize_rules
+from mira.analysis.feedback import synthesize_from_human_reviews, synthesize_rules
 from mira.config import MiraConfig
 from mira.dashboard.db import PRReviewProgress
 from mira.llm.prompts.operator import render_operator_instructions
@@ -326,3 +336,199 @@ def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # no
             index.delete_review_context(context.id)
         with index._cursor() as cur:
             cur.execute("DELETE FROM learned_rules")
+
+
+def forget(index):
+    with index._cursor() as cur:
+        cur.execute("DELETE FROM learned_rules")
+        cur.execute("DELETE FROM feedback_events")
+
+
+def wait_for(check):
+    deadline = time.monotonic() + 4
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert check()
+
+
+def learned(index):
+    return sorted(
+        (r.id, r.rule_text, r.source_signal, r.category, r.path_pattern, r.sample_count, r.status)
+        for r in index.list_learned_rules()
+    )
+
+
+def said(text, user="dev", kind="User", **location):
+    return {
+        "node_id": "x",
+        "path": "src/cart.rs",
+        "line": None,
+        "original_line": 4,
+        "body": text,
+        "user": {"login": user, "type": kind},
+        **location,
+    }
+
+
+class Recorder:
+    def __init__(self, reply):
+        self.reply = reply
+
+    async def complete(self, messages, **_):
+        self.messages = messages
+        return self.reply
+
+
+def test_learns_from_a_merge_like_python(serve, database):  # noqa: F811
+    url, _, index = database
+    forget(index)
+    base = {"pr_number": 50, "pr_url": "", "comment_severity": "warning", "actor": "dev"}
+    for line, title in [(7, ""), (3, "moved")]:
+        index.record_feedback(
+            **base,
+            comment_path="src/cart.rs",
+            comment_line=line,
+            comment_category="",
+            comment_title=title,
+            signal="rejected",
+        )
+    # Decided rules are named in the prompt. Older undecided ones are replaced.
+    kept = index.upsert_learned_rule("Kept", "human_pattern", "human_review", "kept", 2)
+    index.set_learned_rule_status(kept.id, "rejected")
+    index.upsert_learned_rule("Outdated", "human_pattern", "human_review", "old", 2)
+    answer = json.dumps(
+        {
+            "rules": [
+                {"rule": "Avoid é.", "rationale": "They said so.", "evidence_count": 9},
+                {"rule": "Test everything."},
+                {"rule": " "},
+            ]
+        }
+    )
+    with serve(publish=True, database=url, filters={"blocked_authors": ["dev"]}) as sim:
+        for n in range(5):
+            add_thread(sim, f"kept {n}", line=20 + n, resolved=n % 2 == 0)
+        add_thread(sim, "same line", line=7)
+        add_thread(sim, "moved", line=30)
+        add_thread(sim, "person", login="dev", body="Mine")
+        sim.review_comments = [
+            *[said("noise", "other[bot]", "Bot") for _ in range(99)],
+            said("Use the helper\x00 here", line=8),
+            said("  Needs a test\n", "ann"),
+            said("@miracodeai reject"),
+            said(f"Mira's answer\n\n{MARKER}"),
+            said(WARNING.format(title="Mira's finding")),
+            said("x" * 3000, None),
+        ]
+        sim.review_comments[-1]["user"] = None
+        assert sim.webhook(50, "closed")[1]["status"] == "processing"
+        call = sim.call()
+        assert call.body["temperature"] == 0
+        call.reply(answer)
+        wait_for(lambda: "Outdated" not in str(learned(index)))
+
+        events = [e for e in index.list_feedback() if e.signal != "rejected"]
+        accepted = [e for e in events if e.signal == "accepted"]
+        assert sorted(e.comment_title for e in accepted) == [f"kept {n}" for n in range(5)]
+        assert {(e.comment_category, e.comment_severity, e.actor) for e in accepted} == {
+            ("bug", "warning", "merger")
+        }
+        assert {e.pr_url for e in events} == {"https://github.com/demo/repo/pull/50"}
+        human = sorted(
+            (e.actor, e.comment_line, e.comment_title) for e in events if e.signal == "human_review"
+        )
+        assert human == [
+            ("", 4, "x" * 2000),
+            ("ann", 4, "Needs a test"),
+            ("dev", 8, "Use the helper here"),
+        ]
+
+        # Python finds the same rules already in place, under the same keys.
+        rules = learned(index)
+        assert len(rules) == 4 and "5/5 accepted, 100%" in str(rules)
+        assert synthesize_rules(index) == 1
+        python = Recorder(answer)
+        assert asyncio.run(synthesize_from_human_reviews(index, python)) == 2
+        assert learned(index) == rules
+        (sent,), (expected,) = call.body["messages"], python.messages
+        assert "[rejected] Kept" in sent["content"] and "by @ann" in sent["content"]
+        assert sorted(sent["content"].split()) == sorted(expected["content"].split())
+
+        # GitHub may deliver a merge twice.
+        sim.webhook(50, "closed")
+        time.sleep(0.3)
+        assert sim.calls.empty() and learned(index) == rules
+        assert len(index.list_feedback()) == len(events) + 2
+    forget(index)
+
+
+def test_failed_or_read_only_merges_record_nothing(serve, database):  # noqa: F811
+    url, _, index = database
+    forget(index)
+    with serve(publish=True, database=url) as sim:
+        sim.expected_error = "learning failed for demo/repo#51: comment lookup failed"
+        add_thread(sim, "finding")
+        sim.review_comments = None
+        sim.webhook(51, "closed")
+        wait_for(lambda: any("/comments?" in path for path, _ in sim.gets))
+        time.sleep(0.2)
+        assert index.list_feedback() == []
+        # A later delivery can still succeed. One comment shows no pattern.
+        sim.review_comments = [said("Only one")]
+        sim.webhook(51, "closed")
+        wait_for(lambda: len(index.list_feedback()) == 2)
+        assert sim.calls.empty()
+    forget(index)
+    with serve(database=url) as sim:
+        add_thread(sim, "finding")
+        assert sim.webhook(52, "closed")[1]["status"] == "processing"
+        time.sleep(0.2)
+        assert sim.gets == [] and sim.graphql == [] and index.list_feedback() == []
+
+
+def test_counts_feedback_like_python_after_a_review(serve, database):  # noqa: F811
+    url, _, index = database
+    forget(index)
+    signals = [
+        ("bug", "src/a.rs", 4, 0),  # one directory
+        ("bug", "a.rs", 0, 16),  # and accepted often enough
+        ("style", "lib/a.rs", 5, 9),  # everywhere
+        ("clarity", "a.rs", 4, 0),  # no directory
+        ("security", "src/a.rs", 1, 7),  # 87.5%
+        ("performance", "src/a.rs", 2, 7),  # below 80%
+        ("other", "src/a.rs", 0, 4),  # too few
+        ("unknown", "src/a.rs", 9, 0),
+        ("", "src/a.rs", 9, 0),
+    ]
+    index.record_bulk_feedback(
+        [
+            {
+                "pr_number": 1,
+                "pr_url": "",
+                "comment_path": path,
+                "comment_line": 1,
+                "comment_category": category,
+                "comment_severity": "",
+                "comment_title": "",
+                "signal": signal,
+                "actor": "dev",
+            }
+            for category, path, rejected, accepted in signals
+            for signal in ["rejected"] * rejected + ["accepted"] * accepted
+        ]
+    )
+    with serve(publish=True, database=url, review={"walkthrough": False}) as sim:
+        sim.webhook(53)
+        sim.call().reply()
+        assert sim.result()["result"]["history_saved"] is True
+    rules = learned(index)
+    assert sorted(r[3:5] for r in rules) == [
+        ("bug", ""),
+        ("bug", "src/**"),
+        ("security", ""),
+        ("style", ""),
+    ]
+    assert {r[6] for r in rules} == {"pending"}
+    assert synthesize_rules(index) == 4
+    assert learned(index) == rules
+    forget(index)

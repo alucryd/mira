@@ -4,6 +4,7 @@ use crate::{
     Result, Shared, command,
     delivery::{Check, Delivery, Receipt, Review},
     github::{State, Target},
+    learn,
     model::Usage,
     resolve,
     store::Record,
@@ -114,7 +115,20 @@ impl Dispatcher {
             return "processing";
         }
         if trigger.merged {
-            self.apply(Event::Merged { pr }, Job::default());
+            self.apply(Event::Merged { pr: pr.clone() }, Job::default());
+            if let Some(merge) = trigger.lesson {
+                let work = learn::run(
+                    self.shared.clone(),
+                    pr,
+                    trigger.installation,
+                    merge,
+                    self.alive.subscribe(),
+                );
+                self.tasks.spawn(async {
+                    work.await;
+                    Ok(Value::Null)
+                });
+            }
             return "processing";
         }
         if let Some(sha) = trigger.push {
@@ -339,11 +353,15 @@ async fn review(
     if let (Some(store), Some(record)) = (&shared.store, record) {
         let saved = store.record(&pr, &record).await;
         output["history_saved"] = json!(saved.is_ok());
-        if let Err(reason) = saved {
-            eprintln!(
-                "Mira review history not saved for {}#{}: {reason}",
-                pr.repo, pr.number
-            );
+        let (what, result) = match saved {
+            Ok(()) => (
+                "learned rules not updated",
+                store.suggest_patterns(&pr).await,
+            ),
+            failure => ("review history not saved", failure),
+        };
+        if let Err(reason) = result {
+            eprintln!("Mira {what} for {}#{}: {reason}", pr.repo, pr.number);
         }
     }
     Ok(output)

@@ -3,6 +3,7 @@ mod command;
 mod delivery;
 mod dispatch;
 mod github;
+mod learn;
 mod model;
 mod resolve;
 mod store;

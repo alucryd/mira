@@ -60,7 +60,7 @@ pub(crate) struct Inline {
 
 /// Hidden in every comment Mira writes here. With a personal token they come
 /// from a normal account, and their mentions must not trigger an answer.
-const MARKER: &str = "<!-- mira:reply -->";
+pub(crate) const MARKER: &str = "<!-- mira:reply -->";
 
 // Capture whole handles, so `@mira-bot` never reads as `@mira` plus text.
 static MENTION: LazyLock<Regex> =
@@ -80,7 +80,7 @@ pub(crate) fn ignores(text: &str, names: &[&str]) -> bool {
 }
 
 /// The text without the bot's handles, or None if it is not addressed.
-fn addressed(text: &str, names: &[&str]) -> Option<String> {
+pub(crate) fn addressed(text: &str, names: &[&str]) -> Option<String> {
     if text.contains(MARKER) || !MENTION.captures_iter(text).any(|c| is_bot(names, &c)) {
         return None;
     }
@@ -132,7 +132,7 @@ pub(crate) fn parse(text: &str, names: &[&str]) -> Option<Verb> {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct Actor {
     pub login: String,
     #[serde(default)]
@@ -390,12 +390,12 @@ fn signed(text: &str) -> String {
 }
 
 /// Prompt size in characters, with the same reserve as the review chunks.
-fn room(shared: &Shared) -> usize {
+pub(crate) fn room(shared: &Shared) -> usize {
     shared.config.llm.max_context_tokens.saturating_sub(2000) * 4
 }
 
 /// Wait for a turn and the reply, but never hold up a shutdown.
-async fn complete(
+pub(crate) async fn complete(
     shared: &Shared,
     messages: Vec<Message>,
     temperature: Option<f64>,

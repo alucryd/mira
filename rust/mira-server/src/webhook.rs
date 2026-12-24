@@ -3,6 +3,7 @@ use crate::{
     command::{Actor, Inline, PAUSE_LABEL, Verb, ignores, parse, parse_inline},
     dispatch::Command,
     github::{Branch, Head, Label, valid_name, valid_sha},
+    store::Merge,
 };
 use axum::{
     Json,
@@ -162,6 +163,10 @@ struct Pr {
     body: Option<String>,
     #[serde(default)]
     labels: Vec<Label>,
+    #[serde(default)]
+    html_url: String,
+    user: Option<User>,
+    merged_by: Option<User>,
 }
 
 pub(crate) struct Trigger {
@@ -170,6 +175,8 @@ pub(crate) struct Trigger {
     pub installation: Option<u64>,
     pub push: Option<String>,
     pub merged: bool,
+    /// Set if this merge should be learned from.
+    pub lesson: Option<Merge>,
     pub skip: Option<&'static str>,
     pub command: Option<(Verb, Actor)>,
 }
@@ -315,6 +322,7 @@ async fn comment(
         installation: installation(shared, data.installation, true)?,
         push: None,
         merged: false,
+        lesson: None,
         skip: None,
         command: Some((verb, actor)),
     }))
@@ -341,6 +349,7 @@ async fn pull_request(
     } else {
         None
     };
+    let login = |user: Option<User>| user.map(|u| u.login).unwrap_or_default();
     let sender = data.sender.map(|u| u.login).unwrap_or_default();
     let skip = if !shared.policy.accepts_sender(&sender) || (push.is_some() && !shared.on_sync) {
         Some("ignored")
@@ -350,6 +359,14 @@ async fn pull_request(
             .policy
             .skip(&repo, &pr.base, pr.body.as_deref(), &pr.labels, &names)
     };
+    // As in Python, the author and branch filters do not apply to learning.
+    let lesson =
+        (merged && shared.publish && shared.store.is_some() && !shared.policy.is_self(&sender))
+            .then(|| Merge {
+                url: pr.html_url,
+                author: login(pr.user),
+                by: login(pr.merged_by),
+            });
     Ok(Some(Trigger {
         delivery: header(headers, "x-github-delivery").to_owned(),
         installation: installation(shared, data.installation, !merged && skip.is_none())?,
@@ -360,6 +377,7 @@ async fn pull_request(
         },
         push,
         merged,
+        lesson,
         skip,
         command: None,
     }))

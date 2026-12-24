@@ -31,6 +31,11 @@ pub(super) static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
         include_str!("../../../../src/mira/llm/prompts/templates/thread_reply.jinja2"),
     )
     .expect("valid reply template");
+    env.add_template(
+        "synthesize_feedback",
+        include_str!("../../../../src/mira/llm/prompts/templates/synthesize_feedback.jinja2"),
+    )
+    .expect("valid learning template");
     env
 });
 

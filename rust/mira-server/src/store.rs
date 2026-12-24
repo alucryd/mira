@@ -10,7 +10,10 @@ use crate::{
 };
 use mira_core::{
     confidence::Severity,
-    review::{Comment, Config, Rule},
+    review::{
+        Comment, Config, Rule,
+        learn::{Decided, Feedback, HumanComment, Suggestion, patterns},
+    },
     scheduler::PullRequest,
 };
 use serde_json::{Value, json};
@@ -34,6 +37,25 @@ pub(crate) struct Progress {
     /// Size-limited or failed files that `review-rest` can retry.
     pub remaining: BTreeSet<String>,
     passes: i32,
+}
+
+/// How a pull request was merged.
+pub(crate) struct Merge {
+    pub url: String,
+    pub author: String,
+    pub by: String,
+}
+
+/// One row of feedback on a merged pull request.
+pub(crate) struct Event {
+    pub path: String,
+    pub line: u64,
+    pub category: &'static str,
+    pub severity: &'static str,
+    /// The body for human reviews, as in Python.
+    pub title: String,
+    pub signal: &'static str,
+    pub actor: String,
 }
 
 /// Everything to persist about one finished review.
@@ -112,11 +134,11 @@ impl Store {
             .await
             .map_err(failed)?;
         for check in [
-            "SELECT owner, repo, rule_text, sample_count, active, status FROM learned_rules LIMIT 0",
+            "SELECT owner, repo, rule_text, source_signal, category, path_pattern, sample_count, active, status FROM learned_rules LIMIT 0",
             "SELECT owner, repo, title, content, updated_at FROM review_context LIMIT 0",
             "SELECT title, content, enabled, updated_at FROM global_rules LIMIT 0",
             "SELECT key, value FROM settings LIMIT 0",
-            "SELECT owner, repo, pr_number, comment_category, signal, actor FROM feedback_events LIMIT 0",
+            "SELECT owner, repo, pr_number, comment_category, signal, actor, pr_author FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
             "SELECT owner, repo, review_id, severity, github_comment_id FROM review_comments LIMIT 0",
@@ -255,6 +277,173 @@ impl Store {
         .map_err(failed)
     }
 
+    /// Record a merge once, then update the counted rules. Returns whether it
+    /// was new.
+    pub async fn merged(
+        &self,
+        pr: &PullRequest,
+        merge: &Merge,
+        findings: Vec<Event>,
+        human: Vec<Event>,
+    ) -> Result<bool> {
+        let (owner, repo, number) = coordinates(pr)?;
+        let mut tx = self.rules(pr).await?;
+        let known: Vec<(String, String, i32, String)> = sqlx::query_as(
+            "SELECT signal, comment_path, comment_line, comment_title FROM feedback_events \
+             WHERE owner=$1 AND repo=$2 AND pr_number=$3",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(failed)?;
+        if known
+            .iter()
+            .any(|(signal, ..)| signal == "accepted" || signal == "human_review")
+        {
+            return Ok(false);
+        }
+        // Later pushes can move a rejected finding, so also match its title.
+        let rejected = |e: &Event| {
+            known.iter().any(|(signal, path, line, title)| {
+                signal == "rejected"
+                    && *path == e.path
+                    && (*line == int(e.line) || (!title.is_empty() && *title == text(&e.title)))
+            })
+        };
+        let now = now()?;
+        for event in findings.iter().filter(|e| !rejected(e)).chain(&human) {
+            sqlx::query(
+                "INSERT INTO feedback_events (owner, repo, pr_number, pr_url, comment_path, \
+                 comment_line, comment_category, comment_severity, comment_title, signal, actor, \
+                 pr_author, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            )
+            .bind(owner)
+            .bind(repo)
+            .bind(number)
+            .bind(&merge.url)
+            .bind(&event.path)
+            .bind(int(event.line))
+            .bind(event.category)
+            .bind(event.severity)
+            .bind(text(&event.title))
+            .bind(event.signal)
+            .bind(&event.actor)
+            .bind(&merge.author)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
+        count_patterns(&mut tx, owner, repo).await?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
+    }
+
+    /// Update the rules that follow from counting feedback.
+    pub async fn suggest_patterns(&self, pr: &PullRequest) -> Result<()> {
+        let (owner, repo, _) = coordinates(pr)?;
+        let mut tx = self.rules(pr).await?;
+        count_patterns(&mut tx, owner, repo).await?;
+        tx.commit().await.map_err(failed)
+    }
+
+    /// Recent human comments, newest first, and the rules admins decided on.
+    pub async fn human_reviews(
+        &self,
+        pr: &PullRequest,
+        authors: bool,
+    ) -> Result<(Vec<HumanComment>, Vec<Decided>)> {
+        let (owner, repo, _) = coordinates(pr)?;
+        let comments: Vec<(String, i32, String, String)> = sqlx::query_as(
+            "SELECT comment_path, comment_line, actor, comment_title FROM \
+             (SELECT * FROM feedback_events WHERE owner=$1 AND repo=$2 \
+             ORDER BY created_at DESC LIMIT 500) recent \
+             WHERE signal='human_review' ORDER BY created_at DESC, id",
+        )
+        .bind(owner)
+        .bind(repo)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        let decided: Vec<(String, String)> = sqlx::query_as(
+            "SELECT status, rule_text FROM learned_rules \
+             WHERE owner=$1 AND repo=$2 AND status<>'pending' ORDER BY updated_at DESC",
+        )
+        .bind(owner)
+        .bind(repo)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        let comments = comments
+            .into_iter()
+            .map(|(path, line, author, body)| HumanComment {
+                path,
+                line,
+                author: authors.then_some(author),
+                body,
+            })
+            .collect();
+        let decided = decided
+            .into_iter()
+            .map(|(status, rule_text)| Decided { status, rule_text })
+            .collect();
+        Ok((comments, decided))
+    }
+
+    /// Replace the undecided rules drawn from human reviews.
+    pub async fn suggest(&self, pr: &PullRequest, mut rules: Vec<Suggestion>) -> Result<()> {
+        let (owner, repo, _) = coordinates(pr)?;
+        let mut tx = self.rules(pr).await?;
+        let decided: Vec<String> = sqlx::query_scalar(
+            "SELECT path_pattern FROM learned_rules WHERE owner=$1 AND repo=$2 \
+             AND source_signal='human_pattern' AND status<>'pending'",
+        )
+        .bind(owner)
+        .bind(repo)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(failed)?;
+        rules.retain(|rule| !decided.contains(&rule.pattern));
+        if rules.is_empty() {
+            return Ok(());
+        }
+        for rule in &rules {
+            upsert(&mut tx, owner, repo, rule).await?;
+        }
+        let patterns: Vec<_> = rules.into_iter().map(|rule| rule.pattern).collect();
+        sqlx::query(
+            "DELETE FROM learned_rules WHERE owner=$1 AND repo=$2 AND status='pending' \
+             AND source_signal='human_pattern' AND path_pattern<>ALL($3)",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(patterns)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)
+    }
+
+    /// The tables have no unique keys, so take turns changing a repository's rules.
+    async fn rules(&self, pr: &PullRequest) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // Fail rather than wait forever behind a stuck session.
+        for query in [
+            "SET LOCAL lock_timeout='10s'",
+            "SET LOCAL statement_timeout='20s'",
+        ] {
+            sqlx::query(query).execute(&mut *tx).await.map_err(failed)?;
+        }
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mira-rules:' || $1, 0))")
+            .bind(&pr.repo)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        Ok(tx)
+    }
+
     /// Commit the event, its comments and the progress together or not at all.
     pub async fn record(&self, pr: &PullRequest, review: &Record) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(20), self.write(pr, review))
@@ -359,6 +548,81 @@ impl Store {
         .map_err(failed)?;
         tx.commit().await.map_err(failed)
     }
+}
+
+async fn count_patterns(tx: &mut Transaction<'_, Postgres>, owner: &str, repo: &str) -> Result<()> {
+    let events: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT comment_category, comment_path, signal FROM \
+         (SELECT * FROM feedback_events WHERE owner=$1 AND repo=$2 \
+         ORDER BY created_at DESC LIMIT 2000) recent WHERE signal IN ('accepted', 'rejected')",
+    )
+    .bind(owner)
+    .bind(repo)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(failed)?;
+    let events: Vec<_> = events
+        .into_iter()
+        .map(|(category, path, signal)| Feedback {
+            category,
+            path,
+            accepted: signal == "accepted",
+        })
+        .collect();
+    for rule in patterns(&events) {
+        upsert(tx, owner, repo, &rule).await?;
+    }
+    Ok(())
+}
+
+/// New rules wait for an admin. Existing ones keep their status, and rejected
+/// ones also keep the text that was rejected.
+async fn upsert(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    repo: &str,
+    rule: &Suggestion,
+) -> Result<()> {
+    let now = now()?;
+    let known = sqlx::query(
+        "UPDATE learned_rules SET \
+         rule_text=CASE WHEN status='rejected' THEN rule_text ELSE $5 END, \
+         source_signal=CASE WHEN status='rejected' THEN source_signal ELSE $6 END, \
+         sample_count=CASE WHEN status='rejected' THEN sample_count ELSE $7 END, \
+         updated_at=CASE WHEN status='rejected' THEN updated_at ELSE $8 END \
+         WHERE owner=$1 AND repo=$2 AND category=$3 AND path_pattern=$4",
+    )
+    .bind(owner)
+    .bind(repo)
+    .bind(&rule.category)
+    .bind(&rule.pattern)
+    .bind(text(&rule.text))
+    .bind(rule.source)
+    .bind(int(rule.samples))
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map_err(failed)?;
+    if known.rows_affected() > 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO learned_rules (owner, repo, category, path_pattern, rule_text, \
+         source_signal, sample_count, active, status, created_at, updated_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,1,'pending',$8,$8)",
+    )
+    .bind(owner)
+    .bind(repo)
+    .bind(&rule.category)
+    .bind(&rule.pattern)
+    .bind(text(&rule.text))
+    .bind(rule.source)
+    .bind(int(rule.samples))
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(failed)
 }
 
 impl Progress {

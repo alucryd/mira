@@ -113,7 +113,8 @@ follows what is set in the Python dashboard.
   ignores all other dashboard settings for now.
 - Enabled global rules (the 20 most recently updated) and all rules of the
   repository are added to the review prompt.
-- Learned rules apply once approved. The ten with the most samples are used.
+- [Learned rules](#learn-from-feedback) apply once approved. The ten with the
+  most samples are used.
 
 Changes take effect on the next review without a restart. If the database is
 unavailable, the review runs with the YAML instructions only and stderr says so.
@@ -174,8 +175,7 @@ resolved.
 
 With the [shared database](#share-review-history-with-python), replies appear in
 the Python dashboard and each rejection is stored with the finding's category,
-severity and title. The Python server turns repeated rejections into
-[learned rules](#guide-reviews) that wait for approval in the dashboard.
+severity and title, so that Mira can [learn from it](#learn-from-feedback).
 
 Questions and replies need `--publish` and the `ask` permission. They use the
 review model one at a time, so allow for one request on top of the
@@ -183,6 +183,26 @@ review model one at a time, so allow for one request on top of the
 cut at the end. Everything Mira posts in answer to a comment carries a hidden
 `<!-- mira:reply -->` marker, which keeps it from answering itself when it runs
 with a personal token.
+
+## Learn from feedback
+
+With `--publish` and the [shared database](#share-review-history-with-python),
+Mira suggests rules in the same way as Python. Each waits in the dashboard until
+an admin approves it. Subscribe to **Pull requests** so merges reach the server.
+
+- When a pull request is merged, findings nobody rejected count as accepted.
+  Comments people left on the diff are stored too.
+- Counts lead to rules after each merge and each published review. For example,
+  five rejections in one category suggest raising the bar for it.
+- If the merge added human comments, the review model looks for patterns in the
+  50 most recent ones. This is one request, queued with
+  [questions and replies](#reply-to-findings). Older comments are left out if they
+  exceed `llm.max_context_tokens`.
+- Set `llm.include_author_metadata: false` to keep comment authors out of that
+  prompt.
+
+A merge is recorded once. If GitHub cannot be read, nothing is recorded and
+stderr says so. Author and branch filters do not apply to learning.
 
 ## Share review history with Python
 

@@ -1,6 +1,6 @@
 //! GitHub API access. Construct every request from a trusted API base and
 //! validated repository coordinates, never from URLs supplied by a webhook.
-use crate::{Result, base_url, limited_body};
+use crate::{Result, base_url, command::Actor, limited_body};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use mira_core::scheduler::PullRequest;
 use reqwest::{Client, Url};
@@ -418,8 +418,38 @@ impl Target<'_> {
             .map_err(|_| "file is not text")
     }
 
+    /// Every comment on a line of the diff, by anyone.
+    pub async fn review_comments(&self) -> Result<Vec<ReviewComment>> {
+        let mut comments = vec![];
+        for page in 1.. {
+            let path = format!("pulls/{}/comments?per_page=100&page={page}", self.pr.number);
+            let response = self
+                .request(reqwest::Method::GET, &path)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|_| "comment lookup failed")?;
+            let batch: Vec<ReviewComment> =
+                serde_json::from_slice(&limited_body(response, 16 * 1024 * 1024).await?)
+                    .map_err(|_| "invalid comment response")?;
+            let last = batch.len() < 100;
+            comments.extend(batch);
+            if last {
+                break;
+            }
+        }
+        Ok(comments)
+    }
+
     /// Unresolved threads the bot opened, including outdated ones.
     pub async fn threads(&self) -> Result<Vec<Thread>> {
+        let mut threads = self.all_threads().await?;
+        threads.retain(|t| !t.resolved);
+        Ok(threads)
+    }
+
+    /// Every thread the bot opened.
+    pub async fn all_threads(&self) -> Result<Vec<Thread>> {
         const QUERY: &str = r#"query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
             viewer { login }
             repository(owner:$owner,name:$repo){ pullRequest(number:$number){
@@ -443,9 +473,6 @@ impl Target<'_> {
                 .trim_end_matches("[bot]");
             let page = &data["data"]["repository"]["pullRequest"]["reviewThreads"];
             for thread in page["nodes"].as_array().ok_or("missing review threads")? {
-                if thread["isResolved"] != false {
-                    continue;
-                }
                 let first = &thread["comments"]["nodes"][0];
                 let Some(author) = first["author"]["login"].as_str() else {
                     continue;
@@ -459,6 +486,7 @@ impl Target<'_> {
                 threads.push(Thread {
                     id: thread["id"].as_str().unwrap_or_default().into(),
                     root: first["id"].as_str().unwrap_or_default().into(),
+                    resolved: thread["isResolved"] != false,
                     outdated: thread["isOutdated"] != false,
                     path: first["path"].as_str().unwrap_or_default().into(),
                     line: first["line"]
@@ -491,12 +519,18 @@ pub(crate) struct ReviewComment {
     pub node_id: String,
     #[serde(default)]
     pub body: String,
+    #[serde(default)]
+    pub path: String,
+    pub line: Option<u64>,
+    pub original_line: Option<u64>,
+    pub user: Option<Actor>,
 }
 
 pub(crate) struct Thread {
     pub id: String,
     /// Node ID of the comment that opened the thread.
     pub root: String,
+    pub resolved: bool,
     pub outdated: bool,
     pub path: String,
     pub line: u64,

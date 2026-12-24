@@ -150,11 +150,15 @@ one at a time.
   when it learns rules. Only Mira's own open findings can be rejected, model
   calls for comments run one at a time, and long diffs are cut to the context.
 - Done. [Rules and custom instructions](README.md#guide-reviews) from the YAML
-  and the dashboard reach the same prompts as in Python. Learning new rules
-  still happens in the Python server.
-- Learn rules in Rust. Python does this after each review it posts and on each
-  merge, when it also records accepted findings and human review comments. With
-  webhooks routed to Rust alone, rejections are stored but no new rules appear.
+  and the dashboard reach the same prompts as in Python.
+- Done. [Learning](README.md#learn-from-feedback) produces the same rules as
+  Python. Intentional differences: comments by bots and commands to Mira do not
+  count as human reviews, a rejected finding stays rejected if a push moves its
+  line, old comments are cut to the context, and a merge whose threads cannot be
+  read is not half recorded. It uses the review model, not `indexing_model`, and
+  the undocumented `MIRA_FEEDBACK_*` and `MIRA_HUMAN_SYNTH_*` variables are ignored.
+- Record merge contributions, pull request lifecycle and human review events for
+  the dashboard's statistics. Only Python does this today.
 - Complete [configuration](../src/mira/config.py) precedence tests for deployment
   YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
   environment fallbacks. Keep commands, model execution, author metadata,

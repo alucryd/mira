@@ -2,6 +2,7 @@
 //! transport and owns the future for the entire review.
 mod diff;
 mod findings;
+pub mod learn;
 mod operator;
 mod prompt;
 mod select;
@@ -91,11 +92,14 @@ impl Default for Review {
 #[serde(default)]
 pub struct Llm {
     pub max_context_tokens: usize,
+    /// Whether prompts may name the people behind comments.
+    pub include_author_metadata: bool,
 }
 impl Default for Llm {
     fn default() -> Self {
         Self {
             max_context_tokens: 120_000,
+            include_author_metadata: true,
         }
     }
 }
