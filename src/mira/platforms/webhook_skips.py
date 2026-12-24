@@ -27,6 +27,7 @@ class SkipReason(Enum):
     PAUSED = "mira-paused", "Reviews are paused on this request."
     DENIED = "commands", "The command policy did not authorize this review request."
     NO_REMAINING = "review_rest", "There are no remaining files to review."
+    MERGED = "state", "The request was merged while waiting for review."
     BUSY = "review_tracker", "A review is already queued or running for this request."
     BOT = "bot", "Bot activity is ignored to prevent loops."
     NO_MENTION = "mention", "The comment does not mention Mira."
@@ -63,7 +64,9 @@ async def _record(
         logger.warning("Could not save webhook skip decision")
 
 
-def _coordinates(platform: str, event: str, payload: dict[str, Any]) -> tuple[str, int | None]:
+def webhook_coordinates(
+    platform: str, event: str, payload: dict[str, Any]
+) -> tuple[str, int | None]:
     if platform == "gitlab":
         repository = payload.get("project", {}).get("path_with_namespace", "")
         key = "object_attributes" if event == "Merge Request Hook" else "merge_request"
@@ -91,7 +94,7 @@ def skip_recorder(
     """Extract only repository coordinates. Never queue a payload for diagnostics."""
     try:
         received_at = time.time()
-        repository, number = _coordinates(platform, event, payload)
+        repository, number = webhook_coordinates(platform, event, payload)
         installation = payload.get("installation")
         installation_id = None
         if platform == "github" and isinstance(installation, dict):

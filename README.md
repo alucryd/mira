@@ -223,7 +223,10 @@ review:
 `max_concurrent_reviews` defaults to `0` (unlimited). Each server process
 shares one in-memory queue across repositories and platforms. Automatic
 reviews, manual reviews and `review-rest` wait in arrival order. Repeated
-requests for a queued or running PR are skipped. Raising the limit lets
+requests for a queued or running PR are skipped. A merge webhook removes
+a waiting review from the queue. Reviews already running continue. Make
+sure the server receives merge events, including `pullrequest:fulfilled`
+on Bitbucket and Merge Request Hooks on GitLab. Raising the limit lets
 waiting reviews start immediately. Lowering it lets running reviews finish.
 Restarting the process discards the queue. A repository's own `.mira.yaml`
 cannot change this limit.
