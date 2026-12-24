@@ -1104,6 +1104,79 @@ class TestCheckRunLifecycle:
             dry_run=dry_run,
         )
 
+    async def test_gate_uses_final_score_and_keeps_findings(self, mock_llm, mock_provider):
+        info = replace(mock_provider.get_pr_info.return_value, head_sha="abc")
+        mock_provider.get_pr_info.return_value = info
+        mock_provider.get_all_bot_threads.return_value = []
+        mock_provider.start_check_run.return_value = 42
+        mock_provider.find_bot_comment.return_value = 123
+        # The first response omits the required score. Blockers found during
+        # review must lower even an optimistic score on the retry.
+        mock_llm.walkthrough.side_effect = [
+            _WALKTHROUGH_LLM_RESPONSE,
+            json.dumps({"summary": "Overview", "confidence_score": {"score": 5}}),
+        ]
+        engine = self._engine(mock_llm, mock_provider)
+        engine.config.review.min_merge_confidence = 4
+        result = await engine.review_pr(info.url)
+
+        assert result.walkthrough.confidence_score.score == 2
+        mock_provider.post_review.assert_awaited_once()
+        finish = mock_provider.finish_check_run.await_args
+        assert finish.args[2] == "failure"
+        assert "2/5" in finish.kwargs["summary"] and "4/5" in finish.kwargs["summary"]
+        assert finish.kwargs["summary"] in mock_provider.update_comment.await_args.args[2]
+
+    @pytest.mark.parametrize(
+        ("minimum", "score", "expected"),
+        [
+            (0, 1, "success"),
+            (4, 3, "failure"),
+            (4, 4, "success"),
+            (4, 5, "success"),
+            (4, None, "failure"),
+        ],
+    )
+    async def test_merge_confidence_boundary(
+        self, mock_llm, mock_provider, minimum, score, expected
+    ):
+        engine = self._engine(mock_llm, mock_provider)
+        engine.config.review.min_merge_confidence = minimum
+        confidence = WalkthroughConfidenceScore(score, "", "") if score is not None else None
+        result = ReviewResult(walkthrough=WalkthroughResult(confidence_score=confidence))
+        info = mock_provider.get_pr_info.return_value
+        await engine._finish_check(info, 0, engine._check_status_key(result), result)
+        assert mock_provider.finish_check_run.await_args.args[2] == expected
+
+    async def test_gate_preserves_skip_and_failure_and_upgrades_neutral(
+        self, mock_llm, mock_provider
+    ):
+        engine = self._engine(mock_llm, mock_provider)
+        info = replace(mock_provider.get_pr_info.return_value, platform="gitlab", head_sha="abc")
+        assert await engine._start_check(info) is None
+        mock_provider.start_check_run.assert_not_awaited()
+        engine.config.review.min_merge_confidence = 4
+        mock_provider.start_check_run.return_value = 0
+        assert await engine._start_check(info) == 0
+        for result, expected in [
+            (ReviewResult(skipped_reason="No files to review"), "success"),
+            (ReviewResult(), "failure"),
+        ]:
+            await engine._finish_check(info, 0, engine._check_status_key(result), result)
+            assert mock_provider.finish_check_run.await_args.args[2] == expected
+
+        result = ReviewResult(
+            walkthrough=WalkthroughResult(confidence_score=WalkthroughConfidenceScore(3, "", ""))
+        )
+        await engine._finish_check(info, 0, "incomplete", result)
+        finish = mock_provider.finish_check_run.await_args
+        assert finish.args[2] == "failure"
+        assert "3/5" in finish.kwargs["summary"] and "review-rest" in finish.kwargs["summary"]
+        await engine._finish_check(info, 0, "delivery_failed", result)
+        assert (
+            mock_provider.finish_check_run.await_args.kwargs["title"] == "Finding Delivery Failed"
+        )
+
     @pytest.mark.asyncio
     async def test_review_pr_starts_and_completes_check_run(
         self, mock_llm: LLMProvider, mock_provider: AsyncMock
@@ -3398,6 +3471,24 @@ class TestIncrementalWalkthroughScope:
             )
         )
         assert details.startswith("25 files in PR · 5 reviewed in this push · 1 new comment")
+
+    async def test_review_rest_cannot_clear_gate_with_open_blocker(self, monkeypatch):
+        from mira.models import BotThreadRecord
+
+        blocker = BotThreadRecord(
+            thread_id="t",
+            path="a.py",
+            line=1,
+            body="**Note**\n🛑 Blocker — must fix before merge\n\n**Still broken**",
+            is_resolved=False,
+        )
+        provider = self._provider([blocker])
+        engine = self._engine(provider, monkeypatch, "134545e90f1c", {})
+        engine.config.review.min_merge_confidence = 4
+        engine._review_only_paths = {"b.py"}
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+        assert result.walkthrough.confidence_score.score == 2
+        assert provider.finish_check_run.await_args.args[2] == "failure"
 
     @pytest.mark.asyncio
     async def test_review_rest_does_not_rescore_on_its_own_rounds_threads(self, monkeypatch):

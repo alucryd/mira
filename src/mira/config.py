@@ -276,6 +276,8 @@ class ReviewConfig(BaseModel):
     # Never inline, never in key issues. Off by default.
     show_unverified_findings: bool = False
     focus_only_on_problems: bool = False
+    # Fail the head commit check below this final walkthrough score. Zero disables it.
+    min_merge_confidence: int = Field(default=0, ge=0, le=5)
     walkthrough: bool = True
     walkthrough_sequence_diagram: bool = True
     # Write an AI-generated "Summary by Mira" release-notes block into the
@@ -489,6 +491,8 @@ def _strip_deployment_only_settings(overlay: dict[str, Any]) -> dict[str, Any]:
     review = cleaned.get("review")
     if isinstance(review, dict):
         cleaned_review = dict(review)
+        # A repository must not be able to lower its own merge requirement.
+        cleaned_review.pop("min_merge_confidence", None)
         cleaned_review.pop("custom_instructions", None)
         cleaned["review"] = cleaned_review
     return cleaned

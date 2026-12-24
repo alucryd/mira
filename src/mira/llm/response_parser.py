@@ -349,7 +349,8 @@ class LLMWalkthroughEffort(BaseModel):
 
 
 class LLMWalkthroughConfidenceScore(BaseModel):
-    score: int = 3
+    # A missing or invalid score must not become a passing verdict by default.
+    score: int = Field(ge=1, le=5)
     label: str = ""
     reason: str = ""
 

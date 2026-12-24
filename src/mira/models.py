@@ -234,6 +234,7 @@ class WalkthroughResult:
         security_failures: list[ChunkFailure] | None = None,
         incremental_since: str = "",
         pr_file_count: int = 0,
+        confidence_failure: str = "",
     ) -> str:
         """Render as a markdown PR comment.
 
@@ -249,6 +250,8 @@ class WalkthroughResult:
         files had been skipped.
         """
         parts = [WALKTHROUGH_MARKER, "## Mira PR Walkthrough", ""]
+        if confidence_failure and not in_progress:
+            parts.extend([f"> **Merge confidence check failed.** {confidence_failure}", ""])
         parts.append(self.summary)
 
         failure_paths: list[str] = []
@@ -551,6 +554,8 @@ class PRInfo:
     # and surfaced (with avatar) in the activity dashboard.
     author: str = ""
     author_avatar_url: str = ""
+    # GitLab commit statuses belong to the source project, including fork MRs.
+    source_project_id: int | None = None
 
 
 @dataclass

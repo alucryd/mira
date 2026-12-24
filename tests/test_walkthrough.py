@@ -120,6 +120,13 @@ class TestBuildWalkthroughPrompt:
 
 
 class TestParseWalkthroughResponse:
+    @pytest.mark.parametrize("confidence", [{}, {"score": 0}, {"score": 6}])
+    def test_invalid_merge_score_keeps_summary_without_inventing_score(self, confidence):
+        raw = json.dumps({"summary": "Overview", "confidence_score": confidence})
+        result = parse_walkthrough_response(raw)
+        assert result.summary == "Overview"
+        assert result.confidence_score is None
+
     def test_basic_parse(self, sample_walkthrough_response_text: str):
         result = parse_walkthrough_response(sample_walkthrough_response_text)
         assert result.summary != ""

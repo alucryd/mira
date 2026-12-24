@@ -26,7 +26,7 @@ from mira.models import (
     UnresolvedThread,
 )
 from mira.platforms import profiles
-from mira.providers.base import BaseProvider
+from mira.providers.base import CHECK_RUN_NAME, BaseProvider, CheckConclusion
 from mira.providers.formatting import format_comment_body, format_key_issues
 
 logger = logging.getLogger(__name__)
@@ -171,7 +171,51 @@ class GitLabProvider(BaseProvider):
             author=username if isinstance(username, str) else "",
             author_avatar_url=avatar_url if isinstance(avatar_url, str) else "",
             platform="gitlab",
+            source_project_id=mr.get("source_project_id"),
         )
+
+    async def _post_commit_status(self, pr_info: PRInfo, state: str, summary: str) -> None:
+        project = self._project(pr_info)
+        if pr_info.source_project_id is not None:
+            project = f"{self._api}/projects/{pr_info.source_project_id}"
+        url = f"{project}/statuses/{quote(pr_info.head_sha, safe='')}"
+        payload = {"name": CHECK_RUN_NAME, "state": state, "description": summary[:255]}
+        if pr_info.head_branch:
+            payload["ref"] = pr_info.head_branch
+        if pr_info.url and len(pr_info.url) <= 255:
+            payload["target_url"] = pr_info.url
+        # GitLab returns 409 while another job is updating the same SHA/ref.
+        for attempt in range(3):
+            try:
+                await self._request("POST", url, json=payload)
+                return
+            except ProviderError as exc:
+                if exc.status_code != 409 or attempt == 2:
+                    raise
+                await asyncio.sleep(0.5 * (attempt + 1))
+
+    async def start_check_run(
+        self, pr_info: PRInfo, *, title: str = "", summary: str = "", details_url: str = ""
+    ) -> int | None:
+        if not pr_info.head_sha:
+            return None
+        await self._post_commit_status(pr_info, "running", summary or title)
+        return 0  # GitLab identifies the status by name and commit.
+
+    async def finish_check_run(
+        self,
+        pr_info: PRInfo,
+        run_id: int | None,
+        conclusion: CheckConclusion,
+        *,
+        title: str = "",
+        summary: str = "",
+        details: str = "",
+    ) -> None:
+        if run_id is None or not pr_info.head_sha:
+            return
+        state = {"success": "success", "failure": "failed", "neutral": "skipped"}[conclusion]
+        await self._post_commit_status(pr_info, state, summary or title)
 
     async def get_repo_permission(
         self,

@@ -733,9 +733,27 @@ class ReviewEngine:
         )
         return "neutral" if walkthrough_missing else "success"
 
+    def _confidence_failure(self, result: ReviewResult) -> str:
+        """Evaluate the same final, findings-adjusted score shown in the walkthrough."""
+        minimum = self.config.review.min_merge_confidence
+        if not minimum or result.skipped_reason is not None:
+            return ""
+        confidence = result.walkthrough.confidence_score if result.walkthrough else None
+        if confidence is None:
+            if not self.config.review.walkthrough:
+                return f"Merge confidence requires {minimum}/5. Enable review.walkthrough to score this PR."
+            return f"Merge confidence unavailable (minimum {minimum}/5). Comment `{self._mention()} review` to retry."
+        if confidence.score < minimum:
+            return f"Merge confidence {confidence.score}/5 is below the required {minimum}/5."
+        return ""
+
     async def _start_check(self, pr_info: PRInfo) -> int | None:
         """Best-effort: start a check run for the head commit; never fails a review."""
         if self.dry_run or self.provider is None or not pr_info.head_sha:
+            return None
+        # GitLab commit statuses can create a pipeline. Only opt in when
+        # the deployment has enabled the merge check.
+        if pr_info.platform == "gitlab" and not self.config.review.min_merge_confidence:
             return None
         try:
             return await self.provider.start_check_run(
@@ -796,13 +814,21 @@ class ReviewEngine:
         if run_id is None:
             return
         conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
+        summary = summary.format(mention=self._mention())
+        # Preserve delivery/coverage diagnostics. A neutral warning must
+        # never turn a low score into a passing commit status.
+        if result is not None and (failure := self._confidence_failure(result)):
+            if conclusion != "failure":
+                title = "Merge Confidence Check Failed"
+            conclusion = "failure"
+            summary = failure if status_key == "success" else f"{failure} {summary}"
         try:
             await self.provider.finish_check_run(  # type: ignore[union-attr]
                 pr_info,
                 run_id,
                 conclusion,
                 title=title,
-                summary=summary.format(mention=self._mention()),
+                summary=summary,
                 details=self._check_details(result),
             )
         except Exception as exc:
@@ -1022,7 +1048,8 @@ class ReviewEngine:
         # issues and its footer alongside what this round finds. Outdated
         # threads (the code they point at has since changed) are left out, and
         # so is a review-rest run, which continues round 1: its threads were
-        # filed minutes ago by the same review, not left open from an earlier one.
+        # filed minutes ago by the same review. With a merge gate, count those
+        # threads too so reviewing the remaining files cannot clear an open blocker.
         open_threads: list[BotThreadRecord] = []
         try:
             if self.bot_name and self.provider is not None:
@@ -1034,7 +1061,7 @@ class ReviewEngine:
                     review_round = 2
                 open_threads = (
                     []
-                    if is_review_rest
+                    if is_review_rest and not self.config.review.min_merge_confidence
                     else [t for t in all_bot_threads if not t.is_resolved and not t.is_outdated]
                 )
                 resolved_thread_dicts = [
@@ -1322,6 +1349,7 @@ class ReviewEngine:
                         ),
                         incremental_since=result.incremental_since,
                         pr_file_count=result.pr_file_count,
+                        confidence_failure=self._confidence_failure(result),
                     )
                     comment_id = placeholder_id
                     if comment_id is None:
@@ -1365,7 +1393,11 @@ class ReviewEngine:
                 except Exception as exc:
                     logger.warning("Failed to finalize walkthrough placeholder: %s", exc)
             else:
-                reason = result.skipped_reason or "Walkthrough was not generated."
+                reason = (
+                    result.skipped_reason
+                    or self._confidence_failure(result)
+                    or "Walkthrough was not generated."
+                )
                 await self._finalize_placeholder(pr_info, placeholder_id, reason)
 
         if (
@@ -1715,6 +1747,14 @@ class ReviewEngine:
                     wt_raw = await self.llm.walkthrough(wt_messages)
                     try:
                         wt_parsed = parse_walkthrough_response(wt_raw)
+                        # Retry a missing score when it would fail the check. Keep
+                        # a usable summary on the last attempt even without a score.
+                        if (
+                            self.config.review.min_merge_confidence
+                            and wt_parsed.confidence_score is None
+                            and attempt + 1 < _WALKTHROUGH_ATTEMPTS
+                        ):
+                            raise ResponseParseError("Expected confidence_score.score from 1 to 5")
                         break
                     except ResponseParseError as exc:
                         attempt += 1

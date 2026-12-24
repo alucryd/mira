@@ -150,6 +150,23 @@ class TestEndpointValidation:
             "message": "must be ≤ 1.0",
         }
 
+    def test_merge_confidence_is_deployment_only(self, in_memory_db, tmp_path):
+        assert load_config().review.min_merge_confidence == 0
+        for invalid in (-1, 6, 3.5):
+            with pytest.raises(HTTPException) as exc:
+                set_global_settings(
+                    GlobalSettingsUpdate(overrides={"review": {"min_merge_confidence": invalid}}),
+                    _admin_request(),
+                )
+            assert exc.value.detail["field"] == "review.min_merge_confidence"
+        set_global_settings(
+            GlobalSettingsUpdate(overrides={"review": {"min_merge_confidence": 4}}),
+            _admin_request(),
+        )
+        repo = tmp_path / ".mira.yaml"
+        repo.write_text("review:\n  min_merge_confidence: 0\n")
+        assert load_config(repo).review.min_merge_confidence == 4
+
     def test_persists_valid_overrides(self, in_memory_db: AppDatabase):
         result = set_global_settings(
             GlobalSettingsUpdate(
