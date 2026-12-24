@@ -3,8 +3,9 @@
 The Rust preview can review GitHub pull requests against an OpenAI-compatible
 Chat Completions endpoint. It reports results locally by default. The
 [`--publish` option](#publish-github-reviews-and-checks) enables GitHub reviews
-and checks. Keep Python in production while the remaining review passes,
-dashboard and other forges are ported. See the [migration plan](PLAN.md).
+and checks. The [first deployment target](PLAN.md#first-github-deployment)
+is one private GitHub repository backed by a local model. Keep Python available
+for rollback. The dashboard, MCP and additional Git platforms come later.
 
 ## Run a read-only GitHub preview
 
@@ -25,8 +26,8 @@ file as trusted. The preview has no dashboard or database access.
 3. From the repository root, start the preview on a separate port.
 
 ```sh
-cargo run --locked --manifest-path rust/Cargo.toml -p mira-cli -- \
-  serve --config /path/to/preview.yaml --port 8800
+cargo build --release --locked --manifest-path rust/Cargo.toml -p mira-cli
+rust/target/release/mira serve --config /path/to/preview.yaml --port 8800
 ```
 
 4. Check `curl -fsS http://127.0.0.1:8800/health`. It reports process liveness.
@@ -73,8 +74,7 @@ write permissions. Start the server with the same environment and config as
 the preview, adding `--publish` only when you want writes.
 
 ```sh
-cargo run --locked --manifest-path rust/Cargo.toml -p mira-cli -- \
-  serve --config /path/to/preview.yaml --port 8800 --publish
+rust/target/release/mira serve --config /path/to/preview.yaml --port 8800 --publish
 ```
 
 Mira starts a check named `Mira` on the fetched head SHA. It rechecks the head

@@ -1,8 +1,21 @@
 # Replacing Mira's Python backend with Rust
 
+## First GitHub deployment
+
+The next milestone is a Rust server reviewing one private GitHub repository
+with a local OpenAI-compatible model. Start with the existing GitHub App,
+deployment YAML and webhook URL. Keep the queue, cancellation and merge
+confidence behavior from this fork. Use local JSON logs for the first rollout.
+
+The preview already exercises this path against simulated services. The next
+steps are a real model smoke test, a private repository trial and a repeatable
+service deployment with rollback. The [server guide](README.md) covers the
+current binary. Dashboard and MCP compatibility, standalone CLI features and
+other Git platforms can ship independently after the GitHub server is usable.
+
 ## Compatibility target
 
-An operator should be able to stop Python, change the executable or image,
+For the full replacement, an operator should be able to stop Python, change the executable or image,
 start Rust with the same arguments, credentials and data, and keep the same
 webhook URLs, dashboard and MCP clients. Keep the existing React application
 in [ui/mira](../ui/mira) as the first client and acceptance suite. The finished
@@ -75,19 +88,11 @@ exercise delayed calls, disconnects, retries, deadlines, malformed replies,
 token counts and 500-push bursts with limits of 1, 2 and unlimited.
 The next acceptance step is a smoke review with a real local model.
 
-- Complete [configuration](../src/mira/config.py) and its precedence tests.
-  Cover deployment settings, dashboard overrides, discovered `.mira.yaml`
-  and legacy `.mira.yml`, CLI overrides and environment fallbacks. Keep commands,
-  model execution, author metadata, trusted instructions, global review
-  capacity and merge threshold under operator control.
-- Finish grounded summary regeneration, full walkthrough rendering, verification
-  and security passes. Verify cancellation of every additional model call.
-
 **Done when** the corpus passes through a local mock HTTP server, both
 concurrency settings hold under delays, and a real local endpoint completes
 a smoke review without leaking secrets to output or logs.
 
-### 3 · One live forge, then the remaining three
+### 3 · Deploy the GitHub server first
 
 The GitHub preview supports App and token auth, signed deliveries, automatic
 review triggers, queue management, `serve`, `/health`, `/webhook` and
@@ -95,34 +100,49 @@ review triggers, queue management, `serve`, `/health`, `/webhook` and
 adds a comment-only review, inline suggestions and the `Mira` check. The
 metadata walkthrough supplies the summary and initial merge score. Loopback
 tests cover check creation and cancellation, delivery failures, existing bot
-threads and threshold enforcement. Verify writes on a private test repository
-before production use. Manual triggers, stored delivery records, automatic
-thread resolution and `review --pr` remain open.
-Follow with `/gitlab/webhook`, `/forgejo/webhook` and `/bitbucket/webhook`.
-Use the [Python adapters](../src/mira/platforms) as fixtures for signature or
-token verification, delivery deduplication, trigger filters and bot commands.
+threads and threshold enforcement.
 
-| Adapter | Verify with a private test repository |
-| --- | --- |
-| GitHub | App tokens, check lifecycle, review threads and synchronize events |
-| GitLab | Nested groups, source project commit statuses when gating is enabled, MR updates |
-| Forgejo | Pull request head changes, inline comments and commit statuses |
-| Bitbucket | Source revision, merge events, inline anchors and `mira-review` status |
+1. Package the release binary as a separately installable service. Adapt the
+   systemd unit from `feat/pkgbuild` for the Rust executable, config credentials
+   and a separate listen port. Smoke-test startup, health, logging and shutdown.
+2. Route a private test repository exclusively to Rust. Start read-only with
+   one review and one chunk at a time. Verify the configured model returns
+   usable findings and a walkthrough. Check model load after cancellation.
+3. Enable publishing on that repository. Verify inline anchors, suggestions
+   and check conclusions above and below the threshold. A new push must close
+   the old check before its replacement starts. A queued PR merged while
+   waiting must use no model capacity. Redeliver a webhook and verify that
+   no duplicate review appears.
+4. Rehearse rollback. Pause intake, let active checks finish, stop Rust and
+   restore the Python webhook route. Reconcile pending deliveries before
+   resuming. The queue and delivery cache are in memory. Keep the Python
+   databases untouched throughout this trial.
 
-Fetch fresh PR state on admission. A new head invalidates the old run even if
-policy suppresses a replacement. A merge removes a waiting review. Recheck
-the head before posting. Keep drafted, retained, delivered and unknown outcomes
-distinct. A passing confidence score must never hide failed delivery.
+**Done when** the service can run unattended for the test repository, survive
+a restart and roll back cleanly. Verify there are no orphaned checks, stale
+comments or leaked review slots. Expand to additional GitHub repositories
+one at a time.
 
-**Done when** per-forge fixtures match status transitions and write payloads,
-invalid signatures trigger no work, duplicate deliveries produce no duplicate
-reviews and cancelled runs cannot post stale results. Replay a 500-push burst
-against a delayed model stub with review limits 1, 2 and unlimited. Check peak
-reviews and per-review chunk concurrency, queue wait, memory and cancellation
-latency. Require zero leaked workers or slots after draining.
+### 4 · Complete day-to-day GitHub workflows
 
-### 4 · Existing data, dashboard and MCP
+- Add manual review and retry commands, stored delivery records, review
+  diagnostics and automatic thread resolution. Keep drafted, retained,
+  delivered and unknown outcomes distinct.
+- Complete [configuration](../src/mira/config.py) precedence tests for deployment
+  YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
+  environment fallbacks. Keep commands, model execution, author metadata,
+  trusted instructions, global review capacity and merge threshold under
+  operator control.
+- Finish grounded summary regeneration, full walkthrough rendering, verification
+  and security passes. Verify cancellation of every additional model call.
 
+**Done when** a failed review can be diagnosed and retried without duplicate
+findings, including after a restart. Repeat the burst tests with the added
+passes and measure peak requests, queue wait, memory and cancellation latency.
+
+### 5 · Existing data, dashboard and MCP
+
+- Add dashboard settings to the configuration precedence tests.
 - Open copies of existing SQLite stores and PostgreSQL databases selected by
   `DATABASE_URL`. Compare schemas, migrations and data round trips. Start with
   read-only access. Test fresh installs separately from upgrades.
@@ -139,14 +159,14 @@ latency. Require zero leaked workers or slots after draining.
   schemas and structured results, including authorization and write opt-in.
 
 **Done when** the unmodified dashboard passes login, settings, review history
-and live progress tests on both backends. Test every inventory operation with
-its expected permissions. The old service must reopen a Rust-written test copy
+and live progress tests on both backends. Test dashboard and MCP operations
+with their expected permissions. The old service must reopen a Rust-written test copy
 or the upgrade must include a tested restore procedure.
 
-### 5 · Repository intelligence and integrations
+### 6 · Repository intelligence, integrations and CLI compatibility
 
-Round out CLI compatibility after the server path works. Add text output,
-dry runs and `--base` using the committed snapshot. Preserve the safeguards
+Round out CLI compatibility with `review --pr`, text output, dry runs and
+`--base` using the committed snapshot. Preserve the safeguards
 on `--trust-execution-settings`. Test Responses, Bedrock Converse and Codex CLI
 against recorded requests, including missing credentials and process cleanup.
 
@@ -160,7 +180,29 @@ destination restrictions for completion, failure, high severity and indexing.
 review context, historical feedback still applies, and notification tests show
 no duplicate deliveries or disclosure of private diagnostics.
 
-## Release and rollback
+### 7 · Remaining Git platforms
+
+Port the remaining adapters after the GitHub server, dashboard and review
+workflows are established. Reuse the shared scheduler, review engine and
+confidence policy. Use the [Python adapters](../src/mira/platforms) as
+references for event handling and provider-specific delivery.
+
+| Adapter | Route | Verify with a private test repository |
+| --- | --- | --- |
+| GitLab | `/gitlab/webhook` | Nested groups, MR updates and source project statuses when gating is enabled |
+| Forgejo | `/forgejo/webhook` | Head changes, inline comments and commit statuses |
+| Bitbucket | `/bitbucket/webhook` | Source revision, merge events, inline anchors and `mira-review` status |
+
+**Done when** each adapter matches its reference for authentication, delivery
+deduplication, filters, bot commands, inline payloads and status transitions.
+Repeat the GitHub cancellation and merge tests for each platform. Verify
+that identical repository names and PR numbers on different platforms stay
+independent.
+
+## Full replacement and rollback
+
+Use this procedure for the eventual migration of the UI and existing data.
+The first GitHub deployment has its own rollback procedure in milestone 3.
 
 1. Build the binary and existing UI into a separate candidate image. Smoke-test
    `mira serve`, port 8000, health checks including database failure, signals,
@@ -168,7 +210,8 @@ no duplicate deliveries or disclosure of private diagnostics.
    `feat/pkgbuild` separately with their working directory and config credentials.
 2. Compare sanitized recorded traffic offline using copied data and stubbed
    outbound calls. This keeps the live model load unchanged. Resolve each
-   unexplained difference before enabling writes.
+   unexplained difference and test every inventory operation with its expected
+   permissions before switching the full installation.
 3. Route one test repository exclusively to Rust with a low review cap. Compare
    completed reviews, errors, queue delay and peak model requests to Python.
    Expand only after testing a push during review, a merge while queued and
