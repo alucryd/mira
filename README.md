@@ -389,6 +389,43 @@ review:
     Keep every comment, summary and reply concise and use a formal tone.
 ```
 
+### Minimum merge confidence
+
+To require a final score of at least 4/5, set **Minimum merge confidence**
+under **Settings → Review behaviour overrides** or use the deployment file
+passed to `mira serve --config`.
+
+```yaml
+review:
+  walkthrough: true
+  min_merge_confidence: 4
+```
+
+The default is `0` (off). Values from 1 to 5 set the minimum for the whole
+PR. A repository's own `.mira.yaml` cannot change it. The separate
+`filter.confidence_threshold` controls which individual comments are posted.
+
+Mira compares the final walkthrough score after accounting for findings
+and unresolved threads. With a minimum of 4, a 3/5 fails the check and
+a 4/5 meets the minimum. Review and delivery failures still apply. A
+reviewed PR without a score fails the gate, including when walkthroughs
+are disabled. Intentional skips such as an empty diff keep their normal
+status. The check never approves the PR or submits a changes-requested vote.
+
+To block merging, configure the repository to require the corresponding
+check or a successful pipeline. The bot needs permission to publish it.
+
+| Platform | Status on the head commit |
+| --- | --- |
+| GitHub | `Mira` check run (GitHub App with Checks write access) |
+| GitLab | `Mira` external job in the source project, only when the gate is enabled |
+| Forgejo | `Mira` commit status |
+| Bitbucket Cloud | `Mira review` build status (key `mira-review`) |
+
+GitLab may create a pipeline for the external job. For fork merge requests,
+the token needs access to the source project. Status publishing is best
+effort. A failed gate is also shown in the final walkthrough.
+
 ## Development
 
 ```bash

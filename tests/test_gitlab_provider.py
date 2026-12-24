@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from dataclasses import replace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -130,6 +131,7 @@ class TestGetPrInfo:
                     "description": "body",
                     "target_branch": "main",
                     "source_branch": "feat",
+                    "source_project_id": 123,
                     "web_url": "https://gitlab.com/g/p/-/merge_requests/7",
                     "sha": "deadbeef",
                     "author": {
@@ -147,6 +149,7 @@ class TestGetPrInfo:
         assert info.number == 7
         assert info.base_branch == "main"
         assert info.head_branch == "feat"
+        assert info.source_project_id == 123
         assert info.head_sha == "deadbeef"
         assert info.author == "example-author"
         assert info.author_avatar_url == "https://example.invalid/avatar.png"
@@ -480,3 +483,46 @@ class TestGetRepoPermission:
 class TestRegistry:
     def test_create_provider_gitlab(self):
         assert isinstance(create_provider("gitlab", "tok"), GitLabProvider)
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "state"), [("failure", "failed"), ("success", "success"), ("neutral", "skipped")]
+)
+async def test_commit_status_on_source_project(conclusion, state):
+    calls = []
+
+    def handler(method, url, **kw):
+        assert method == "POST"
+        assert url.endswith("/projects/123/statuses/abc")
+        calls.append(kw["json"])
+        return _FakeResp(status=201)
+
+    provider = GitLabProvider("tok")
+    info = replace(_PR, platform="gitlab", source_project_id=123)
+    with _patch(handler):
+        run_id = await provider.start_check_run(info, summary="Reviewing")
+        await provider.finish_check_run(info, run_id, conclusion, summary="x" * 300)
+    assert [job["state"] for job in calls] == ["running", state]
+    assert all(
+        job["name"] == "Mira" and job["ref"] == "feat" and job["target_url"] == "u" for job in calls
+    )
+    assert len(calls[-1]["description"]) == 255
+
+
+async def test_commit_status_retries_conflicts_only():
+    responses = iter([409, 201, 403])
+
+    def handler(method, url, **kw):
+        assert url.endswith("/projects/group%2Fsub%2Fproj/statuses/abc")
+        return _FakeResp(status=next(responses))
+
+    provider = GitLabProvider("tok")
+    with (
+        _patch(handler),
+        patch("mira.providers.gitlab.asyncio.sleep", new_callable=AsyncMock) as sleep,
+    ):
+        assert await provider.start_check_run(replace(_PR, head_sha="")) is None
+        assert await provider.start_check_run(_PR) == 0
+        with pytest.raises(ProviderError, match="403"):
+            await provider.finish_check_run(_PR, 0, "failure")
+        sleep.assert_awaited_once()

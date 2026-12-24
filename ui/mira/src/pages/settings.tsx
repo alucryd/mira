@@ -827,7 +827,8 @@ export function SettingsPage() {
               Tune the noise filter and review knobs without restarting the
               server. These overrides deep-merge over{" "}
               <code className="text-xs">mira.yaml</code> and apply to every repo
-              this Mira instance reviews. Per-repo{" "}
+              this Mira instance reviews. Minimum merge confidence applies
+              globally. For other settings, per-repo{" "}
               <code className="text-xs">.mira.yml</code> files still take
               precedence for individual repos, except for custom instructions
               and the concurrent review limit.
@@ -840,7 +841,7 @@ export function SettingsPage() {
                 {numField(
                   "filter",
                   "confidence_threshold",
-                  "Confidence threshold",
+                  "Comment confidence threshold",
                   "Drop comments the LLM rated below this confidence (0.0–1.0). Lower = more comments survive.",
                   "0.1",
                   0,
@@ -879,6 +880,15 @@ export function SettingsPage() {
                   "walkthrough",
                   "Post walkthrough comment",
                   "Top-level summary comment with file coverage and per-severity stats."
+                )}
+                {numField(
+                  "review",
+                  "min_merge_confidence",
+                  "Minimum merge confidence",
+                  "Fail the commit check if the final walkthrough score is below this value or unavailable. Use 1–5, or 0 to disable. Requires walkthroughs. Only admins can set this across repositories.",
+                  "1",
+                  0,
+                  5
                 )}
                 {boolField(
                   "review",

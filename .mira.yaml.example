@@ -158,6 +158,10 @@ review:
   second_look: false
   # Generate a PR walkthrough comment (top-level summary)
   walkthrough: true
+  # Deployment only (mira serve --config). Fail the commit check below
+  # this walkthrough score (1–5), or if a reviewed PR has no score.
+  # 0 disables the gate. Try 4 to require at least 4/5.
+  min_merge_confidence: 0
   # Include a Mermaid sequence diagram in the walkthrough
   walkthrough_sequence_diagram: true
   # Write an AI-generated "Summary by Mira" block into the PR/MR description body.
