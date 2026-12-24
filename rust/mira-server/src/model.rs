@@ -162,10 +162,7 @@ impl Model {
         if let Some(messages) = prompt
             && outcome.failed_chunks < outcome.total_chunks
         {
-            match self
-                .complete(messages, &usage, self.settings.temperature)
-                .await
-            {
+            match self.complete(messages, &usage, None, true).await {
                 Ok(content) => {
                     let data = review_object(&content).unwrap_or_default();
                     summary = data["summary"]
@@ -193,15 +190,6 @@ impl Model {
         })
     }
 
-    /// A deterministic yes or no question about earlier findings.
-    pub async fn verify(
-        &self,
-        messages: &[Message],
-        usage: &Usage,
-    ) -> std::result::Result<String, String> {
-        self.complete(messages.to_vec(), usage, 0.0).await
-    }
-
     async fn chunk(
         &self,
         mut messages: Vec<Message>,
@@ -212,9 +200,7 @@ impl Model {
                 "Use the `submit_review` tool to submit your findings. The tool schema defines the required structure.",
                 "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion.",1);
         }
-        let content = self
-            .complete(messages, usage, self.settings.temperature)
-            .await?;
+        let content = self.complete(messages, usage, None, true).await?;
         let parsed = review_object(&content).ok_or("invalid structured output")?;
         if !parsed["comments"].is_array() {
             return Err("missing comments array".into());
@@ -223,22 +209,27 @@ impl Model {
     }
 
     // Only return locally constructed failure codes. Never log upstream bodies.
-    async fn complete(
+    /// Defaults to the configured temperature.
+    pub async fn complete(
         &self,
         mut messages: Vec<Message>,
         usage: &Usage,
-        temperature: f64,
+        temperature: Option<f64>,
+        json_mode: bool,
     ) -> std::result::Result<String, String> {
         let settings = &self.settings;
-        if let Some(last) = messages.last_mut()
+        if json_mode
+            && let Some(last) = messages.last_mut()
             && !last.content.to_lowercase().contains("json")
         {
             last.content
                 .push_str("\n\nRespond with a JSON object only. No markdown fences, no prose.");
         }
-        let body = json!({"model":settings.model,"messages":messages,
-            "temperature":temperature,"max_tokens":settings.max_tokens,
-            "response_format":{"type":"json_object"}});
+        let mut body = json!({"model":settings.model,"messages":messages,
+            "temperature":temperature.unwrap_or(settings.temperature),"max_tokens":settings.max_tokens});
+        if json_mode {
+            body["response_format"] = json!({"type":"json_object"});
+        }
         let mut wait = settings.retry_min_wait.min(settings.retry_max_wait);
         for attempt in 0..settings.max_retries {
             usage.attempts.fetch_add(1, Relaxed);

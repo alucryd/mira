@@ -2,9 +2,11 @@
 
 import json
 import subprocess
+import time
 
-from test_server import DIFF, REPLY, serve, walkthrough  # noqa: F401
+from test_server import DIFF, REPLY, add_thread, serve, walkthrough  # noqa: F401
 
+from mira.analysis.feedback import synthesize_rules
 from mira.dashboard.db import PRReviewProgress
 from mira.review_logs import read_diagnostics
 from mira.review_outcome import ReviewOutcome
@@ -203,3 +205,35 @@ def test_database_failure_keeps_the_review(serve, database):  # noqa: F811
         assert result["history_saved"] is False
     # The event is rolled back along with the progress row.
     assert index.list_review_events_for_pr(20) == []
+
+
+def test_python_learns_from_rejected_findings(serve, database):  # noqa: F811
+    url, _, index = database
+    with serve(publish=True, database=url) as sim:
+        for name in ("one", "two", "three"):
+            add_thread(sim, name, line=7)
+        for root in (100, 101):
+            sim.inline(30, "@miracodeai reject", root)
+        sim.inline(30, "@miracodeai that\x00 is wrong", 102)
+        sim.call().reply(json.dumps({"intent": "Disagreement", "reply": "Got it."}))
+        deadline = time.monotonic() + 4
+        while len(index.list_feedback()) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+    events = index.list_feedback()
+    assert sorted(e.comment_title for e in events) == ["one", "three", "two"]
+    for e in events:
+        assert (e.pr_number, e.comment_path, e.comment_line) == (30, "src/cart.rs", 7)
+        assert (e.comment_category, e.comment_severity) == ("bug", "warning")
+        assert (e.signal, e.actor) == ("rejected", "dev")
+        assert e.pr_url == "https://github.com/demo/repo/pull/30"
+    replies = index.list_replies(30)
+    assert sorted(r.in_reply_to_id for r in replies) == [100, 101, 102]
+    reply = next(r for r in replies if r.in_reply_to_id == 102)
+    assert (reply.author, reply.author_avatar_url) == ("dev", "https://a/b")
+    assert reply.body == "@miracodeai that is wrong"
+    assert (reply.comment_path, reply.comment_line, reply.github_comment_id) == (
+        "src/cart.rs",
+        2,
+        900,
+    )
+    assert synthesize_rules(index) == 1

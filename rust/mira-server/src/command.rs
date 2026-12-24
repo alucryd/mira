@@ -1,27 +1,66 @@
 //! Commands from pull request comments. Authorization fails closed.
 use crate::{
     Result, Shared,
+    delivery::severity,
     dispatch::Command,
-    github::{Target, valid_name},
+    github::{ReviewComment, Target, Thread, valid_name},
+    model::Usage,
 };
-use mira_core::scheduler::PullRequest;
+use mira_core::{
+    review::{Message, review_object, talk, without_thoughts},
+    scheduler::PullRequest,
+};
 use regex::{Captures, Regex};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::{Arc, LazyLock};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub(crate) const PAUSE_LABEL: &str = "mira-paused";
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Verb {
     Review,
     ReviewRest,
     Help,
     Pause,
     Resume,
+    Ask(String),
+    Reject(Inline),
+    Reply(Inline, String),
 }
+
+impl Verb {
+    /// Never log the variant itself, which can quote a private comment.
+    fn name(&self) -> &'static str {
+        match self {
+            Verb::Review => "review",
+            Verb::ReviewRest => "review-rest",
+            Verb::Help => "help",
+            Verb::Pause => "pause",
+            Verb::Resume => "resume",
+            Verb::Ask(_) => "question",
+            Verb::Reject(_) => "reject",
+            Verb::Reply(..) => "thread reply",
+        }
+    }
+}
+
+/// A comment on a line of the diff.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Inline {
+    pub comment: u64,
+    pub parent: Option<u64>,
+    pub path: String,
+    pub line: u64,
+    pub body: String,
+    pub url: String,
+}
+
+/// Hidden in every comment Mira writes here. With a personal token they come
+/// from a normal account, and their mentions must not trigger an answer.
+const MARKER: &str = "<!-- mira:reply -->";
 
 // Capture whole handles, so `@mira-bot` never reads as `@mira` plus text.
 static MENTION: LazyLock<Regex> =
@@ -40,17 +79,10 @@ pub(crate) fn ignores(text: &str, names: &[&str]) -> bool {
     IGNORE.captures_iter(text).any(|c| is_bot(names, &c))
 }
 
-pub(crate) fn parse(text: &str, names: &[&str]) -> Option<Verb> {
-    if !MENTION.captures_iter(text).any(|c| is_bot(names, &c)) {
+/// The text without the bot's handles, or None if it is not addressed.
+fn addressed(text: &str, names: &[&str]) -> Option<String> {
+    if text.contains(MARKER) || !MENTION.captures_iter(text).any(|c| is_bot(names, &c)) {
         return None;
-    }
-    // Pause and resume may appear mid-sentence. Other commands stand alone.
-    if let Some(c) = WORD.captures_iter(text).find(|c| is_bot(names, c)) {
-        match c[2].to_lowercase().as_str() {
-            "pause" => return Some(Verb::Pause),
-            "resume" => return Some(Verb::Resume),
-            _ => {}
-        }
     }
     let rest = MENTION.replace_all(text, |c: &Captures| {
         if is_bot(names, c) {
@@ -59,11 +91,44 @@ pub(crate) fn parse(text: &str, names: &[&str]) -> Option<Verb> {
             c[0].to_owned()
         }
     });
-    match rest.trim().to_lowercase().as_str() {
+    Some(rest.trim().to_owned())
+}
+
+/// The lowercased word right after the first mention.
+fn command_word(text: &str, names: &[&str]) -> String {
+    WORD.captures_iter(text)
+        .find(|c| is_bot(names, c))
+        .map(|c| c[2].to_lowercase())
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_inline(inline: Inline, names: &[&str]) -> Option<Verb> {
+    // With a personal token Mira's own findings look like a person's comment.
+    if severity(&inline.body).is_some() {
+        return None;
+    }
+    let text = addressed(&inline.body, names)?;
+    match command_word(&inline.body, names).as_str() {
+        "reject" | "dismiss" | "resolve" | "ignore" => Some(Verb::Reject(inline)),
+        _ if text.is_empty() => None,
+        _ => Some(Verb::Reply(inline, text)),
+    }
+}
+
+pub(crate) fn parse(text: &str, names: &[&str]) -> Option<Verb> {
+    let rest = addressed(text, names)?;
+    // Pause and resume may appear mid-sentence. Other commands stand alone.
+    match command_word(text, names).as_str() {
+        "pause" => return Some(Verb::Pause),
+        "resume" => return Some(Verb::Resume),
+        _ => {}
+    }
+    match rest.to_lowercase().as_str() {
         "review" | "review this" | "review this pr" => Some(Verb::Review),
         "review-rest" | "review rest" | "rest" | "continue" => Some(Verb::ReviewRest),
         "help" | "?" | "commands" => Some(Verb::Help),
-        _ => None,
+        "" => None,
+        _ => Some(Verb::Ask(rest)),
     }
 }
 
@@ -74,6 +139,8 @@ pub(crate) struct Actor {
     pub id: u64,
     #[serde(default, rename = "type")]
     pub kind: String,
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 /// The deployment's `commands` section. Repository files cannot set it.
@@ -88,6 +155,8 @@ pub(crate) struct Access {
     help: Override,
     pause: Override,
     resume: Override,
+    reject: Override,
+    ask: Override,
 }
 
 /// `allowed_users` replaces the shared list. `blocked_users` adds to it.
@@ -109,19 +178,23 @@ impl Default for Access {
             help: Override::default(),
             pause: Override::default(),
             resume: Override::default(),
+            reject: Override::default(),
+            ask: Override::default(),
         }
     }
 }
 
 impl Access {
     /// The configured answer, or None if repository write access decides.
-    fn listed(&self, verb: Verb, actor: &Actor) -> Option<bool> {
+    fn listed(&self, verb: &Verb, actor: &Actor) -> Option<bool> {
         let rule = match verb {
             Verb::Review => &self.review,
             Verb::ReviewRest => &self.review_rest,
             Verb::Help => &self.help,
             Verb::Pause => &self.pause,
             Verb::Resume => &self.resume,
+            Verb::Reject(_) => &self.reject,
+            Verb::Ask(_) | Verb::Reply(..) => &self.ask,
         };
         let id = actor.id.to_string();
         let matches = |list: &[String]| {
@@ -159,7 +232,10 @@ fn help(bot: &str, history: bool) -> String {
         {rest}\
         | `@{bot} pause` | Pause automatic reviews on this PR. Adds a `{PAUSE_LABEL}` label. |\n\
         | `@{bot} resume` | Resume automatic reviews from the next push. |\n\
-        | `@{bot} help` | Show this message. Aliases: `?`, `commands`. |\n\n\
+        | `@{bot} help` | Show this message. Aliases: `?`, `commands`. |\n\
+        | `@{bot} <anything else>` | Ask a question about the PR. |\n\n\
+        On a finding, reply with `@{bot} reject` (aliases: `dismiss`, `resolve`, `ignore`) to \
+        resolve the thread, or with `@{bot}` and any text to discuss it.\n\n\
         To skip a PR entirely, include `@{bot} ignore` in the PR body."
     )
 }
@@ -171,12 +247,27 @@ pub(crate) async fn run(
     installation: Option<u64>,
     verb: Verb,
     actor: Actor,
+    closing: watch::Receiver<()>,
 ) {
-    if let Err(reason) = execute(&shared, tx, &pr, installation, verb, &actor).await {
+    if let Err(reason) = execute(&shared, tx, &pr, installation, &verb, &actor, closing).await {
         eprintln!(
-            "Mira {verb:?} command failed for {}#{}: {reason}",
-            pr.repo, pr.number
+            "Mira {} command failed for {}#{}: {reason}",
+            verb.name(),
+            pr.repo,
+            pr.number
         );
+    }
+}
+
+async fn allowed(shared: &Shared, target: &Target<'_>, verb: &Verb, actor: &Actor) -> Result<bool> {
+    match shared.access.listed(verb, actor) {
+        Some(answer) => Ok(answer),
+        None => {
+            target
+                .github
+                .can_write(&target.pr.repo, &actor.login, target.token)
+                .await
+        }
     }
 }
 
@@ -185,29 +276,27 @@ async fn execute(
     tx: mpsc::Sender<Command>,
     pr: &PullRequest,
     installation: Option<u64>,
-    verb: Verb,
+    verb: &Verb,
     actor: &Actor,
+    closing: watch::Receiver<()>,
 ) -> Result<()> {
     if !valid_name(&actor.login) {
         return Err("invalid user");
     }
     let github = &shared.github;
-    let listed = shared.access.listed(verb, actor);
-    if listed == Some(false) {
-        return Err("user not allowed");
-    }
     let token = github.token(installation).await?;
-    if listed.is_none() && !github.can_write(&pr.repo, &actor.login, &token).await? {
-        return Err("user not allowed");
-    }
     let target = Target {
         github,
         pr,
         token: &token,
         sha: "",
     };
+    if !allowed(shared, &target, verb, actor).await? {
+        return Err("user not allowed");
+    }
     let label = format!("labels/{PAUSE_LABEL}");
     let bot = &shared.bot;
+    let login = &actor.login;
     let reply = match verb {
         Verb::Review => {
             return tx
@@ -230,7 +319,6 @@ async fn execute(
             if !shared.publish {
                 return Err("no files left to review");
             }
-            let login = &actor.login;
             if progress.is_some() {
                 format!(
                     "> @{login}: nothing left to review — every file in this PR has already been covered. 🎉"
@@ -254,10 +342,171 @@ async fn execute(
             target.issue(Method::DELETE, &label, &json!({})).await?;
             "Automatic reviews resumed.".into()
         }
+        Verb::Ask(question) => {
+            let state = github.state(pr, &token).await?;
+            let diff = github.diff(pr, &token).await?;
+            let messages = talk::question(
+                question,
+                &diff,
+                &state.title,
+                state.body.as_deref().unwrap_or_default(),
+                room(shared),
+            )?;
+            let answer = complete(shared, messages, None, false, closing).await?;
+            let answer = without_thoughts(&answer)
+                .filter(|s| !s.is_empty())
+                .ok_or("empty model answer")?;
+            let quoted = question.lines().collect::<Vec<_>>().join("\n> ");
+            // GitHub rejects bodies over 65,536 characters.
+            let quoted: String = quoted.chars().take(5_000).collect();
+            let answer: String = answer.chars().take(50_000).collect();
+            format!("> @{login} asked: {quoted}\n\n{answer}")
+        }
+        Verb::Reject(inline) => {
+            log_reply(shared, pr, actor, inline).await;
+            match dismiss(&target, inline).await {
+                Ok(thread) => return learn(shared, pr, inline, &thread, actor).await,
+                Err(reason) => {
+                    let sorry = "Sorry, I couldn't dismiss this suggestion. Please try again or resolve the thread manually.";
+                    target
+                        .issue(Method::POST, "comments", &json!({"body":signed(sorry)}))
+                        .await?;
+                    return Err(reason);
+                }
+            }
+        }
+        Verb::Reply(inline, text) => {
+            return discuss(shared, &target, actor, inline, text, closing).await;
+        }
     };
     target
-        .issue(Method::POST, "comments", &json!({"body":reply}))
+        .issue(Method::POST, "comments", &json!({"body":signed(&reply)}))
         .await
+}
+
+fn signed(text: &str) -> String {
+    format!("{text}\n\n{MARKER}")
+}
+
+/// Prompt size in characters, with the same reserve as the review chunks.
+fn room(shared: &Shared) -> usize {
+    shared.config.llm.max_context_tokens.saturating_sub(2000) * 4
+}
+
+/// Wait for a turn and the reply, but never hold up a shutdown.
+async fn complete(
+    shared: &Shared,
+    messages: Vec<Message>,
+    temperature: Option<f64>,
+    json_mode: bool,
+    mut closing: watch::Receiver<()>,
+) -> Result<String> {
+    let usage = Usage::default();
+    tokio::select! {
+        biased;
+        _ = closing.changed() => Err("server is stopping"),
+        reply = async {
+            let _turn = shared.answering.acquire().await;
+            shared.model.complete(messages, &usage, temperature, json_mode).await
+        } => reply.map_err(|_| "model request failed"),
+    }
+}
+
+/// The open thread this comment started, if it is one of Mira's findings.
+async fn find(target: &Target<'_>, root: &ReviewComment) -> Result<Option<Thread>> {
+    Ok(target
+        .threads()
+        .await?
+        .into_iter()
+        .find(|t| t.root == root.node_id && severity(&t.body).is_some()))
+}
+
+async fn dismiss(target: &Target<'_>, inline: &Inline) -> Result<Thread> {
+    let root = target
+        .review_comment(inline.parent.ok_or("not a reply to a finding")?)
+        .await?;
+    let thread = find(target, &root)
+        .await?
+        .ok_or("thread is resolved or not Mira's")?;
+    target.resolve(&thread.id).await?;
+    Ok(thread)
+}
+
+/// The timeline is informational, so a failure only gets logged.
+async fn log_reply(shared: &Shared, pr: &PullRequest, actor: &Actor, inline: &Inline) {
+    if let Some(store) = &shared.store
+        && let Err(reason) = store.reply(pr, actor, inline).await
+    {
+        eprintln!(
+            "Mira reply not recorded for {}#{}: {reason}",
+            pr.repo, pr.number
+        );
+    }
+}
+
+async fn learn(
+    shared: &Shared,
+    pr: &PullRequest,
+    inline: &Inline,
+    thread: &Thread,
+    actor: &Actor,
+) -> Result<()> {
+    match &shared.store {
+        Some(store) => store.rejected(pr, &inline.url, thread, &actor.login).await,
+        None => Ok(()),
+    }
+}
+
+/// Answer a comment on a line. Conceding a finding also resolves it.
+async fn discuss(
+    shared: &Shared,
+    target: &Target<'_>,
+    actor: &Actor,
+    inline: &Inline,
+    text: &str,
+    closing: watch::Receiver<()>,
+) -> Result<()> {
+    log_reply(shared, target.pr, actor, inline).await;
+    let root = match inline.parent {
+        Some(id) => target.review_comment(id).await?,
+        None => ReviewComment::default(),
+    };
+    let finding: String = root.body.chars().take(1500).collect();
+    if text.chars().count() + 4000 > room(shared) {
+        return Err("comment does not fit the model context");
+    }
+    let messages = talk::thread_reply(text, &finding)?;
+    let raw = complete(shared, messages, Some(0.0), true, closing).await?;
+    let data = review_object(&raw).ok_or("invalid model answer")?;
+    let reply = data["reply"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("empty model answer")?;
+    let reply: String = reply.chars().take(5_000).collect();
+    // GitHub only accepts replies to the comment that opened the thread.
+    let slug = format!(
+        "comments/{}/replies",
+        inline.parent.unwrap_or(inline.comment)
+    );
+    match target.post(&slug, &json!({"body":signed(&reply)})).await {
+        Some(200..=299) => {}
+        Some(_) => return Err("GitHub write rejected"),
+        None => return Err("GitHub write unconfirmed"),
+    }
+    let disagrees = data["intent"]
+        .as_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("disagreement"));
+    // This has the effect of a reject, so it needs the same permission.
+    let reject = Verb::Reject(inline.clone());
+    if !disagrees || inline.parent.is_none() || !allowed(shared, target, &reject, actor).await? {
+        return Ok(());
+    }
+    if let Some(thread) = find(target, &root).await? {
+        target.resolve(&thread.id).await?;
+        learn(shared, target.pr, inline, &thread, actor).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -280,7 +529,11 @@ mod tests {
             ("@mirabelle review", None),
             ("@mira-other pause", None),
             ("review", None),
-            ("@mira why is this unsafe?", None),
+            (
+                "@mira why is this unsafe?",
+                Some(Verb::Ask("why is this unsafe?".into())),
+            ),
+            ("Comment `@mira review`. <!-- mira:reply -->", None),
             ("@mira", None),
         ] {
             assert_eq!(parse(text, &names), want, "{text}");
@@ -300,13 +553,14 @@ mod tests {
             login: login.into(),
             id,
             kind: "User".into(),
+            avatar_url: String::new(),
         };
-        assert_eq!(access.listed(Verb::Review, &user("ann", 1)), Some(true));
-        assert_eq!(access.listed(Verb::Review, &user("x", 42)), Some(true));
-        assert_eq!(access.listed(Verb::Help, &user("ann", 1)), Some(false));
-        assert_eq!(access.listed(Verb::Pause, &user("ann", 1)), None);
-        assert_eq!(access.listed(Verb::Pause, &user("Eve", 1)), Some(false));
+        assert_eq!(access.listed(&Verb::Review, &user("ann", 1)), Some(true));
+        assert_eq!(access.listed(&Verb::Review, &user("x", 42)), Some(true));
+        assert_eq!(access.listed(&Verb::Help, &user("ann", 1)), Some(false));
+        assert_eq!(access.listed(&Verb::Pause, &user("ann", 1)), None);
+        assert_eq!(access.listed(&Verb::Pause, &user("Eve", 1)), Some(false));
         let closed: Access = yaml_serde::from_str("allow_repo_write_access: false").unwrap();
-        assert_eq!(closed.listed(Verb::Review, &user("ann", 1)), Some(false));
+        assert_eq!(closed.listed(&Verb::Review, &user("ann", 1)), Some(false));
     }
 }

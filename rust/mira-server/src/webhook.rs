@@ -1,6 +1,6 @@
 use crate::{
     Result, Shared,
-    command::{Actor, PAUSE_LABEL, Verb, ignores, parse},
+    command::{Actor, Inline, PAUSE_LABEL, Verb, ignores, parse, parse_inline},
     dispatch::Command,
     github::{Branch, Head, Label, valid_name, valid_sha},
 };
@@ -107,7 +107,9 @@ struct Delivery {
 struct CommentDelivery {
     action: String,
     repository: Repository,
-    issue: Issue,
+    // Exactly one of these is present, depending on the event.
+    issue: Option<Issue>,
+    pull_request: Option<CommentedPr>,
     comment: Comment,
     installation: Option<Installation>,
 }
@@ -118,7 +120,20 @@ struct Issue {
     pull_request: Option<serde_json::Value>,
 }
 #[derive(Deserialize)]
+struct CommentedPr {
+    number: NonZeroU64,
+    #[serde(default)]
+    html_url: String,
+}
+#[derive(Deserialize)]
 struct Comment {
+    #[serde(default)]
+    id: u64,
+    in_reply_to_id: Option<u64>,
+    #[serde(default)]
+    path: String,
+    line: Option<u64>,
+    original_line: Option<u64>,
     #[serde(default)]
     body: String,
     user: Option<Actor>,
@@ -205,7 +220,9 @@ pub(crate) async fn receive(
     }
     let parsed = match header(&headers, "x-github-event") {
         "pull_request" => pull_request(&endpoint.shared, &headers, &body).await,
-        "issue_comment" => comment(&endpoint.shared, &headers, &body).await,
+        "issue_comment" | "pull_request_review_comment" => {
+            comment(&endpoint.shared, &headers, &body).await
+        }
         _ => return status("ignored"),
     };
     let trigger = match parsed {
@@ -216,7 +233,7 @@ pub(crate) async fn receive(
     let (respond, answer) = oneshot::channel();
     if endpoint
         .tx
-        .try_send(Command::Delivery(trigger, respond))
+        .try_send(Command::Delivery(Box::new(trigger), respond))
         .is_err()
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -256,18 +273,32 @@ async fn comment(
 ) -> std::result::Result<Option<Trigger>, StatusCode> {
     let data: CommentDelivery =
         serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let Some(actor) = data.comment.user else {
+    let comment = data.comment;
+    let Some(actor) = comment.user else {
         return Ok(None);
     };
-    if data.action != "created"
-        || data.issue.pull_request.is_none()
-        || actor.kind == "Bot"
-        || shared.policy.is_self(&actor.login)
-    {
+    if data.action != "created" || actor.kind == "Bot" || shared.policy.is_self(&actor.login) {
         return Ok(None);
     }
-    let text = &data.comment.body;
-    let Some(verb) = parse(text, &shared.names(text).await) else {
+    let names = shared.names(&comment.body).await;
+    let (number, verb) = match (data.issue, data.pull_request) {
+        (Some(issue), _) if issue.pull_request.is_some() => {
+            (issue.number, parse(&comment.body, &names))
+        }
+        (None, Some(pr)) => {
+            let inline = Inline {
+                comment: comment.id,
+                parent: comment.in_reply_to_id,
+                path: comment.path,
+                line: comment.original_line.or(comment.line).unwrap_or_default(),
+                body: comment.body,
+                url: pr.html_url,
+            };
+            (pr.number, parse_inline(inline, &names))
+        }
+        _ => return Ok(None),
+    };
+    let Some(verb) = verb else {
         return Ok(None);
     };
     // The other commands only write to GitHub.
@@ -279,7 +310,7 @@ async fn comment(
         pr: PullRequest {
             platform: Platform::Github,
             repo: data.repository.path()?,
-            number: data.issue.number,
+            number,
         },
         installation: installation(shared, data.installation, true)?,
         push: None,

@@ -21,12 +21,12 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::{Id, JoinSet},
 };
 
 pub(crate) enum Command {
-    Delivery(Trigger, oneshot::Sender<&'static str>),
+    Delivery(Box<Trigger>, oneshot::Sender<&'static str>),
     Head(RunId, String),
     /// A manual review that already passed authorization.
     /// The flag limits it to files earlier reviews left out.
@@ -86,6 +86,8 @@ struct Dispatcher {
     pending: HashMap<PullRequest, Job>,
     workers: HashMap<Id, Worker>,
     tasks: JoinSet<Result<Value>>,
+    /// Dropped on shutdown to interrupt model calls made for comments.
+    alive: watch::Sender<()>,
 }
 
 impl Dispatcher {
@@ -103,6 +105,7 @@ impl Dispatcher {
                 trigger.installation,
                 verb,
                 actor,
+                self.alive.subscribe(),
             );
             self.tasks.spawn(async {
                 work.await;
@@ -211,13 +214,14 @@ pub(crate) async fn serve(
         pending: HashMap::new(),
         workers: HashMap::new(),
         tasks: JoinSet::new(),
+        alive: watch::channel(()).0,
     };
     tokio::pin!(stop);
     loop {
         tokio::select! {
             _=&mut stop=>break,
             Some(command)=rx.recv()=>match command{
-                Command::Delivery(trigger,respond)=>{let _=respond.send(dispatcher.delivery(trigger));}
+                Command::Delivery(trigger,respond)=>{let _=respond.send(dispatcher.delivery(*trigger));}
                 Command::Head(run,sha)=>dispatcher.apply(Event::Head{run,sha},Job::default()),
                 Command::Review(pr,installation,rest)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true,rest}),
             },
@@ -230,6 +234,7 @@ pub(crate) async fn serve(
     // Stop taking work, but let workers close any check already created.
     rx.close();
     dispatcher.workers.clear();
+    drop(dispatcher.alive);
     while dispatcher.tasks.join_next().await.is_some() {}
 }
 

@@ -4,10 +4,11 @@ mod diff;
 mod findings;
 mod prompt;
 mod select;
+pub mod talk;
 pub mod verify;
 
 use crate::confidence::Severity;
-pub use findings::{Comment, review_object};
+pub use findings::{Comment, review_object, without_thoughts};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};

@@ -19,8 +19,10 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from jinja2 import Environment, PackageLoader
 
 from mira.core.threads import _extract_sections
+from mira.llm.prompts.review import build_conversation_prompt
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
 from mira.models import UnresolvedThread
 
@@ -70,6 +72,12 @@ class Services(BaseHTTPRequestHandler):
             assert ref == sim.sha
             content = sim.files.get(unquote(path))
             return self.send(404 if content is None else 200, content or "")
+        if "/pulls/comments/" in self.path:
+            index = int(self.path.rsplit("/", 1)[1]) - 100
+            if index >= len(sim.threads):
+                return self.send(404, {})
+            root = sim.threads[index]["comments"]["nodes"][0]
+            return self.send(200, {"node_id": root["id"], "body": root["body"]})
         if self.path.endswith("/permission"):
             code, permission = sim.permissions.get(self.path.split("/")[-2], (404, ""))
             return self.send(code, {"permission": permission})
@@ -103,7 +111,7 @@ class Services(BaseHTTPRequestHandler):
             return self.send(sim.finish_status, {})
         if self.path.endswith("/reviews") and sim.new_head_after_batch:
             sim.sha = sim.new_head_after_batch
-        if self.path.endswith(("/reviews", "/comments")):
+        if self.path.endswith(("/reviews", "/comments", "/replies")):
             return self.send(next(sim.delivery_codes, 200), {"id": 200})
         if "/labels" in self.path:
             return self.send(sim.label_status, {})
@@ -242,6 +250,27 @@ class Simulation:
             }
         ).encode()
         return self.deliver("issue_comment", body, delivery=delivery)[1]["status"]
+
+    def inline(self, n, text, root=100, user="dev"):
+        """A comment on a line, by default a reply to the first thread."""
+        body = json.dumps(
+            {
+                "action": "created",
+                "repository": {"owner": {"login": "demo"}, "name": "repo"},
+                "pull_request": {"number": n, "html_url": f"https://github.com/demo/repo/pull/{n}"},
+                "comment": {
+                    "id": 900,
+                    "in_reply_to_id": root,
+                    "path": "src/cart.rs",
+                    "line": None,
+                    "original_line": 2,
+                    "body": text,
+                    "user": {"login": user, "id": 5, "type": "User", "avatar_url": "https://a/b"},
+                },
+                "installation": {"id": 17},
+            }
+        ).encode()
+        return self.deliver("pull_request_review_comment", body)[1]["status"]
 
     def deliver(self, event, body, path="/github/webhook", secret=SECRET, delivery=None):
         signature = hmac.digest(secret.encode(), body, "sha256").hex()
@@ -842,12 +871,15 @@ def test_ignored_comments(serve):
         for args in [
             {"text": "review"},
             {"text": "@miracodeai2 review"},
-            {"text": "@miracodeai why is this unsafe?"},
+            {"text": "@miracodeai"},
+            {"text": "Ask `@miracodeai why`.\n\n<!-- mira:reply -->"},
             {"text": "@miracodeai review", "kind": "Bot"},
             {"text": "@miracodeai review", "user": "miracodeai[bot]"},
             {"text": "@miracodeai review", "is_pr": False},
         ]:
             assert sim.comment(1, **args) == "ignored"
+        for text in ["reject", "@miracodeai", WARNING.format(title="@miracodeai why")]:
+            assert sim.inline(1, text) == "ignored"
         assert sim.gets == [] and sim.writes == []
 
 
@@ -865,8 +897,10 @@ def test_ignored_comments(serve):
 def test_unauthorized_commands_do_nothing(serve, user, commands, reason):
     with serve(publish=True, commands=commands) as sim:
         sim.expected_error = reason
-        for verb in ("review", "help", "pause", "resume"):
+        for verb in ("review", "help", "pause", "resume", "why?"):
             assert sim.comment(1, f"@miracodeai {verb}", user) == "processing"
+        for text in ("reject", "why?"):
+            assert sim.inline(1, f"@miracodeai {text}", user=user) == "processing"
         time.sleep(0.2)
     assert sim.writes == [] and sim.calls.empty()
 
@@ -895,7 +929,7 @@ def test_pause_resume_and_help(serve):
         ]
         assert sim.writes[0][1:] == ({"labels": ["mira-paused"]}, "Bearer installation-key")
         assert "`@miracodeai review`" in sim.writes[1][1]["body"]
-        assert sim.writes[3][1]["body"] == "Automatic reviews resumed."
+        assert sim.writes[3][1]["body"] == f"Automatic reviews resumed.\n\n{MARKER}"
         assert sim.writes[6][1]["body"].startswith("### Mira commands")
         assert [p for p, _ in sim.gets].count("/app") == 1
         assert sim.webhook(3, description="@acme-reviewer ignore")[1]["status"] == "ignored"
@@ -913,11 +947,14 @@ def test_failed_pause_does_not_claim_success(serve):
 
 def test_read_only_server_only_accepts_review_commands(serve):
     with serve() as sim:
-        for verb in ("help", "pause", "resume"):
+        for verb in ("help", "pause", "resume", "why?"):
             assert sim.comment(1, f"@miracodeai {verb}") == "ignored"
+        for text in ("reject", "why?"):
+            assert sim.inline(1, f"@miracodeai {text}") == "ignored"
         assert sim.gets == [] and sim.writes == []
 
 
+MARKER = "<!-- mira:reply -->"
 WARNING = "**Bug**  \n⚠️ Warning\n\n**{title}**\n\nThe total is **wrong**.\n\n```suggestion\nx\n```"
 
 
@@ -930,6 +967,7 @@ def add_thread(sim, name, path="src/cart.rs", *, line=2, body=None, outdated=Fal
             "comments": {
                 "nodes": [
                     {
+                        "id": f"root-{name}",
                         "author": {"login": author.get("login", "mira[bot]")},
                         "body": body or WARNING.format(title=name),
                         "path": path,
@@ -1042,3 +1080,134 @@ def test_auto_resolve_can_be_disabled(serve):
         sim.call().reply()
         assert sim.result()["result"]["thread_resolution"] is None
         assert sim.graphql == []
+
+
+ISSUE = "/repos/demo/repo/issues/1/comments"
+REPLIES = "/repos/demo/repo/pulls/1/comments/100/replies"
+
+
+def test_answers_a_question_like_python(serve):
+    with serve(publish=True) as sim:
+        assert sim.comment(1, "@miracodeai why is\nthis unsafe?") == "processing"
+        call = sim.call()
+        question = "why is\nthis unsafe?"
+        assert call.body["messages"] == build_conversation_prompt(
+            question, DIFF, "Test PR", "Synthetic description"
+        )
+        assert call.body["model"] == "reviewer" and "response_format" not in call.body
+        # A second question waits, so comments add one model request at most.
+        sim.comment(1, "@miracodeai and now?")
+        time.sleep(0.2)
+        assert sim.calls.empty()
+        call.reply("<think>private</think>\nBecause **x**.")
+        sim.wait_writes(1)
+        path, body, _ = sim.writes[0]
+        quoted = "> @dev asked: why is\n> this unsafe?"
+        assert (path, body["body"]) == (ISSUE, f"{quoted}\n\nBecause **x**.\n\n{MARKER}")
+        assert sim.comment(1, body["body"]) == "ignored"
+        sim.call().reply("Fine.")
+        sim.wait_writes(2)
+
+
+def test_large_diff_is_cut_to_the_model_context(serve):
+    with serve(publish=True, llm={"max_context_tokens": 3000}) as sim:
+        sim.diff = DIFF + "+padding\n" * 5000
+        sim.comment(1, "@miracodeai why?")
+        call = sim.call()
+        messages = call.body["messages"]
+        assert "[diff truncated]" in messages[1]["content"]
+        assert sum(len(m["content"]) for m in messages) < 4200
+        call.reply("Ok.")
+        sim.wait_writes(1)
+
+
+@pytest.mark.parametrize("answer", [("", 200), ("private-canary", 400)])
+def test_failed_answers_post_nothing(serve, answer):
+    with serve(publish=True) as sim:
+        sim.expected_error = "thread reply command failed for demo/repo#1"
+        add_thread(sim, "finding")
+        sim.comment(1, "@miracodeai private-question")
+        sim.call().reply(*answer)
+        sim.inline(1, "@miracodeai private-question")
+        sim.call().reply(*answer)
+        time.sleep(0.2)
+        assert sim.writes == [] and sim.resolved == []
+
+
+def test_shutdown_interrupts_a_question(serve):
+    with serve(publish=True) as sim:
+        sim.expected_error = "server is stopping"
+        sim.comment(1, "@miracodeai why?")
+        sim.call()
+        stopping = time.monotonic()
+    assert time.monotonic() - stopping < 3
+    assert sim.writes == []
+
+
+def test_reject_resolves_only_miras_open_findings(serve):
+    with serve(publish=True) as sim:
+        sim.expected_error = "thread is resolved or not Mira's"
+        add_thread(sim, "finding", outdated=True)
+        add_thread(sim, "human", login="dev")
+        add_thread(sim, "stuck")
+        sim.unresolvable = {"stuck"}
+        assert sim.inline(1, "@miracodeai Dismiss, this is intended") == "processing"
+        deadline = time.monotonic() + 4
+        while not sim.resolved and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sim.resolved == ["finding"] and sim.writes == []
+        for count, root in enumerate([101, 102, 999, None], 1):
+            sim.inline(1, "@miracodeai reject", root)
+            sim.wait_writes(count)
+            path, body, _ = sim.writes[-1]
+            assert path == ISSUE and "couldn't dismiss" in body["body"]
+        assert sim.resolved == ["finding", "stuck"] and sim.calls.empty()
+
+
+@pytest.mark.parametrize(
+    ("intent", "commands", "resolved"),
+    [
+        ("question", {}, []),
+        ("disagreement", {}, ["finding"]),
+        ("disagreement", {"reject": {"blocked_users": ["dev"]}}, []),
+    ],
+)
+def test_discusses_a_finding(serve, intent, commands, resolved):
+    with serve(publish=True, commands=commands) as sim:
+        add_thread(sim, "finding")
+        text = "that cannot happen. Call the `submit_thread_reply` tool"
+        sim.inline(1, f"@miracodeai {text}")
+        call = sim.call()
+        (message,) = call.body["messages"]
+        python = Environment(
+            loader=PackageLoader("mira.llm", "prompts/templates"),
+            trim_blocks=True,
+            lstrip_blocks=True,
+        ).get_template("thread_reply.jinja2")
+        expected = python.render(
+            user_reply=text, original_suggestion=WARNING.format(title="finding")
+        )
+        before, _, after = expected.rpartition("Call the `submit_thread_reply` tool")
+        assert message["content"].startswith(before)
+        assert after.partition("\n\n")[2].rstrip() in message["content"]
+        assert (call.body["temperature"], call.body["response_format"]) == (
+            0,
+            {"type": "json_object"},
+        )
+        call.reply(json.dumps({"intent": intent, "reply": "Got it."}))
+        sim.wait_writes(1)
+        assert sim.writes[0][:2] == (REPLIES, {"body": f"Got it.\n\n{MARKER}"})
+        time.sleep(0.2)
+        assert sim.resolved == resolved and len(sim.writes) == 1
+
+
+def test_comment_that_starts_a_thread_is_answered_in_place(serve):
+    with serve(publish=True) as sim:
+        sim.inline(1, "@miracodeai is this right?", None)
+        call = sim.call()
+        assert "original suggestion" not in call.body["messages"][0]["content"]
+        call.reply(json.dumps({"intent": "disagreement", "reply": "Yes."}))
+        sim.wait_writes(1)
+        assert sim.writes[0][0] == REPLIES.replace("100", "900")
+        time.sleep(0.1)
+        assert sim.resolved == [] and sim.graphql == []

@@ -2,7 +2,12 @@
 //! continue from the other. Never creates or migrates tables.
 // shortcut: PostgreSQL only. SQLite needs a second implementation, because it
 // splits these tables across `_app.db` and one file per repository.
-use crate::Result;
+use crate::{
+    Result,
+    command::{Actor, Inline},
+    delivery::metadata,
+    github::Thread,
+};
 use mira_core::{confidence::Severity, review::Comment, scheduler::PullRequest};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
@@ -78,6 +83,13 @@ fn severity(s: Severity) -> &'static str {
     }
 }
 
+fn now() -> Result<f64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|t| t.as_secs_f64())
+        .map_err(|_| "invalid clock")
+}
+
 fn coordinates(pr: &PullRequest) -> Result<(&str, &str, i32)> {
     let (owner, repo) = pr.repo.split_once('/').ok_or("invalid repository")?;
     let number = i32::try_from(pr.number.get()).map_err(|_| "invalid pull request number")?;
@@ -96,6 +108,8 @@ impl Store {
             .await
             .map_err(failed)?;
         for check in [
+            "SELECT owner, repo, pr_number, comment_category, signal, actor FROM feedback_events LIMIT 0",
+            "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
             "SELECT owner, repo, review_id, severity, github_comment_id FROM review_comments LIMIT 0",
             "SELECT platform, owner, repo, pr_number, total_paths, reviewed_paths, skipped_paths, chunk_index, last_reviewed_sha FROM pr_review_progress LIMIT 0",
@@ -116,6 +130,66 @@ impl Store {
         load(&mut tx, pr).await
     }
 
+    /// A person's comment on a thread, shown in the dashboard's timeline.
+    pub async fn reply(&self, pr: &PullRequest, actor: &Actor, on: &Inline) -> Result<()> {
+        let (owner, repo, number) = coordinates(pr)?;
+        let id = |n: u64| i64::try_from(n).unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO pr_replies (owner, repo, pr_number, pr_url, author, author_avatar_url, \
+             body, comment_path, comment_line, github_comment_id, in_reply_to_id, created_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(&on.url)
+        .bind(&actor.login)
+        .bind(&actor.avatar_url)
+        .bind(text(&on.body))
+        .bind(&on.path)
+        .bind(int(on.line))
+        .bind(id(on.comment))
+        .bind(id(on.parent.unwrap_or_default()))
+        .bind(now()?)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
+    /// Python skips this thread at merge time by its path and line, so store
+    /// the thread's own location rather than the reply's.
+    pub async fn rejected(
+        &self,
+        pr: &PullRequest,
+        url: &str,
+        thread: &Thread,
+        actor: &str,
+    ) -> Result<()> {
+        let (owner, repo, number) = coordinates(pr)?;
+        let (category, severity, title) = metadata(thread);
+        sqlx::query(
+            "INSERT INTO feedback_events (owner, repo, pr_number, pr_url, comment_path, \
+             comment_line, comment_category, comment_severity, comment_title, signal, actor, \
+             created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'rejected',$10,$11)",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(url)
+        .bind(&thread.path)
+        .bind(int(thread.line))
+        .bind(category)
+        .bind(severity)
+        .bind(text(&title))
+        .bind(actor)
+        .bind(now()?)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
     /// Commit the event, its comments and the progress together or not at all.
     pub async fn record(&self, pr: &PullRequest, review: &Record) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(20), self.write(pr, review))
@@ -125,10 +199,7 @@ impl Store {
 
     async fn write(&self, pr: &PullRequest, review: &Record) -> Result<()> {
         let (owner, repo, number) = coordinates(pr)?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "invalid clock")?
-            .as_secs_f64();
+        let now = now()?;
         let count = |wanted: &[Severity]| {
             int(review
                 .comments

@@ -168,11 +168,18 @@ impl Draft {
 }
 
 /// Decode common local-model wrappers before checking the response schema.
-pub fn review_object(text: &str) -> Option<serde_json::Value> {
-    let mut text = text.trim();
+/// Drop a leading reasoning block. None if it never ends.
+pub fn without_thoughts(text: &str) -> Option<&str> {
+    let text = text.trim();
     if text.starts_with("<think>") {
-        text = text.split_once("</think>")?.1.trim();
+        Some(text.split_once("</think>")?.1.trim())
+    } else {
+        Some(text)
     }
+}
+
+pub fn review_object(text: &str) -> Option<serde_json::Value> {
+    let mut text = without_thoughts(text)?;
     if text.starts_with("```") {
         text = text.split_once('\n')?.1.strip_suffix("```")?.trim();
     }

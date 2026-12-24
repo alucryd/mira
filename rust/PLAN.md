@@ -144,8 +144,13 @@ one at a time.
   Intentional differences: it runs before the review instead of alongside it,
   splits large batches, ignores thread IDs it did not ask about, rechecks the
   head commit, and skips an unreadable file instead of giving up on all of them.
-- Add `reject` with stored feedback and free-form questions with a
-  conversation prompt.
+- Done. [Questions and `reject`](README.md#reply-to-findings) use Python's
+  prompts. Intentional differences: a rejection stores the finding's category,
+  severity and title, because Python leaves them blank and then skips the event
+  when it learns rules. Only Mira's own open findings can be rejected, model
+  calls for comments run one at a time, and long diffs are cut to the context.
+- Apply learned rules and `review.custom_instructions` to reviews. Rust ignores
+  both today.
 - Complete [configuration](../src/mira/config.py) precedence tests for deployment
   YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
   environment fallbacks. Keep commands, model execution, author metadata,

@@ -19,7 +19,7 @@ use reqwest::{Client, Url, redirect};
 use serde::Deserialize;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -66,6 +66,8 @@ struct Shared {
     access: command::Access,
     bot: String,
     store: Option<store::Store>,
+    /// Answers comments one at a time, so they add one model request at most.
+    answering: Semaphore,
     github: github::Github,
     model: model::Model,
     show_findings: bool,
@@ -148,6 +150,7 @@ async fn listen(options: Options) -> Result<()> {
     };
     let shared = Arc::new(Shared {
         store,
+        answering: Semaphore::new(1),
         minimum,
         publish: options.publish,
         walkthrough: deployment

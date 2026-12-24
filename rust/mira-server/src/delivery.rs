@@ -19,20 +19,49 @@ fn badge(severity: Severity) -> &'static str {
     }
 }
 
+const CATEGORIES: [(&str, &str); 11] = [
+    ("bug", "Bug"),
+    ("security", "Security issue"),
+    ("performance", "Performance"),
+    ("error-handling", "Error Handling"),
+    ("race-condition", "Race Condition"),
+    ("resource-leak", "Resource Leak"),
+    ("maintainability", "Refactor suggestion"),
+    ("style", "Style"),
+    ("clarity", "Clarity"),
+    ("configuration", "Configuration"),
+    ("other", "Note"),
+];
+
 fn category(name: &str) -> &'static str {
-    match name {
-        "bug" => "Bug",
-        "security" => "Security issue",
-        "performance" => "Performance",
-        "error-handling" => "Error Handling",
-        "race-condition" => "Race Condition",
-        "resource-leak" => "Resource Leak",
-        "maintainability" => "Refactor suggestion",
-        "style" => "Style",
-        "clarity" => "Clarity",
-        "configuration" => "Configuration",
-        _ => "Note",
-    }
+    CATEGORIES
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map_or("Note", |(_, label)| label)
+}
+
+/// Category, severity and title read back from a posted finding. Python's
+/// learned rules group feedback by category.
+pub(crate) fn metadata(t: &Thread) -> (&'static str, &'static str, String) {
+    let bold = |line: Option<&str>| {
+        line.map(str::trim)
+            .and_then(|s| s.strip_prefix("**")?.strip_suffix("**"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let label = bold(t.body.lines().next());
+    let category = CATEGORIES
+        .iter()
+        .find(|(_, name)| *name == label)
+        .map_or("", |(id, _)| id);
+    let severity = match severity(&t.body) {
+        Some(Severity::Blocker) => "blocker",
+        Some(Severity::Warning) => "warning",
+        Some(Severity::Suggestion) => "suggestion",
+        Some(Severity::Nitpick) => "nitpick",
+        None => "",
+    };
+    (category, severity, bold(t.body.lines().nth(3)))
 }
 
 fn inline(c: &Comment) -> Value {
@@ -74,8 +103,8 @@ fn inline(c: &Comment) -> Value {
     args
 }
 
-pub(crate) fn severity(t: &Thread) -> Option<Severity> {
-    let line = t.body.lines().nth(1)?.trim();
+pub(crate) fn severity(body: &str) -> Option<Severity> {
+    let line = body.lines().nth(1)?.trim();
     [
         Severity::Blocker,
         Severity::Warning,
@@ -113,7 +142,7 @@ impl<'a> Review<'a> {
                 !threads.iter().any(|t| {
                     t.path == c.path
                         && t.line == c.end_line.unwrap_or(c.line)
-                        && severity(t) == Some(c.severity)
+                        && severity(&t.body) == Some(c.severity)
                         && !c.title.is_empty()
                         && t.body.lines().nth(3) == Some(format!("**{}**", c.title).as_str())
                 })
@@ -122,7 +151,7 @@ impl<'a> Review<'a> {
         let verdict = Findings {
             initial: if history_missing { None } else { report.score },
             comments: comments.iter().map(|c| c.severity).collect(),
-            open: threads.iter().filter_map(|t| severity(t)).collect(),
+            open: threads.iter().filter_map(|t| severity(&t.body)).collect(),
             failed_chunk: outcome.failed_chunks > 0,
             skipped,
             ..Default::default()

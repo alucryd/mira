@@ -341,6 +341,17 @@ impl Target<'_> {
         }
     }
 
+    pub async fn review_comment(&self, id: u64) -> Result<ReviewComment> {
+        let response = self
+            .request(reqwest::Method::GET, &format!("pulls/comments/{id}"))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| "comment lookup failed")?;
+        serde_json::from_slice(&limited_body(response, 1024 * 1024).await?)
+            .map_err(|_| "invalid comment response")
+    }
+
     async fn graphql(
         &self,
         query: &str,
@@ -414,7 +425,7 @@ impl Target<'_> {
             repository(owner:$owner,name:$repo){ pullRequest(number:$number){
                 reviewThreads(first:100,after:$cursor){
                     pageInfo{hasNextPage endCursor}
-                    nodes{id isResolved isOutdated comments(first:1){nodes{author{login} path line originalLine body}}}
+                    nodes{id isResolved isOutdated comments(first:1){nodes{id author{login} path line originalLine body}}}
                 }
             }}
         }"#;
@@ -447,6 +458,7 @@ impl Target<'_> {
                 }
                 threads.push(Thread {
                     id: thread["id"].as_str().unwrap_or_default().into(),
+                    root: first["id"].as_str().unwrap_or_default().into(),
                     outdated: thread["isOutdated"] != false,
                     path: first["path"].as_str().unwrap_or_default().into(),
                     line: first["line"]
@@ -474,8 +486,17 @@ impl Target<'_> {
     }
 }
 
+#[derive(Default, Deserialize)]
+pub(crate) struct ReviewComment {
+    pub node_id: String,
+    #[serde(default)]
+    pub body: String,
+}
+
 pub(crate) struct Thread {
     pub id: String,
+    /// Node ID of the comment that opened the thread.
+    pub root: String,
     pub outdated: bool,
     pub path: String,
     pub line: u64,

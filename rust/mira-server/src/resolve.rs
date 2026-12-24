@@ -11,7 +11,7 @@ pub(crate) async fn run(shared: &Shared, target: &Target<'_>, usage: &Usage) -> 
     for thread in target.threads().await? {
         // With a personal token the viewer is a person. The badge separates
         // Mira's findings from comments they wrote themselves.
-        if thread.id.is_empty() || severity(&thread).is_none() {
+        if thread.id.is_empty() || severity(&thread.body).is_none() {
             continue;
         }
         checked += 1;
@@ -44,7 +44,10 @@ pub(crate) async fn run(shared: &Shared, target: &Target<'_>, usage: &Usage) -> 
     for request in requests(&readable, shared.config.llm.max_context_tokens, |s| {
         s.chars().count() / 4
     }) {
-        let reply = shared.model.verify(&request.messages, usage).await;
+        let reply = shared
+            .model
+            .complete(request.messages.clone(), usage, Some(0.0), true)
+            .await;
         match reply.ok().and_then(|text| request.fixed(&text)) {
             Some(ids) => fixed.extend(ids),
             None => failed += 1,

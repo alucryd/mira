@@ -6,7 +6,7 @@ use minijinja::{Environment, context};
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
+pub(super) static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
     let mut env = Environment::new();
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
@@ -20,6 +20,16 @@ static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
         include_str!("../../../../src/mira/llm/prompts/templates/walkthrough.jinja2"),
     )
     .expect("valid walkthrough template");
+    env.add_template(
+        "conversation",
+        include_str!("../../../../src/mira/llm/prompts/templates/conversation.jinja2"),
+    )
+    .expect("valid conversation template");
+    env.add_template(
+        "thread_reply",
+        include_str!("../../../../src/mira/llm/prompts/templates/thread_reply.jinja2"),
+    )
+    .expect("valid reply template");
     env
 });
 

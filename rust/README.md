@@ -121,7 +121,8 @@ changes where a wrongly resolved finding would matter.
 
 ## Use pull request commands
 
-Subscribe the GitHub App or webhook to **Issue comments**. Mention the bot by
+Subscribe the GitHub App or webhook to **Issue comments** and **Pull request
+review comments**. Mention the bot by
 `--bot-name` or by the App's own handle in a pull request comment.
 
 | Command | Effect |
@@ -131,6 +132,7 @@ Subscribe the GitHub App or webhook to **Issue comments**. Mention the bot by
 | `@mira pause` | Stop automatic reviews by adding the `mira-paused` label. |
 | `@mira resume` | Remove the label. The next push is reviewed. |
 | `@mira help` | List the commands. |
+| `@mira <anything else>` | Answer a question about the pull request. |
 
 A manual review joins the same queue and bypasses the author, branch, pause and
 `ignore` filters. It is a no-op while that pull request is already under review.
@@ -142,7 +144,25 @@ same `commands` section as Python: `allowed_users`, `blocked_users`,
 `allow_repo_write_access` and overrides per command. A failed permission lookup
 denies the command. Denials and failures are logged to stderr, not posted.
 
-Free-form questions and replies to inline comments are ignored for now.
+### Reply to findings
+
+Reply to a finding with `@mira reject` to resolve its thread. `dismiss`,
+`resolve` and `ignore` do the same. With any other text Mira answers in the
+thread. If it reads the reply as a disagreement, it also resolves the finding,
+provided the author may use `reject`. Threads started by people are never
+resolved.
+
+With the [shared database](#share-review-history-with-python), replies appear in
+the Python dashboard and each rejection is stored with the finding's category,
+severity and title. The Python server turns repeated rejections into review
+rules. Rust reviews do not apply those rules yet.
+
+Questions and replies need `--publish` and the `ask` permission. They use the
+review model one at a time, so allow for one request on top of the
+[review limits](#controlling-load). A diff that exceeds `max_context_tokens` is
+cut at the end. Everything Mira posts in answer to a comment carries a hidden
+`<!-- mira:reply -->` marker, which keeps it from answering itself when it runs
+with a personal token.
 
 ## Share review history with Python
 
