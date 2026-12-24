@@ -84,3 +84,6 @@ scripts/score_snapshots.py
 
 # Local feature-trial server (scratch SQLite DB + logs)
 .local-trial/
+
+# Rust rewrite
+/rust/target/

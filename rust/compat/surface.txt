@@ -1,0 +1,195 @@
+cli backfill-contributors
+  --repo
+  --app-id env=MIRA_GITHUB_APP_ID
+  --private-key env=MIRA_GITHUB_PRIVATE_KEY
+  --since
+  --no-commits
+  --verbose
+cli mcp
+  --url env=MIRA_URL
+  --allow-writes
+cli review
+  --pr
+  --stdin
+  --base
+  --model env=MIRA_MODEL
+  --max-comments env=MIRA_MAX_COMMENTS
+  --confidence env=MIRA_CONFIDENCE_THRESHOLD
+  --token env=MIRA_GIT_TOKEN
+  --github-token env=GITHUB_TOKEN
+  --dry-run
+  --output
+  --verbose
+  --config
+  --trust-execution-settings
+  --no-walkthrough
+cli serve
+  --host
+  --port env=PORT
+  --app-id env=MIRA_GITHUB_APP_ID
+  --private-key env=MIRA_GITHUB_PRIVATE_KEY
+  --webhook-secret env=MIRA_WEBHOOK_SECRET
+  --gitlab-token env=MIRA_GITLAB_TOKEN
+  --gitlab-webhook-secret env=MIRA_GITLAB_WEBHOOK_SECRET
+  --gitlab-base-url env=MIRA_GITLAB_API_URL
+  --forgejo-token env=MIRA_FORGEJO_TOKEN
+  --forgejo-webhook-secret env=MIRA_FORGEJO_WEBHOOK_SECRET
+  --forgejo-base-url env=MIRA_FORGEJO_API_URL
+  --bitbucket-token env=MIRA_BITBUCKET_TOKEN
+  --bitbucket-webhook-secret env=MIRA_BITBUCKET_WEBHOOK_SECRET
+  --bitbucket-bot-user env=MIRA_BITBUCKET_BOT_USER
+  --bot-name env=MIRA_BOT_NAME
+  --config env=MIRA_CONFIG
+  --verbose
+  --mcp env=MIRA_MCP
+http GET /api/activity
+http GET /api/activity/skipped-webhooks
+http GET /api/activity/{owner}/{repo}/{pr_number}
+http GET /api/admin/settings
+http PUT /api/admin/settings
+http GET /api/admin/webhooks
+http POST /api/admin/webhooks
+http DELETE /api/admin/webhooks/{webhook_id}
+http GET /api/admin/webhooks/{webhook_id}
+http PUT /api/admin/webhooks/{webhook_id}
+http POST /api/admin/webhooks/{webhook_id}/test
+http POST /api/auth/change-password
+http POST /api/auth/login
+http POST /api/auth/logout
+http GET /api/auth/mcp-keys
+http POST /api/auth/mcp-keys
+http DELETE /api/auth/mcp-keys/{key_id}
+http GET /api/auth/me
+http PUT /api/auth/theme
+http GET /api/auth/users
+http POST /api/auth/users
+http DELETE /api/auth/users/{user_id}
+http POST /api/auth/users/{user_id}/password
+http POST /api/bitbucket/repos
+http POST /api/bitbucket/sync
+http GET /api/contributors
+http GET /api/contributors/backfill/status
+http POST /api/contributors/refresh
+http GET /api/contributors/summary
+http GET /api/contributors/{login}
+http POST /api/contributors/{owner}/{repo}/refresh
+http GET /api/events
+http POST /api/forgejo/repos
+http POST /api/forgejo/sync
+http POST /api/gitlab/repos
+http POST /api/gitlab/sync
+http GET /api/indexing/estimate
+http GET /api/indexing/status
+http GET /api/learned-rules
+http POST /api/learned-rules/{owner}/{repo}
+http DELETE /api/learned-rules/{owner}/{repo}/{rule_id}
+http GET /api/learned-rules/{owner}/{repo}/{rule_id}
+http PUT /api/learned-rules/{owner}/{repo}/{rule_id}
+http PATCH /api/learned-rules/{owner}/{repo}/{rule_id}/active
+http POST /api/learned-rules/{owner}/{repo}/{rule_id}/approve
+http POST /api/learned-rules/{owner}/{repo}/{rule_id}/reject
+http GET /api/packages/search
+http GET /api/relationships
+http GET /api/relationships/custom
+http POST /api/relationships/custom
+http DELETE /api/relationships/custom/{edge_id}
+http DELETE /api/relationships/overrides
+http GET /api/relationships/overrides
+http POST /api/relationships/overrides
+http GET /api/relationships/{owner}/{repo}
+http GET /api/repos
+http POST /api/repos/sync
+http GET /api/repos/{owner}/{repo}
+http GET /api/repos/{owner}/{repo}/blast-radius
+http GET /api/repos/{owner}/{repo}/blast-radius.svg
+http GET /api/repos/{owner}/{repo}/branch-policy
+http PUT /api/repos/{owner}/{repo}/branch-policy
+http GET /api/repos/{owner}/{repo}/context
+http POST /api/repos/{owner}/{repo}/context
+http DELETE /api/repos/{owner}/{repo}/context/{context_id}
+http PUT /api/repos/{owner}/{repo}/context/{context_id}
+http GET /api/repos/{owner}/{repo}/dependencies
+http GET /api/repos/{owner}/{repo}/external-refs
+http GET /api/repos/{owner}/{repo}/files
+http DELETE /api/repos/{owner}/{repo}/index
+http POST /api/repos/{owner}/{repo}/index
+http GET /api/repos/{owner}/{repo}/learned-rules
+http GET /api/repos/{owner}/{repo}/packages
+http GET /api/repos/{owner}/{repo}/review-logs
+http GET /api/repos/{owner}/{repo}/reviews
+http GET /api/repos/{owner}/{repo}/rules
+http POST /api/repos/{owner}/{repo}/rules
+http DELETE /api/repos/{owner}/{repo}/rules/{rule_id}
+http PUT /api/repos/{owner}/{repo}/rules/{rule_id}
+http GET /api/repos/{owner}/{repo}/vulnerabilities
+http GET /api/review-insights/open-prs
+http GET /api/review-insights/reviewers
+http GET /api/review-insights/summary
+http GET /api/rules/global
+http POST /api/rules/global
+http DELETE /api/rules/global/{rule_id}
+http PUT /api/rules/global/{rule_id}
+http PATCH /api/rules/global/{rule_id}/toggle
+http GET /api/settings/models
+http PUT /api/settings/models
+http POST /api/setup/complete
+http GET /api/setup/status
+http GET /api/stats
+http GET /api/stats/timeseries
+http GET /api/uninstalls/pending
+http POST /api/uninstalls/{installation_id}/delete
+http POST /api/uninstalls/{installation_id}/keep
+http GET /api/version
+http GET /api/vulnerabilities
+http GET /api/vulnerabilities/summary
+http POST /bitbucket/webhook
+http POST /forgejo/webhook
+http POST /github/webhook
+http POST /gitlab/webhook
+http GET /health
+http POST /webhook
+http GET /{full_path}
+mcp write create_learning
+mcp read get_learning
+mcp read get_models
+mcp read get_settings
+mcp read list_learnings
+mcp read list_repositories
+mcp read list_review_logs
+mcp read list_reviews
+mcp write review_learning
+mcp write set_models
+mcp write update_settings
+sqlite dashboard contribution_days
+sqlite dashboard contributions
+sqlite dashboard contributors
+sqlite dashboard global_rules
+sqlite dashboard mcp_api_keys
+sqlite dashboard pending_uninstalls
+sqlite dashboard pr_review_progress
+sqlite dashboard pr_reviewers
+sqlite dashboard pull_requests
+sqlite dashboard repos
+sqlite dashboard sessions
+sqlite dashboard settings
+sqlite dashboard users
+sqlite dashboard webhook_skip_deletions
+sqlite dashboard webhook_skips
+sqlite relationships custom_edges
+sqlite relationships relationship_overrides
+sqlite repository directories
+sqlite repository external_refs
+sqlite repository feedback_events
+sqlite repository files
+sqlite repository imports
+sqlite repository index_runs
+sqlite repository learned_rules
+sqlite repository package_manifests
+sqlite repository pr_fingerprints
+sqlite repository pr_replies
+sqlite repository review_comments
+sqlite repository review_context
+sqlite repository review_events
+sqlite repository symbol_refs
+sqlite repository symbols
+sqlite repository vulnerabilities

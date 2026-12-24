@@ -1,0 +1,38 @@
+name: Rust compatibility
+
+on:
+  push:
+    branches: [rewrite/rust, main]
+    paths: &inputs
+      - "rust/**"
+      - "src/mira/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths: *inputs
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - name: Check Rust workspace
+        working-directory: rust
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+      - name: Compare with the Python reference
+        run: |
+          uv sync --frozen --extra dev --extra serve --extra bedrock --extra mcp
+          .venv/bin/ruff check rust/compat
+          .venv/bin/ruff format --check rust/compat
+          .venv/bin/pytest -q rust/compat

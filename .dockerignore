@@ -40,3 +40,6 @@ data/
 
 # Plans & ephemeral
 *.private-key.pem
+
+# The existing Python image does not build the Rust rewrite.
+rust/

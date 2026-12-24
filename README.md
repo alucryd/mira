@@ -20,6 +20,9 @@
   <a href="#benchmark">Benchmark</a>
 </p>
 
+> **Rust rewrite in progress.** The Python service remains the deployable version.
+> [Run the offline Rust replay](rust/README.md) or read the [migration plan](rust/PLAN.md).
+
 Self-host every feature: full review engine, codebase indexing, vulnerability scanning, custom rules, org-wide package search, dashboard, learning loop. No paid tier, no license key, no SaaS upsell.
 
 Mira reviews your pull requests using your choice of LLM (via [OpenRouter](https://openrouter.ai), which fronts Anthropic, OpenAI, Google, DeepSeek, and more) and posts concise, actionable feedback. The noise filter, confidence clamping, and learning loop ensure you only see comments that matter. See [`FEATURES.md`](FEATURES.md) for the full surface.
