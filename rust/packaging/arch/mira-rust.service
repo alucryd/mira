@@ -1,0 +1,27 @@
+[Unit]
+Description=Mira pull request reviewer (Rust preview)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=mira-rust
+Group=mira-rust
+Environment=MIRA_HOST=127.0.0.1 PORT=8800
+EnvironmentFile=/etc/mira-rust/mira.env
+LoadCredential=mira.yaml:/etc/mira-rust/mira.yaml
+# $MIRA_ARGS is unbraced so systemd splits it into words, or drops it if unset.
+ExecStart=/usr/bin/mira-rust serve --host ${MIRA_HOST} --config %d/mira.yaml $MIRA_ARGS
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

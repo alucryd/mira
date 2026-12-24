@@ -1,0 +1,59 @@
+pkgname=mira-rust-git
+pkgver=0.1.0.r1157.g2ddac03
+pkgrel=1
+pkgdesc='AI pull request reviewer, Rust server preview'
+arch=(x86_64)
+url=https://github.com/alucryd/mira
+license=(Apache-2.0)
+depends=(glibc libgcc)
+makedepends=(cargo git)
+provides=("mira-rust=$pkgver")
+conflicts=(mira-rust)
+backup=(etc/mira-rust/mira.env etc/mira-rust/mira.yaml)
+# makepkg's LTO flags break the C and assembly objects in the TLS dependency.
+options=(!debug !lto)
+
+# Build unpublished fork commits when running in a checkout. A standalone
+# copy of this directory can fetch the same branch from GitHub.
+_repo="$url.git"
+if _checkout=$(git rev-parse --show-toplevel 2>/dev/null) && [[ -f $_checkout/rust/Cargo.toml ]]; then
+  _repo="file://$_checkout"
+fi
+source=("mira::git+${MIRA_REPO_URL:-$_repo}#branch=${MIRA_BRANCH:-rewrite/rust}"
+        mira-rust.service
+        mira-rust.sysusers
+        mira-rust.env)
+b2sums=('SKIP'
+        '044e967df093e1ea7ec80db5542a9bd8d6de362796471c1cfe34d69d7be4038e53928d1c24936ed1b38adbc35e6738157ecd6abb0d67edd94fe8cd9f4209bd0d'
+        'b022562fdf943a2a343c9f4863e467dee73d6eb01c9ebbd94dcfc9093f6e655c1311c3f382001cc5a8237b767404f24f8d7446261d18958464f163b2e85436b6'
+        'fdd82ee208c046317abaa35d507692c92360f35b61adbdb2435f66257881cc61578795873445c50c719b9a97431205a51daaac99c35beaf3e27c34e7f8893756')
+
+pkgver() {
+  cd mira
+  printf '%s.r%s.g%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' rust/Cargo.toml)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cargo fetch --locked --manifest-path mira/rust/Cargo.toml
+}
+
+build() {
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --frozen \
+    --manifest-path mira/rust/Cargo.toml -p mira-cli
+}
+
+check() {
+  target/release/mira review --stdin --recording mira/rust/compat/example.json \
+    < mira/rust/compat/example.diff | grep -q src/cart.rs
+}
+
+package() {
+  # Keep /usr/bin/mira free for the Python package.
+  install -Dm755 target/release/mira "$pkgdir/usr/bin/mira-rust"
+  install -Dm644 mira-rust.service "$pkgdir/usr/lib/systemd/system/mira-rust.service"
+  install -Dm644 mira-rust.sysusers "$pkgdir/usr/lib/sysusers.d/mira-rust.conf"
+  install -Dm600 mira-rust.env "$pkgdir/etc/mira-rust/mira.env"
+  install -Dm600 mira/rust/serve.example.yaml "$pkgdir/etc/mira-rust/mira.yaml"
+  install -Dm644 mira/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

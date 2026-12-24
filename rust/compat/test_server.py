@@ -4,6 +4,7 @@ import hmac
 import json
 import queue
 import select
+import socket
 import subprocess
 import threading
 import uuid
@@ -617,6 +618,18 @@ def test_cancel_during_model_and_server_shutdown_close_checks(serve):
         assert sim.writes[1][1]["conclusion"] == "cancelled"
     assert sim.writes[-1][1]["conclusion"] == "cancelled"
     assert len(sim.writes) == 4
+
+
+def test_stalled_client_does_not_block_shutdown_cleanup(serve):
+    with socket.socket() as client:
+        with serve(publish=True) as sim:
+            sim.webhook(1)
+            sim.call()
+            host, port = sim.host.split(":")
+            client.connect((host, int(port)))
+            client.sendall(b"POST /webhook HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{")
+            assert sim.request("GET", "/health")[0] == 200
+        assert sim.writes[-1][1]["conclusion"] == "cancelled"
 
 
 def test_stale_review_and_failed_model_do_not_post(serve):

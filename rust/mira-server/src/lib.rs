@@ -166,12 +166,18 @@ async fn listen(options: Options) -> Result<()> {
     );
     let (stop, shutdown) = oneshot::channel();
     let dispatcher = tokio::spawn(dispatch::serve(shared, tx, rx, shutdown));
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
-    let _ = stop.send(());
+    // Cancel reviews as soon as shutdown starts. Waiting for HTTP to drain first
+    // would let one stalled client keep checks open until the process is killed.
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        shutdown_signal().await;
+        let _ = stop.send(());
+    });
+    let server = tokio::spawn(server.into_future());
     dispatcher.await.map_err(|_| "review dispatcher failed")?;
-    result.map_err(|_| "HTTP server failed")
+    match tokio::time::timeout(Duration::from_secs(2), server).await {
+        Ok(Ok(Ok(()))) | Err(_) => Ok(()),
+        _ => Err("HTTP server failed"),
+    }
 }
 
 async fn shutdown_signal() {

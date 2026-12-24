@@ -8,9 +8,9 @@ deployment YAML and webhook URL. Keep the queue, cancellation and merge
 confidence behavior from this fork. Use local JSON logs for the first rollout.
 
 The preview already exercises this path against simulated services. The next
-steps are a real model smoke test, a private repository trial and a repeatable
-service deployment with rollback. The [server guide](README.md) covers the
-current binary. Dashboard and MCP compatibility, standalone CLI features and
+steps are a real model smoke test, then a private repository trial and a
+rollback rehearsal using the [packaged service](packaging/arch/README.md). The
+[server guide](README.md) covers the current binary. Dashboard and MCP compatibility, standalone CLI features and
 other Git platforms can ship independently after the GitHub server is usable.
 
 ## Compatibility target
@@ -102,9 +102,10 @@ metadata walkthrough supplies the summary and initial merge score. Loopback
 tests cover check creation and cancellation, delivery failures, existing bot
 threads and threshold enforcement.
 
-1. Package the release binary as a separately installable service. Adapt the
-   systemd unit from `feat/pkgbuild` for the Rust executable, config credentials
-   and a separate listen port. Smoke-test startup, health, logging and shutdown.
+1. Done. The [Arch package](packaging/arch/README.md) installs `mira-rust.service`
+   beside the Python one. Startup, health, publishing, logging, restart after a
+   crash and shutdown were smoke-tested in a systemd container with simulated
+   GitHub and model services.
 2. Route a private test repository exclusively to Rust. Start read-only with
    one review and one chunk at a time. Verify the configured model returns
    usable findings and a walkthrough. Check model load after cancellation.

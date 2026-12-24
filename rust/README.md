@@ -42,6 +42,10 @@ result. Check `status`, `failed_chunks`, `model_errors`, `findings` and
 the summary. These can contain private code. This option only controls local
 output. Only the explicit deployment YAML is used.
 
+To run the server under systemd on Arch Linux, use the
+[`mira-rust` package](packaging/arch/README.md). It installs beside the Python
+service with its own account, configuration and port.
+
 ## Preview a confidence check
 
 Set these deployment settings to simulate a minimum score of 4 while keeping
