@@ -358,6 +358,7 @@ def dashboard(database):
     yield app
     app.set_global_review_overrides({})
     app.set_setting("review_model", "")
+    app.set_setting("security_model", "")
     app.set_setting("review_thinking_mode", "")
     app._exec("DELETE FROM repos")
 
@@ -412,6 +413,28 @@ def test_dashboard_settings_apply_without_a_restart(serve, database, dashboard):
         assert call.body["model"] == "from-dashboard"
         call.reply(two)
         assert sim.result()["result"]["confidence"]["gate_failed"] is True
+
+
+def test_failed_security_pass_from_the_dashboard_model(serve, database, dashboard):  # noqa: F811
+    url, app, index = database
+    app.set_setting("security_model", "guard")
+    review = {"security_pass": True, "max_concurrent_chunks": 1, "walkthrough": False}
+    llm = {"security_model": "from-yaml"}
+    with serve(publish=True, database=url, review=review, llm=llm) as sim:
+        sim.webhook(63)
+        sim.call().reply('{"comments":[]}')
+        for model in ("guard", "reviewer"):
+            call = sim.call()
+            assert call.body["model"] == model
+            call.reply("private-canary", 400)
+        assert sim.result()["result"]["status"] == "incomplete"
+    (event,) = index.list_review_events_for_pr(63)
+    diagnostics = read_diagnostics(event.outcome_json)
+    (failure,) = diagnostics.failures
+    assert (failure.stage, failure.chunk, failure.paths) == ("security", 1, ["src/cart.rs"])
+    assert (diagnostics.total_chunks, diagnostics.failure_count) == (1, 1)
+    assert ReviewOutcome.from_json(event.outcome_json).coverage == "incomplete"
+    assert app.get_last_reviewed_sha("demo", "repo", 63) == ""
 
 
 def test_dashboard_limit_admits_waiting_reviews(serve, database, dashboard):  # noqa: F811

@@ -431,7 +431,10 @@ async fn analyze(
         .await?;
     let outcome = &report.outcome;
     let skipped = outcome.skip_reason.is_some();
-    let all_failed = outcome.failed_chunks > 0 && outcome.failed_chunks == outcome.total_chunks;
+    // The security pass can still report findings when every chunk failed.
+    let all_failed = outcome.failed_chunks > 0
+        && outcome.failed_chunks == outcome.total_chunks
+        && outcome.comments.is_empty();
     let threads = if !skipped && !all_failed && (shared.publish || settings.walkthrough) {
         target.threads().await.ok()
     } else {
@@ -462,7 +465,7 @@ async fn analyze(
         .then(|| {
             let author = state.user.clone().unwrap_or_default();
             let complete = !rest
-                && outcome.failed_chunks == 0
+                && outcome.failed_chunks + outcome.failed_security == 0
                 && matches!(delivery, Delivery::Delivered | Delivery::Skipped);
             Record {
                 title: state.title.clone(),
@@ -484,7 +487,7 @@ async fn analyze(
     let check = Check::evaluate(&report, &review, delivery, settings.walkthrough);
     let status = if interrupted {
         return Ok((json!({"status":"stale"}), check, record));
-    } else if outcome.failed_chunks > 0 {
+    } else if outcome.failed_chunks + outcome.failed_security > 0 {
         "incomplete"
     } else if skipped {
         "skipped"
@@ -493,7 +496,7 @@ async fn analyze(
     };
     let mut result = json!({
         "status":status,"sha":target.sha,"reviewed_files":outcome.reviewed_paths.len(),
-        "total_chunks":outcome.total_chunks,"failed_chunks":outcome.failed_chunks,
+        "total_chunks":outcome.total_chunks,"failed_chunks":outcome.failed_chunks,"security_failed":outcome.failed_security > 0,
         "skipped_files":outcome.skipped_paths.len(),"token_usage":report.usage,"model_errors":report.errors,
         "findings":outcome.comments.len(),"has_blocker":outcome.has_blocker(),
         "delivery":delivery,"confidence":review.verdict,"threads_available":threads.is_some(),

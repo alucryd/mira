@@ -97,7 +97,8 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title.
-  The security pass is still pending.
+- Python's dependency review, vulnerability lookup and secrets scan are not
+  ported yet. Neither is reading other files of the repository during a review.
 
 ## Guide reviews
 
@@ -245,6 +246,22 @@ Rust continues from Python's progress in the same way. Back up the database firs
 - `last_reviewed_sha` moves only after a complete, delivered review. Python then
   re-reads more code after a partial review, but never skips unreviewed changes.
 
+### Security pass
+
+As in Python, Mira reads each diff a second time, looking only for
+vulnerabilities. Tests, docs, styles and lockfiles are left out unless nothing
+else changed. Findings join the review and go through the same filters.
+
+- Set `llm.security_model`, or choose a model in the dashboard, to use another
+  model. If it fails, Mira tries once more with the review model.
+- If the pass fails, the review and its check are marked incomplete and the
+  merge score is at most 3. `model_errors` has the reason. Use the `review`
+  command to retry, because `review-rest` only covers failed review chunks.
+- The pass adds at least one model request to every review. These count towards
+  `max_concurrent_chunks`, so with a limit of one they run after the review.
+- Set `review.security_pass: false` in the YAML, or turn it off in the
+  dashboard, to skip it.
+
 ### Check findings before posting
 
 As in Python, a second model call grades each finding against the diff around
@@ -315,7 +332,7 @@ another diff. Do not install this preview over a working Python `mira`.
 - `--config` reads an explicit YAML file. Only first-pass file limits,
   filtering, chunk limits, context size and prompt options are used. CLI
   `--confidence` and `--max-comments` override the filter settings.
-  Walkthroughs, the self-check, other review passes and dashboard settings are
+  Walkthroughs, the security pass, the self-check, other review passes and dashboard settings are
   disabled.
 - A blocker returns exit code 1 with a JSON result. An input error returns
   a nonzero code and a diagnostic on stderr. Inspect the summary for partial

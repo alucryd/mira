@@ -22,12 +22,14 @@ impl Change {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Hunk {
     pub start: u64,
     pub length: u64,
     pub text: String,
 }
 
+#[derive(Clone)]
 pub(super) struct File {
     pub path: String,
     pub old: Option<String>,

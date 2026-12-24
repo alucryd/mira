@@ -1,3 +1,4 @@
+use mira_core::confidence::Severity;
 use mira_core::review::{Config, Plan};
 use std::cell::Cell;
 use std::future::{pending, poll_fn};
@@ -7,8 +8,15 @@ fn patch(path: &str) -> String {
     format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+after\n")
 }
 
-fn three_chunks() -> Plan {
+/// Only the review itself, without the security pass.
+fn single_pass() -> Config {
     let mut config = Config::default();
+    config.review.security_pass = false;
+    config
+}
+
+fn three_chunks() -> Plan {
+    let mut config = single_pass();
     config.review.max_concurrent_chunks = 2;
     config.llm.max_context_tokens = 2100;
     let diff = ["a.rs", "b.rs", "c.rs"].map(patch).concat();
@@ -82,7 +90,7 @@ fn slow_first_response_does_not_block_the_third_or_mix_up_coverage() {
 
 #[test]
 fn sensitive_file_wins_a_tight_diff_budget() {
-    let mut cfg = Config::default();
+    let mut cfg = single_pass();
     cfg.review.max_diff_size = 40;
     let plan = Plan::prepare(
         &(patch("docs/example.rs") + &patch("auth/service.rs")),
@@ -117,7 +125,7 @@ fn later_rounds_tighten_filters_and_keep_high_confidence_bugs() {
             &patch("a.rs"),
             Config {
                 round,
-                ..Default::default()
+                ..single_pass()
             },
             |_| 1,
         )
@@ -166,7 +174,7 @@ fn graded(verdicts: &str) -> (Result<(), &'static str>, Vec<String>, String) {
         {"path":"c.rs","line":1,"severity":"suggestion","category":"c","confidence":0.9,"title":"three"}
     ]}"#;
     let diff = ["a.rs", "b.rs", "c.rs"].map(patch).concat();
-    let plan = Plan::prepare(&diff, Config::default(), |_| 1).unwrap();
+    let plan = Plan::prepare(&diff, single_pass(), |_| 1).unwrap();
     let critic = plan.critic().expect("on by default");
     let mut outcome = plan.finish(vec![Some(reply.into())], None).unwrap();
     assert_eq!(outcome.comments.len(), 3);
@@ -207,4 +215,76 @@ fn self_check_keeps_only_supported_findings() {
         assert_eq!(titles, all);
         assert_eq!(summary, "Three problems.");
     }
+}
+
+#[test]
+fn security_pass_reads_relevant_files_after_the_review() {
+    let paths = |names: &[&str]| {
+        let diff: String = names.iter().map(|name| patch(name)).collect();
+        Plan::prepare(&diff, Config::default(), |_| 1).unwrap()
+    };
+    let plan = paths(&[
+        "README.md",
+        "api/login_test.py",
+        "web/dist/x.js",
+        "api/login.py",
+    ]);
+    assert_eq!(plan.review_requests(), 1);
+    assert_eq!(plan.chunk_paths()[1..], [["api/login.py"]]);
+    // Nothing but documentation is still checked.
+    let plan = paths(&["README.md"]);
+    assert_eq!(plan.chunk_paths()[1..], [["README.md"]]);
+    assert_eq!(
+        Plan::prepare("", Config::default(), |_| 1)
+            .unwrap()
+            .requests()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn security_findings_join_the_review() {
+    let finding = |category: &str, line: usize, title: &str| {
+        format!(
+            r#"{{"path":"a.rs","line":{line},"severity":"suggestion","category":"{category}","confidence":0.9,"title":"{title}"}}"#
+        )
+    };
+    let reply = format!(
+        r#"{{"summary":"Not used.","comments":[{},{},{}]}}"#,
+        finding("other", 1, "Open redirect"),
+        finding("bug", 20, "Allows SQL injection"),
+        finding("bug", 40, "Wrong fallback"),
+    );
+    let hunk = |n| format!("@@ -{n} +{n} @@\n-before\n+after\n");
+    let diff = format!(
+        "--- a/a.rs\n+++ b/a.rs\n{}{}{}",
+        hunk(1),
+        hunk(20),
+        hunk(40)
+    );
+    let prepare = || Plan::prepare(&diff, Config::default(), |_| 1).unwrap();
+    let outcome = prepare()
+        .finish(vec![Some("{}".into()), Some(reply)], None)
+        .unwrap();
+    let found: Vec<_> = outcome
+        .comments
+        .iter()
+        .map(|c| (c.category.as_str(), c.severity))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("security", Severity::Blocker),
+            ("security", Severity::Warning),
+            ("bug", Severity::Suggestion),
+        ]
+    );
+    assert_eq!((outcome.total_chunks, outcome.failed_security), (1, 0));
+
+    let outcome = prepare()
+        .finish(vec![Some("{}".into()), None], None)
+        .unwrap();
+    assert_eq!((outcome.failed_chunks, outcome.failed_security), (0, 1));
+    assert!(outcome.failed_paths.is_empty());
 }

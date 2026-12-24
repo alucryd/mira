@@ -176,8 +176,11 @@ one at a time.
   request cannot change its own review, and keep commands, model execution,
   author metadata, trusted instructions, global review capacity and the merge
   threshold under operator control.
-- Finish grounded summary regeneration, full walkthrough rendering and the
-  security pass. Verify cancellation of every additional model call.
+- Done. [The security pass](README.md#security-pass) uses Python's prompt, file
+  selection and fallback, in one request per chunk without repository tools.
+- Port the dependency review, OSV lookup and secrets scan.
+- Finish grounded summary regeneration and full walkthrough rendering.
+  Verify cancellation of every additional model call.
 
 **Done when** a failed review can be diagnosed and retried without duplicate
 findings, including after a restart. Repeat the burst tests with the added

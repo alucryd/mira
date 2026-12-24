@@ -14,16 +14,39 @@ pub(super) fn severity(name: &str) -> Severity {
     }
 }
 
-fn classify(level: Severity, category: &str, text: &str) -> Severity {
+fn mentions(text: &str, list: &[String]) -> bool {
+    list.iter().any(|kw| text.contains(kw))
+}
+
+fn exploitable(text: &str) -> bool {
     static SPECIAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(rce|csrf|ssrf)\b").unwrap());
+    mentions(text, &DATA.exploitable) || SPECIAL.is_match(text)
+}
+
+/// Plain defects the security pass noticed keep their category. Anything else
+/// it reports is a security finding, whatever the model called it.
+fn is_security(category: &str, text: &str) -> bool {
     let text = text.to_lowercase();
-    let matches = |list: &[String]| list.iter().any(|kw| text.contains(kw));
-    if matches(&DATA.exploitable) || SPECIAL.is_match(&text) {
+    !matches!(
+        category,
+        "bug"
+            | "error-handling"
+            | "race-condition"
+            | "resource-leak"
+            | "performance"
+            | "configuration"
+    ) || exploitable(&text)
+        || mentions(&text, &DATA.security)
+}
+
+fn classify(level: Severity, category: &str, text: &str) -> Severity {
+    let text = text.to_lowercase();
+    if exploitable(&text) {
         Severity::Blocker
-    } else if category == "security" || matches(&DATA.security) {
+    } else if category == "security" || mentions(&text, &DATA.security) {
         Severity::Warning
     } else if category == "style"
-        || (matches(&DATA.style)
+        || (mentions(&text, &DATA.style)
             && !["bug", "error", "crash", "security", "vulnerability"]
                 .iter()
                 .any(|kw| text.contains(kw)))
@@ -114,7 +137,7 @@ fn cited(file: &File, quote: &str) -> bool {
 }
 
 impl Draft {
-    fn locate(self, files: &[File]) -> Option<Comment> {
+    fn locate(self, files: &[File], security: bool) -> Option<Comment> {
         let file = files.iter().find(|f| f.path == self.path)?;
         if self.line < 1
             || self
@@ -151,18 +174,20 @@ impl Draft {
                 || (self.existing_code.trim() != s.trim() && cited(file, &self.existing_code))
         });
         let title = self.title.chars().take(80).collect::<String>();
-        let severity = classify(
-            severity(&self.severity),
-            &self.category,
-            &format!("{} {}", title, self.body),
-        );
+        let text = format!("{} {}", title, self.body);
+        let category = if security && is_security(&self.category, &text) {
+            "security".into()
+        } else {
+            self.category
+        };
+        let severity = classify(severity(&self.severity), &category, &text);
         Some(Comment {
             evidence: critique::evidence(file, &self.existing_code, line, end_line),
             path: self.path,
             line,
             end_line,
             severity,
-            category: self.category,
+            category,
             title,
             body: self.body,
             confidence: self.confidence,
@@ -197,7 +222,7 @@ pub fn review_object(text: &str) -> Option<serde_json::Value> {
     Some(value)
 }
 
-pub(super) fn parse(text: &str, files: &[File]) -> Option<(Vec<Comment>, String)> {
+pub(super) fn parse(text: &str, files: &[File], security: bool) -> Option<(Vec<Comment>, String)> {
     #[derive(Deserialize)]
     struct Response {
         #[serde(default)]
@@ -217,7 +242,7 @@ pub(super) fn parse(text: &str, files: &[File]) -> Option<(Vec<Comment>, String)
         result
             .comments
             .into_iter()
-            .filter_map(|draft| draft.locate(files))
+            .filter_map(|draft| draft.locate(files, security))
             .collect(),
         result.summary,
     ))

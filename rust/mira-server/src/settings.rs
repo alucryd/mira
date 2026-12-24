@@ -13,6 +13,7 @@ pub(crate) struct Dashboard {
     /// The Settings page, with the structure of the YAML.
     pub overrides: Option<String>,
     pub model: Option<String>,
+    pub security: Option<String>,
     pub thinking: Option<String>,
     /// The repository's Review Policy tab.
     pub branches: Option<String>,
@@ -98,7 +99,11 @@ impl Settings {
             }
         }
         let set = |value: &Option<String>| value.as_deref().unwrap_or_default().trim().to_owned();
-        let model = model.with(&set(&dashboard.model), &set(&dashboard.thinking));
+        let model = model.with(
+            &set(&dashboard.model),
+            &set(&dashboard.security),
+            &set(&dashboard.thinking),
+        );
         Self::new(&document, model, publish)
     }
 }

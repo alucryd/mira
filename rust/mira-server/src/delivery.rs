@@ -153,6 +153,7 @@ impl<'a> Review<'a> {
             comments: comments.iter().map(|c| c.severity).collect(),
             open: threads.iter().filter_map(|t| severity(&t.body)).collect(),
             failed_chunk: outcome.failed_chunks > 0,
+            security_failed: outcome.failed_security > 0,
             skipped,
             ..Default::default()
         }
@@ -178,6 +179,9 @@ impl<'a> Review<'a> {
         }
         if outcome.failed_chunks > 0 {
             paragraphs.push("Review incomplete. Some files could not be reviewed.");
+        }
+        if outcome.failed_security > 0 {
+            paragraphs.push("Security review incomplete. Security findings may be missing.");
         }
         let body = if paragraphs.is_empty() {
             "**Mira Review Summary**".into()
@@ -266,7 +270,7 @@ impl Receipt {
         };
         let coverage = if outcome.skip_reason.is_some() {
             "skipped"
-        } else if outcome.failed_chunks == 0 {
+        } else if outcome.failed_chunks + outcome.failed_security == 0 {
             "complete"
         } else if outcome.failed_chunks == outcome.total_chunks {
             "failed"
@@ -276,15 +280,20 @@ impl Receipt {
         let failures: Vec<_> = report
             .errors
             .iter()
-            .filter_map(|e| Some((e["chunk"].as_u64()?, &e["reason"])))
+            .filter_map(|e| Some((e["chunk"].as_u64()?, &e["stage"], &e["reason"])))
             .take(20)
-            .map(|(chunk, reason)| {
-                let paths: Vec<String> = report.chunk_paths[chunk as usize - 1]
+            .map(|(chunk, stage, reason)| {
+                // Security requests come after those of the review.
+                let (stage, before) = match stage.as_str() {
+                    Some(stage) => (stage, outcome.total_chunks),
+                    None => ("review", 0),
+                };
+                let paths: Vec<String> = report.chunk_paths[before + chunk as usize - 1]
                     .iter()
                     .take(8)
                     .map(|p| p.chars().take(256).collect())
                     .collect();
-                json!({"stage":"review","chunk":chunk,"paths":paths,"reason":reason,
+                json!({"stage":stage,"chunk":chunk,"paths":paths,"reason":reason,
                     "hops":null,"diagnostics":[]})
             })
             .collect();
@@ -294,7 +303,7 @@ impl Receipt {
             "delivery_error":matches!(self.status, Delivery::Failed | Delivery::Unknown),
             "diagnostics":{
                 "review_model":model,"fallback_model":null,"api_style":"chat",
-                "total_chunks":outcome.total_chunks,"failure_count":outcome.failed_chunks,
+                "total_chunks":outcome.total_chunks,"failure_count":outcome.failed_chunks + outcome.failed_security,
                 "failures":failures,
             },
         })
@@ -366,6 +375,11 @@ impl Check {
                 "neutral",
                 "Code Review Incomplete",
                 "Part of the diff could not be reviewed.",
+            ),
+            _ if outcome.failed_security > 0 => (
+                "neutral",
+                "Code Review Incomplete",
+                "The security pass failed.",
             ),
             _ if skipped => (
                 "success",

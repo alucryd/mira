@@ -78,17 +78,41 @@ pub(super) fn select(
     }
     files.sort_by_cached_key(|f| (Reverse(priority(f)), f.path.clone()));
     let mut remaining = config.review.max_diff_size;
-    files.retain_mut(|f| {
+    files.retain(|f| {
         let size: usize = f.hunks.iter().map(|h| h.text.chars().count()).sum();
         if size > config.review.max_file_size || size > remaining {
             skipped.push(f.path.clone());
             return false;
         }
         remaining -= size;
-        f.merge_nearby(config.review.context_lines);
         true
     });
     Ok((files, all))
+}
+
+/// Requests for the security pass. Leaves out tests, docs, styles and lockfiles
+/// unless there is nothing else.
+pub(super) fn security(
+    files: &[File],
+    limit: usize,
+    count: impl Fn(&str) -> usize,
+) -> Vec<Vec<File>> {
+    let relevant = |file: &&File| {
+        let path = file.path.to_lowercase();
+        !DATA.security_skip.iter().any(|s| path.contains(s))
+            && !DATA.security_tests.iter().any(|s| path.ends_with(s))
+    };
+    let mut kept: Vec<_> = files.iter().filter(relevant).cloned().collect();
+    if kept.is_empty() {
+        kept = files.to_vec();
+    }
+    let split = chunks(kept.clone(), limit * 3 / 4, count);
+    // Like Python, keep the priority order when everything fits one request.
+    if split.len() == 1 && kept.len() > 1 {
+        vec![kept]
+    } else {
+        split
+    }
 }
 
 /// First-fit decreasing with the same prompt reservation as the Python chunker.

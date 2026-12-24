@@ -17,6 +17,11 @@ pub(super) static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
     )
     .expect("valid embedded review template");
     env.add_template(
+        "security",
+        include_str!("../../../../src/mira/llm/prompts/templates/security_review.jinja2"),
+    )
+    .expect("valid embedded security template");
+    env.add_template(
         "walkthrough",
         include_str!("../../../../src/mira/llm/prompts/templates/walkthrough.jinja2"),
     )
@@ -141,6 +146,20 @@ pub(super) fn messages(files: &[File], config: &Config) -> Result<Vec<Message>, 
             custom_rules=>config.custom_rules,
         ))
         .map_err(|_| "could not render review prompt")?;
+    Ok(assemble(&rendered, files, config))
+}
+
+pub(super) fn security(files: &[File], config: &Config) -> Result<Vec<Message>, &'static str> {
+    let paths: Vec<_> = files.iter().map(|f| &f.path).collect();
+    let rendered = REVIEW
+        .get_template("security")
+        .unwrap()
+        .render(context!(file_paths=>paths, pr_title=>config.title))
+        .map_err(|_| "could not render security prompt")?;
+    Ok(assemble(&rendered, files, config))
+}
+
+fn assemble(rendered: &str, files: &[File], config: &Config) -> Vec<Message> {
     let mut messages = vec![];
     let boundary = "<<<MIRA_CACHE_BOUNDARY>>>";
     for content in rendered.splitn(2, boundary) {
@@ -162,7 +181,7 @@ pub(super) fn messages(files: &[File], config: &Config) -> Result<Vec<Message>, 
         content: redact(&body),
     });
     instruct(&mut messages, config.instructions());
-    Ok(messages)
+    messages
 }
 
 pub(super) fn walkthrough<'a>(

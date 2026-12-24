@@ -25,7 +25,7 @@ from jinja2 import Environment, PackageLoader
 from mira.core.diff_parser import parse_diff
 from mira.core.passes import self_critique
 from mira.core.threads import _extract_sections
-from mira.llm.prompts.review import build_conversation_prompt
+from mira.llm.prompts.review import build_conversation_prompt, build_security_review_prompt
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
 from mira.models import ReviewComment, Severity, UnresolvedThread
 
@@ -342,10 +342,11 @@ def serve(mira, tmp_path):
                             "max_retries": 2,
                             **(llm or {}),
                         },
-                        # Most tests follow the calls around this extra one.
+                        # Most tests follow the calls around these extra ones.
                         "review": {
                             "max_concurrent_reviews": 1,
                             "self_critique": False,
+                            "security_pass": False,
                             **(review or {}),
                         },
                         "filter": filters or {},
@@ -1398,3 +1399,108 @@ def test_push_interrupts_the_check_and_clean_reviews_skip_it(serve):
         while (result := sim.result()["result"])["status"] != "completed":
             pass
         assert result["findings"] == 0 and sim.calls.empty()
+
+
+SECURE = {"security_pass": True}
+RISK = json.dumps(
+    {
+        "comments": [
+            {
+                "path": "src/cart.rs",
+                "line": 8,
+                "severity": "warning",
+                "category": "other",
+                "confidence": 0.9,
+                "title": "Open redirect",
+                "body": "The target is not checked.",
+            }
+        ]
+    }
+)
+
+
+def test_security_pass_like_python(serve):
+    files = [DIFF, DIFF.replace("src/cart.rs", "docs/cart.md"), DIFF.replace("cart", "auth")]
+    hunk = "@@ -14,1 +14,1 @@\n-old\n+new\n"
+    instructions = "Write in French."
+    review = {**SECURE, "custom_instructions": instructions, "min_merge_confidence": 4}
+    llm = {"security_model": "guard", "temperature": 0.7, "review_reasoning_effort": "high"}
+    with serve(publish=True, review=review, llm=llm) as sim:
+        sim.diff = "".join(files) + hunk
+        sim.webhook(1)
+        # Both passes share the limit on simultaneous requests.
+        calls = {c.body["model"]: c for c in (sim.call(), sim.call())}
+        check = calls["guard"]
+        parsed = {f.path: f for f in parse_diff(sim.diff).files}
+        python = build_security_review_prompt(
+            [parsed["src/auth.rs"], parsed["src/cart.rs"]], "Test PR", instructions
+        )
+        ours = check.body["messages"]
+        head, tail = python[0]["content"].split("Use the `submit_review` tool.")
+        assert ours[0]["content"].startswith(head) and ours[0]["content"].endswith(tail)
+        assert "submit_review" not in ours[0]["content"]
+        assert ours[1] == python[1]
+        assert ours[2]["content"].startswith(python[2]["content"])
+        assert check.body["reasoning_effort"] == "high" and "temperature" not in check.body
+        calls["reviewer"].reply()
+        check.reply(RISK)
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert result["status"] == "completed" and result["findings"] == 2
+        assert not result["security_failed"] and result["total_chunks"] == 1
+        (posted,) = [w[1] for w in sim.writes if w[0].endswith("/reviews")]
+        assert "Open redirect" in str(posted["comments"])
+
+
+def test_security_pass_falls_back_to_the_review_model(serve):
+    review = {**SECURE, "max_concurrent_chunks": 1, "walkthrough": False}
+    llm = {"security_model": "guard", "temperature": 0.7, "review_reasoning_effort": "off"}
+    with serve(review=review, llm=llm) as sim:
+        sim.webhook(1)
+        first = sim.call()
+        time.sleep(0.1)
+        assert sim.calls.empty()
+        first.reply('{"comments":[]}')
+        for model, answer in [("guard", ("private-canary", 400)), ("reviewer", (RISK, 200))]:
+            call = sim.call()
+            assert (call.body["model"], call.body["temperature"]) == (model, 0)
+            call.reply(*answer)
+        result = sim.result()["result"]
+        assert result["findings"] == 1 and result["model_errors"] == []
+
+
+def test_failed_security_pass_is_visible(serve):
+    review = {**SECURE, "max_concurrent_chunks": 1, "min_merge_confidence": 4}
+    with serve(publish=True, review=review) as sim:
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        sim.call().reply("private-canary", 400)
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert result["status"] == "incomplete" and result["security_failed"]
+        assert result["confidence"] == {"score": 3, "gate_failed": True}
+        assert result["model_errors"] == [
+            {"stage": "security", "chunk": 1, "reason": "model HTTP 400"}
+        ]
+        assert "Security review incomplete" in sim.writes[1][1]["body"]
+        assert sim.writes[-1][1]["conclusion"] == "failure"
+
+
+def test_security_findings_survive_a_failed_review(serve):
+    with serve(publish=True, review={**SECURE, "max_concurrent_chunks": 1}) as sim:
+        sim.webhook(1)
+        sim.call().reply(status=400)
+        sim.call().reply(RISK)
+        result = sim.result()["result"]
+        assert result["status"] == "incomplete" and result["delivery"] == "delivered"
+        assert "Review incomplete" in sim.writes[1][1]["body"]
+        assert sim.writes[-1][1]["conclusion"] == "failure"
+
+
+def test_push_interrupts_the_security_pass(serve):
+    with serve(review=SECURE) as sim:
+        sim.webhook(1)
+        calls = [sim.call(), sim.call()]
+        sim.sha = "b" * 40
+        sim.webhook(1, "synchronize")
+        assert all(call.disconnected.wait(3) for call in calls)

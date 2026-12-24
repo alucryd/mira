@@ -5,7 +5,7 @@ from pathlib import Path
 
 from mira.analysis import severity
 from mira.config import FilterConfig
-from mira.core import file_filter, file_types, priority
+from mira.core import engine, file_filter, file_types, priority
 from mira.llm.prompts import footguns
 
 DATA = Path(__file__).parents[1] / "mira-core/src/review/data.json"
@@ -25,6 +25,8 @@ def vocabulary():
         "never": [pattern.pattern for pattern in priority._NEVER_PATTERNS],
         "exploitable": severity._EXPLOITABLE_KEYWORDS,
         "security": severity._SECURITY_SMELL_KEYWORDS,
+        "security_skip": engine._SECURITY_PASS_SKIP_PATTERNS,
+        "security_tests": engine._SECURITY_TEST_SUFFIXES,
         "style": severity._STYLE_KEYWORDS,
     }
 

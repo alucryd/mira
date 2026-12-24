@@ -35,6 +35,8 @@ struct Vocabulary {
     never: Vec<String>,
     exploitable: Vec<String>,
     security: Vec<String>,
+    security_skip: Vec<String>,
+    security_tests: Vec<String>,
     style: Vec<String>,
 }
 static DATA: LazyLock<Vocabulary> = LazyLock::new(|| {
@@ -77,6 +79,8 @@ pub struct Review {
     pub focus_only_on_problems: bool,
     /// Grade each finding in a second model call and drop unsupported ones.
     pub self_critique: bool,
+    /// Read the diff once more, looking for vulnerabilities.
+    pub security_pass: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -90,6 +94,7 @@ impl Default for Review {
             include_summary: true,
             focus_only_on_problems: false,
             self_critique: true,
+            security_pass: true,
             custom_instructions: None,
         }
     }
@@ -175,6 +180,7 @@ pub struct Message {
 pub struct Plan {
     config: Config,
     chunks: Vec<Vec<diff::File>>,
+    security: Vec<Vec<diff::File>>,
     all: Vec<String>,
     selected: Vec<String>,
     skipped: Vec<String>,
@@ -192,6 +198,8 @@ pub struct Outcome {
     pub failed_paths: Vec<String>,
     pub total_chunks: usize,
     pub failed_chunks: usize,
+    /// Security requests without a usable reply. Not part of the chunk counts.
+    pub failed_security: usize,
 }
 
 impl Outcome {
@@ -227,7 +235,7 @@ impl Plan {
         let patch = diff::parse(text)?;
         let empty = patch.is_empty();
         let mut skipped = vec![];
-        let (files, all) = select::select(patch, &config, &mut skipped)?;
+        let (mut files, all) = select::select(patch, &config, &mut skipped)?;
         let skip_reason = if empty {
             Some("No files to review.")
         } else if files.is_empty() && skipped.is_empty() {
@@ -238,10 +246,20 @@ impl Plan {
             None
         };
         let selected = files.iter().map(|f| f.path.clone()).collect();
-        let chunks = select::chunks(files, config.llm.max_context_tokens, count_tokens);
+        let limit = config.llm.max_context_tokens;
+        let security = if config.review.security_pass {
+            select::security(&files, limit, &count_tokens)
+        } else {
+            vec![]
+        };
+        for file in &mut files {
+            file.merge_nearby(config.review.context_lines);
+        }
+        let chunks = select::chunks(files, limit, count_tokens);
         Ok(Self {
             config,
             chunks,
+            security,
             all,
             selected,
             skipped,
@@ -249,18 +267,26 @@ impl Plan {
         })
     }
 
+    /// The review requests, then those of the security pass.
     pub fn requests(
         &self,
     ) -> impl ExactSizeIterator<Item = Result<Vec<Message>, &'static str>> + '_ {
-        self.chunks
-            .iter()
-            .map(|files| prompt::messages(files, &self.config))
+        (0..self.chunks.len() + self.security.len()).map(|i| match self.chunks.get(i) {
+            Some(files) => prompt::messages(files, &self.config),
+            None => prompt::security(&self.security[i - self.chunks.len()], &self.config),
+        })
+    }
+
+    /// How many of the requests belong to the review itself.
+    pub fn review_requests(&self) -> usize {
+        self.chunks.len()
     }
 
     /// The files in each request, in request order.
     pub fn chunk_paths(&self) -> Vec<Vec<String>> {
         self.chunks
             .iter()
+            .chain(&self.security)
             .map(|files| files.iter().map(|f| f.path.clone()).collect())
             .collect()
     }
@@ -289,7 +315,7 @@ impl Plan {
     where
         F: Future<Output = Result<Option<String>, &'static str>>,
     {
-        let mut replies = vec![None; self.chunks.len()];
+        let mut replies = vec![None; self.requests().len()];
         let mut active = FuturesUnordered::new();
         {
             let mut requests = self.requests().enumerate();
@@ -315,19 +341,21 @@ impl Plan {
     /// of replies is a transport error and must never produce a clean review.
     pub fn finish(
         self,
-        replies: Vec<Option<String>>,
+        mut replies: Vec<Option<String>>,
         regenerated_summary: Option<&str>,
     ) -> Result<Outcome, &'static str> {
-        if replies.len() != self.chunks.len() {
+        if replies.len() != self.requests().len() {
             return Err("reply count does not match review chunks");
         }
+        let security = replies.split_off(self.chunks.len());
         let mut comments = vec![];
         let mut failed_paths = vec![];
         let mut summaries = vec![];
         let mut failed_chunks = 0;
         for (files, reply) in self.chunks.iter().zip(replies) {
-            if let Some((drafts, summary)) =
-                reply.as_deref().and_then(|s| findings::parse(s, files))
+            if let Some((drafts, summary)) = reply
+                .as_deref()
+                .and_then(|s| findings::parse(s, files, false))
             {
                 comments.extend(drafts);
                 if !summary.is_empty() {
@@ -336,6 +364,13 @@ impl Plan {
             } else {
                 failed_chunks += 1;
                 failed_paths.extend(files.iter().map(|f| f.path.clone()));
+            }
+        }
+        let mut failed_security = 0;
+        for (files, reply) in self.security.iter().zip(security) {
+            match reply.and_then(|s| findings::parse(&s, files, true)) {
+                Some((drafts, _)) => comments.extend(drafts),
+                None => failed_security += 1,
             }
         }
         let comments = findings::filter(comments, &self.config);
@@ -381,6 +416,7 @@ impl Plan {
             failed_paths,
             total_chunks,
             failed_chunks,
+            failed_security,
         })
     }
 }

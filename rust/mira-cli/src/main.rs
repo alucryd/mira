@@ -129,6 +129,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
     } else {
         Config::default()
     };
+    settings.review.security_pass = false;
     if let Some(max) = max_comments {
         settings.filter.max_comments = max
     }

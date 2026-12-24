@@ -27,6 +27,7 @@ pub(crate) struct Settings {
     base_url: String,
     model: String,
     review_model: Option<String>,
+    security_model: Option<String>,
     review_reasoning_effort: Option<String>,
     api_key_env: String,
     temperature: f64,
@@ -44,6 +45,7 @@ impl Default for Settings {
             base_url: String::new(),
             model: String::new(),
             review_model: None,
+            security_model: None,
             review_reasoning_effort: None,
             api_key_env: String::new(),
             temperature: 0.2,
@@ -146,9 +148,12 @@ impl Model {
     }
 
     /// Apply the dashboard's choices. Empty means unset.
-    pub fn with(mut self, name: &str, effort: &str) -> Self {
+    pub fn with(mut self, name: &str, security: &str, effort: &str) -> Self {
         if !name.is_empty() {
             self.settings.model = name.into();
+        }
+        if !security.is_empty() {
+            self.settings.security_model = Some(security.into());
         }
         if !effort.is_empty() {
             self.settings.review_reasoning_effort = Some(effort.into());
@@ -190,6 +195,20 @@ impl Model {
         &self.settings.model
     }
 
+    /// The model for the security pass, and the review model to fall back to if
+    /// they differ. Neither uses the configured temperature.
+    fn security(&self) -> (Self, Option<Self>) {
+        let mut review = self.clone();
+        review.settings.temperature = 0.0;
+        let name = self.settings.security_model.as_deref().unwrap_or_default();
+        if name.trim().is_empty() || name == self.name() {
+            return (review, None);
+        }
+        let mut model = review.clone();
+        model.settings.model = name.into();
+        (model, Some(review))
+    }
+
     pub async fn review(&self, plan: Plan, walkthrough: bool, usage: Usage) -> Result<Report> {
         let prompt = if walkthrough && plan.requests().len() > 0 {
             Some(plan.walkthrough_messages()?)
@@ -198,16 +217,28 @@ impl Model {
         };
         let critic = plan.critic();
         let chunk_paths = plan.chunk_paths();
+        let chunks = plan.review_requests();
+        let (security, fallback) = self.security();
         let failures: Vec<OnceLock<String>> = (0..plan.requests().len())
             .map(|_| OnceLock::new())
             .collect();
         let mut outcome = plan
             .execute(
                 |index, messages| {
-                    let call = self.chunk(messages, &usage);
-                    let failure = &failures[index];
+                    let (failure, usage) = (&failures[index], &usage);
+                    let (security, fallback) = (&security, &fallback);
                     async move {
-                        match call.await {
+                        let reply = if index < chunks {
+                            self.chunk(messages, usage).await
+                        } else if let Some(fallback) = fallback {
+                            match security.chunk(messages.clone(), usage).await {
+                                Err(_) => fallback.chunk(messages, usage).await,
+                                reply => reply,
+                            }
+                        } else {
+                            security.chunk(messages, usage).await
+                        };
+                        match reply {
                             Ok(content) => Ok(Some(content)),
                             Err(reason) => {
                                 failure.get_or_init(|| reason);
@@ -225,7 +256,10 @@ impl Model {
             .filter_map(|(i, failure)| {
                 failure
                     .into_inner()
-                    .map(|reason| json!({"chunk":i+1, "reason":reason}))
+                    .map(|reason| match i.checked_sub(chunks) {
+                        None => json!({"chunk":i+1, "reason":reason}),
+                        Some(i) => json!({"stage":"security","chunk":i+1,"reason":reason}),
+                    })
             })
             .collect();
         // Do not exceed the per-review chunk limit by running an extra request
@@ -284,9 +318,14 @@ impl Model {
         usage: &Usage,
     ) -> std::result::Result<String, String> {
         if let Some(first) = messages.first_mut() {
-            first.content=first.content.replacen(
+            const OUTPUT: &str = "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion.";
+            // The first system message is fixed text, with nothing from the PR.
+            for tool in [
                 "Use the `submit_review` tool to submit your findings. The tool schema defines the required structure.",
-                "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion.",1);
+                "Use the `submit_review` tool.",
+            ] {
+                first.content = first.content.replacen(tool, OUTPUT, 1);
+            }
         }
         let content = self.complete(messages, usage, None, true).await?;
         let parsed = review_object(&content).ok_or("invalid structured output")?;
@@ -458,7 +497,7 @@ mod tests {
         };
         Model::new(settings, Client::new())
             .unwrap()
-            .with("", effort)
+            .with("", "", effort)
     }
 
     #[test]

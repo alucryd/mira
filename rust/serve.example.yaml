@@ -8,6 +8,7 @@ llm:
   max_context_tokens: 16384
   max_tokens: 2048
   # review_reasoning_effort: medium  # Or low, high, xhigh, max, off. Uses up max_tokens.
+  # security_model: other-model  # For the security pass. Defaults to the review model.
   request_timeout: 120
   max_retries: 2
   retry_min_wait: 2
