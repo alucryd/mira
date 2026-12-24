@@ -1,6 +1,11 @@
 //! Serialize webhook decisions and worker completions. A cancellation is only
 //! a request to stop. Capacity is returned when JoinSet confirms cleanup.
-use crate::{Result, Shared, webhook::Trigger};
+use crate::{
+    Result, Shared,
+    delivery::{Check, Delivery, Review},
+    github::{State, Target},
+    webhook::Trigger,
+};
 use mira_core::{
     review::Plan,
     scheduler::{Action, Event, PullRequest, RunId, Scheduler},
@@ -14,7 +19,7 @@ use std::{
 };
 use tokio::{
     sync::{mpsc, oneshot},
-    task::{AbortHandle, Id, JoinSet},
+    task::{Id, JoinSet},
 };
 
 pub(crate) enum Command {
@@ -25,8 +30,7 @@ pub(crate) enum Command {
 struct Worker {
     pr: PullRequest,
     run: RunId,
-    stop: AbortHandle,
-    cancelled: bool,
+    stop: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -100,20 +104,21 @@ impl Dispatcher {
             match action {
                 Action::Start { pr, run } => {
                     let installation = self.pending.remove(&pr).unwrap_or(installation);
-                    let stop = self.tasks.spawn(review(
+                    let (stop, cancelled) = oneshot::channel();
+                    let task = self.tasks.spawn(review(
                         self.shared.clone(),
                         self.tx.clone(),
                         pr.clone(),
                         run,
                         installation,
+                        cancelled,
                     ));
                     self.workers.insert(
-                        stop.id(),
+                        task.id(),
                         Worker {
                             pr,
                             run,
-                            stop,
-                            cancelled: false,
+                            stop: Some(stop),
                         },
                     );
                 }
@@ -125,9 +130,9 @@ impl Dispatcher {
                 }
                 Action::Cancel { run } => {
                     if let Some(worker) = self.workers.values_mut().find(|worker| worker.run == run)
+                        && let Some(stop) = worker.stop.take()
                     {
-                        worker.cancelled = true;
-                        worker.stop.abort();
+                        let _ = stop.send(());
                     }
                 }
                 Action::Duplicate { .. } => {}
@@ -139,7 +144,7 @@ impl Dispatcher {
         let Some(worker) = self.workers.remove(&id) else {
             return;
         };
-        if !worker.cancelled {
+        if worker.stop.is_some() {
             let result = result.unwrap_or_else(|reason| json!({"status":"failed","reason":reason}));
             let record = json!({"pr":worker.pr,"run":worker.run,"result":result});
             if writeln!(std::io::stdout().lock(), "{record}").is_err() {
@@ -179,7 +184,19 @@ pub(crate) async fn serve(
             },
         }
     }
-    dispatcher.tasks.shutdown().await;
+    // Stop taking work, but let workers close any check already created.
+    rx.close();
+    dispatcher.workers.clear();
+    while dispatcher.tasks.join_next().await.is_some() {}
+}
+
+fn eligible(shared: &Shared, pr: &PullRequest, state: &State) -> bool {
+    !state.merged
+        && state.state == "open"
+        && shared
+            .policy
+            .skip(&pr.repo, &state.base, state.body.as_deref(), &state.labels)
+            .is_none()
 }
 
 async fn review(
@@ -188,62 +205,120 @@ async fn review(
     pr: PullRequest,
     run: RunId,
     installation: Option<u64>,
+    mut cancelled: oneshot::Receiver<()>,
 ) -> Result<Value> {
     let github = &shared.github;
-    let token = github.token(installation).await?;
-    let state = github.state(&pr, &token).await?;
-    if state.merged
-        || state.state != "open"
-        || shared
-            .policy
-            .skip(&pr.repo, &state.base, state.body.as_deref(), &state.labels)
-            .is_some()
-    {
+    let (token, state) = tokio::select! {
+        biased;
+        _=&mut cancelled=>return Ok(json!({"status":"cancelled"})),
+        result=async{
+            let token=github.token(installation).await?;
+            let state=github.state(&pr,&token).await?;
+            tx.send(Command::Head(run,state.head.sha.clone())).await.map_err(|_|"scheduler stopped")?;
+            Result::Ok((token,state))
+        }=>result?,
+    };
+    if !eligible(&shared, &pr, &state) {
         return Ok(json!({"status":"skipped"}));
     }
-    let sha = state.head.sha;
-    tx.send(Command::Head(run, sha.clone()))
-        .await
-        .map_err(|_| "scheduler stopped")?;
-    let diff = github.diff(&pr, &token).await?;
-    let mut cfg = shared.config.clone();
-    cfg.title = state.title;
-    cfg.description = state.body.unwrap_or_default();
-    let plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
-    let (review, usage, errors) = shared.model.review(plan).await?;
-    // A missed webhook or delayed close must not publish a stale result.
-    let latest = github.state(&pr, &token).await?;
-    if latest.head.sha != sha
-        || latest.merged
-        || latest.state != "open"
-        || shared
-            .policy
-            .skip(
-                &pr.repo,
-                &latest.base,
-                latest.body.as_deref(),
-                &latest.labels,
-            )
-            .is_some()
-    {
-        return Ok(json!({"status":"stale"}));
+    let target = Target {
+        github,
+        pr: &pr,
+        token: &token,
+        sha: &state.head.sha,
+    };
+    // A check may already exist on GitHub before we receive its ID. Never
+    // interrupt its creation or completion, including during server shutdown.
+    let started = if shared.publish {
+        Some(target.start().await)
+    } else {
+        None
+    };
+    let processed = tokio::select! {
+        biased;
+        _=&mut cancelled=>Ok((json!({"status":"cancelled"}),Check::cancelled())),
+        result=analyze(&shared,&target,&state)=>result,
+    };
+    let (mut output, check) = processed
+        .unwrap_or_else(|reason| (json!({"status":"failed","reason":reason}), Check::failed()));
+    if shared.publish || shared.walkthrough {
+        output["conclusion"] = json!(check.conclusion);
     }
-    let status = if review.failed_chunks > 0 {
+    if let Some(start) = started {
+        let completion = match start {
+            Ok(id) => {
+                target
+                    .finish(id, check.conclusion, check.title, &check.summary)
+                    .await
+            }
+            Err(reason) => Err(reason),
+        };
+        output["check_published"] = json!(completion.is_ok());
+        if let Err(reason) = completion {
+            output["check_error"] = json!(reason);
+            eprintln!(
+                "Mira check unavailable for {}#{}: {reason}",
+                pr.repo, pr.number
+            );
+        }
+    }
+    Ok(output)
+}
+
+async fn analyze(shared: &Shared, target: &Target<'_>, state: &State) -> Result<(Value, Check)> {
+    let github = target.github;
+    let pr = target.pr;
+    let diff = github.diff(pr, target.token).await?;
+    let mut cfg = shared.config.clone();
+    cfg.title = state.title.clone();
+    cfg.description = state.body.clone().unwrap_or_default();
+    let plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
+    let report = shared.model.review(plan, shared.walkthrough).await?;
+    let outcome = &report.outcome;
+    let skipped = outcome.skip_reason.is_some();
+    let all_failed = outcome.failed_chunks > 0 && outcome.failed_chunks == outcome.total_chunks;
+    let threads = if !skipped && !all_failed && (shared.publish || shared.walkthrough) {
+        target.threads().await.ok()
+    } else {
+        Some(vec![])
+    };
+    let review = Review::prepare(&report, threads.as_deref(), shared.minimum);
+    let latest = github.state(pr, target.token).await?;
+    if latest.head.sha != target.sha || !eligible(shared, pr, &latest) {
+        return Ok((json!({"status":"stale"}), Check::cancelled()));
+    }
+    let delivery = if !shared.publish {
+        Delivery::Preview
+    } else if skipped
+        || all_failed
+        || (review.comments.is_empty()
+            && (report.summary.is_none() || !outcome.comments.is_empty()))
+    {
+        Delivery::Skipped
+    } else {
+        review.post(target).await
+    };
+    let check = Check::evaluate(&report, &review, delivery, shared.walkthrough);
+    let status = if matches!(delivery, Delivery::Stale) {
+        return Ok((json!({"status":"stale"}), check));
+    } else if outcome.failed_chunks > 0 {
         "incomplete"
-    } else if review.skip_reason.is_some() {
+    } else if skipped {
         "skipped"
     } else {
         "completed"
     };
     let mut result = json!({
-        "status":status,"sha":sha,"reviewed_files":review.reviewed_paths.len(),
-        "total_chunks":review.total_chunks,"failed_chunks":review.failed_chunks,
-        "skipped_files":review.skipped_paths.len(),"token_usage":usage,"model_errors":errors,
-        "findings":review.comments.len(),"has_blocker":review.has_blocker(),
+        "status":status,"sha":target.sha,"reviewed_files":outcome.reviewed_paths.len(),
+        "total_chunks":outcome.total_chunks,"failed_chunks":outcome.failed_chunks,
+        "skipped_files":outcome.skipped_paths.len(),"token_usage":report.usage,"model_errors":report.errors,
+        "findings":outcome.comments.len(),"has_blocker":outcome.has_blocker(),
+        "delivery":delivery,"confidence":review.verdict,"threads_available":threads.is_some(),
     });
     if shared.show_findings {
-        result["comments"] = json!(review.comments);
-        result["summary"] = json!(review.summary);
+        result["comments"] = json!(outcome.comments);
+        result["summary"] = json!(outcome.summary);
+        result["walkthrough"] = json!(report.summary);
     }
-    Ok(result)
+    Ok((result, check))
 }

@@ -1,4 +1,4 @@
-//! GitHub read access. Construct every request from a trusted API base and
+//! GitHub API access. Construct every request from a trusted API base and
 //! validated repository coordinates, never from URLs supplied by a webhook.
 use crate::{Result, base_url, limited_body};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -152,4 +152,179 @@ impl Github {
 
 pub fn valid_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Only send mutating requests once. A missing reply does not imply rejection.
+pub(crate) struct Target<'a> {
+    pub github: &'a Github,
+    pub pr: &'a PullRequest,
+    pub token: &'a str,
+    pub sha: &'a str,
+}
+
+impl Target<'_> {
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let url = format!("{}/repos/{}/{}", self.github.base, self.pr.repo, path);
+        self.github
+            .client
+            .request(method, url)
+            .bearer_auth(self.token)
+            .timeout(std::time::Duration::from_secs(10))
+    }
+
+    pub async fn start(&self) -> Result<u64> {
+        let body = json!({
+            "name":"Mira","head_sha":self.sha,"status":"in_progress",
+            "output":{"title":"Code Review In Progress","summary":"Mira is analyzing your code changes…"}
+        });
+        let response = self
+            .request(reqwest::Method::POST, "check-runs")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| "check creation unconfirmed")?;
+        if response.status() != 201 {
+            return Err("check creation rejected");
+        }
+        let bytes = limited_body(response, 512 * 1024).await?;
+        #[derive(Deserialize)]
+        struct Check {
+            id: u64,
+        }
+        serde_json::from_slice::<Check>(&bytes)
+            .map(|c| c.id)
+            .map_err(|_| "missing check ID")
+    }
+
+    pub async fn finish(
+        &self,
+        id: u64,
+        conclusion: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<()> {
+        let completed = time::OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| "invalid completion time")?;
+        let body = json!({
+            "status":"completed","conclusion":conclusion,"completed_at":completed,
+            "output":{"title":title,"summary":summary}
+        });
+        let response = self
+            .request(reqwest::Method::PATCH, &format!("check-runs/{id}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| "check completion unconfirmed")?;
+        if response.status() != 200 {
+            return Err("check completion rejected");
+        }
+        Ok(())
+    }
+
+    pub async fn post(&self, slug: &str, body: &serde_json::Value) -> Option<u16> {
+        let path = format!("pulls/{}/{}", self.pr.number, slug);
+        self.request(reqwest::Method::POST, &path)
+            .json(body)
+            .send()
+            .await
+            .ok()
+            .map(|r| r.status().as_u16())
+    }
+
+    pub async fn threads(&self) -> Result<Vec<Thread>> {
+        const QUERY: &str = r#"query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
+            viewer { login }
+            repository(owner:$owner,name:$repo){ pullRequest(number:$number){
+                reviewThreads(first:100,after:$cursor){
+                    pageInfo{hasNextPage endCursor}
+                    nodes{isResolved isOutdated comments(first:1){nodes{author{login} path line originalLine body}}}
+                }
+            }}
+        }"#;
+        let (owner, repo) = self.pr.repo.split_once('/').ok_or("invalid repository")?;
+        let base = self
+            .github
+            .base
+            .strip_suffix("/api/v3")
+            .unwrap_or(&self.github.base);
+        let url = if base != self.github.base {
+            format!("{base}/api/graphql")
+        } else {
+            format!("{base}/graphql")
+        };
+        let mut threads = vec![];
+        let mut cursor = None::<String>;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let variables =
+                json!({"owner":owner,"repo":repo,"number":self.pr.number,"cursor":cursor});
+            let response = self
+                .github
+                .client
+                .post(&url)
+                .bearer_auth(self.token)
+                .json(&json!({"query":QUERY,"variables":variables}))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|_| "thread lookup failed")?;
+            let data: serde_json::Value =
+                serde_json::from_slice(&limited_body(response, 8 * 1024 * 1024).await?)
+                    .map_err(|_| "invalid thread response")?;
+            if !data["errors"].is_null() {
+                return Err("thread lookup incomplete");
+            }
+            let viewer = data["data"]["viewer"]["login"]
+                .as_str()
+                .ok_or("missing viewer")?
+                .trim_end_matches("[bot]");
+            let page = &data["data"]["repository"]["pullRequest"]["reviewThreads"];
+            for thread in page["nodes"].as_array().ok_or("missing review threads")? {
+                if thread["isResolved"] != false || thread["isOutdated"] != false {
+                    continue;
+                }
+                let first = &thread["comments"]["nodes"][0];
+                let Some(author) = first["author"]["login"].as_str() else {
+                    continue;
+                };
+                if !author
+                    .trim_end_matches("[bot]")
+                    .eq_ignore_ascii_case(viewer)
+                {
+                    continue;
+                }
+                threads.push(Thread {
+                    path: first["path"].as_str().unwrap_or_default().into(),
+                    line: first["line"]
+                        .as_u64()
+                        .or_else(|| first["originalLine"].as_u64())
+                        .unwrap_or_default(),
+                    body: first["body"].as_str().unwrap_or_default().into(),
+                });
+            }
+            if !page["pageInfo"]["hasNextPage"]
+                .as_bool()
+                .ok_or("missing page info")?
+            {
+                break;
+            }
+            let next = page["pageInfo"]["endCursor"]
+                .as_str()
+                .ok_or("missing cursor")?;
+            if !seen.insert(next.to_owned()) {
+                return Err("repeated thread cursor");
+            }
+            cursor = Some(next.into());
+        }
+        Ok(threads)
+    }
+}
+
+pub(crate) struct Thread {
+    pub path: String,
+    pub line: u64,
+    pub body: String,
 }

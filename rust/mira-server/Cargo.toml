@@ -13,6 +13,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 globset = "0.4"
 hex = "0.4"
 hmac = "0.12"
+html-escape = "0.2"
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 mira-core = { path = "../mira-core" }
 regex = "1"
@@ -21,4 +22,5 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+time = { version = "0.3", features = ["formatting"] }
 yaml_serde = "0.10"

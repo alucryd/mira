@@ -15,5 +15,7 @@ review:
   max_concurrent_reviews: 1
   max_concurrent_chunks: 1
   review_on_synchronize: true
+  min_merge_confidence: 0  # Set to 1–5 for a minimum passing score.
+  # walkthrough: true    # Defaults on for --publish or an enabled gate.
 filter:
   allowed_base_branches: [main]

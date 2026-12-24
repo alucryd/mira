@@ -80,8 +80,8 @@ The next acceptance step is a smoke review with a real local model.
   and legacy `.mira.yml`, CLI overrides and environment fallbacks. Keep commands,
   model execution, author metadata, trusted instructions, global review
   capacity and merge threshold under operator control.
-- Finish grounded summary regeneration, walkthrough, verification and security
-  passes. Verify cancellation of every additional model call.
+- Finish grounded summary regeneration, full walkthrough rendering, verification
+  and security passes. Verify cancellation of every additional model call.
 
 **Done when** the corpus passes through a local mock HTTP server, both
 concurrency settings hold under delays, and a real local endpoint completes
@@ -91,8 +91,13 @@ a smoke review without leaking secrets to output or logs.
 
 The GitHub preview supports App and token auth, signed deliveries, automatic
 review triggers, queue management, `serve`, `/health`, `/webhook` and
-`/github/webhook`. It emits local results only. Add delivery tracking, inline
-reviews, confidence checks, manual triggers and `review --pr` next.
+`/github/webhook`. [Opt-in publishing](README.md#publish-github-reviews-and-checks)
+adds a comment-only review, inline suggestions and the `Mira` check. The
+metadata walkthrough supplies the summary and initial merge score. Loopback
+tests cover check creation and cancellation, delivery failures, existing bot
+threads and threshold enforcement. Verify writes on a private test repository
+before production use. Manual triggers, stored delivery records, automatic
+thread resolution and `review --pr` remain open.
 Follow with `/gitlab/webhook`, `/forgejo/webhook` and `/bitbucket/webhook`.
 Use the [Python adapters](../src/mira/platforms) as fixtures for signature or
 token verification, delivery deduplication, trigger filters and bot commands.

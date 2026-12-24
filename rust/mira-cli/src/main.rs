@@ -16,7 +16,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run live model reviews from GitHub webhooks without posting to GitHub.
+    /// Run live reviews from GitHub webhooks. Read-only unless --publish is set.
     Serve {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
@@ -39,6 +39,9 @@ enum Command {
         /// Include private review text in the local JSON output.
         #[arg(long)]
         show_findings: bool,
+        /// Publish GitHub checks and comment-only reviews on the reviewed commit.
+        #[arg(long)]
+        publish: bool,
     },
     /// Review a unified diff using recorded model responses. No network access.
     Review {
@@ -90,6 +93,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             bot_name,
             github_api_url,
             show_findings,
+            publish,
         } => {
             mira_server::serve(mira_server::Options {
                 host,
@@ -102,6 +106,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
                 bot_name,
                 github_api_url,
                 show_findings,
+                publish,
             })?;
             return Ok(ExitCode::SUCCESS);
         }

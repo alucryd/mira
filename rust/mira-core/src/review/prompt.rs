@@ -15,6 +15,11 @@ static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
         include_str!("../../../../src/mira/llm/prompts/templates/review.jinja2"),
     )
     .expect("valid embedded review template");
+    env.add_template(
+        "walkthrough",
+        include_str!("../../../../src/mira/llm/prompts/templates/walkthrough.jinja2"),
+    )
+    .expect("valid walkthrough template");
     env
 });
 
@@ -139,4 +144,56 @@ pub(super) fn messages(files: &[File], config: &Config) -> Result<Vec<Message>, 
         content: redact(&body),
     });
     Ok(messages)
+}
+
+pub(super) fn walkthrough<'a>(
+    files: impl Iterator<Item = &'a File>,
+    config: &Config,
+) -> Result<Vec<Message>, &'static str> {
+    let metadata: Vec<_> = files
+        .map(|file| {
+            let headers: Vec<_> = file
+                .hunks
+                .iter()
+                .flat_map(|h| h.text.lines())
+                .filter(|s| s.starts_with("@@ "))
+                .collect();
+            serde_json::json!({
+                "path": file.path,
+                "change_type": file.change.label(),
+                "language": language(&file.path),
+                "added_lines": file.added,
+                "deleted_lines": file.removed,
+                "hunk_headers": headers,
+            })
+        })
+        .collect();
+    let rendered = REVIEW
+        .get_template("walkthrough")
+        .unwrap()
+        .render(context!(
+            files_metadata=>metadata, pr_title=>config.title,pr_description=>config.description,
+            include_sequence_diagram=>false,
+        ))
+        .map_err(|_| "could not render walkthrough prompt")?;
+    // The local client uses JSON mode rather than tool calls.
+    const OUTPUT: &str = concat!(
+        "Return a JSON object with summary, change_groups, effort and confidence_score. ",
+        "confidence_score must be an object with an integer score from 1 through 5, label and reason."
+    );
+    let tool_line = rendered
+        .lines()
+        .find(|line| line.starts_with("Use the `submit_walkthrough` tool"))
+        .ok_or("missing walkthrough output instruction")?;
+    let content = rendered.replacen(tool_line, OUTPUT, 1);
+    Ok(vec![
+        Message {
+            role: "system",
+            content: redact(&content),
+        },
+        Message {
+            role: "user",
+            content: "Generate the walkthrough for this PR. Respond with JSON only.".into(),
+        },
+    ])
 }

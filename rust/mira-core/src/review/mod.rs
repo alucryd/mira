@@ -204,6 +204,11 @@ impl Plan {
             .map(|files| prompt::messages(files, &self.config))
     }
 
+    /// Compact metadata-only walkthrough. Render before consuming the plan.
+    pub fn walkthrough_messages(&self) -> Result<Vec<Message>, &'static str> {
+        prompt::walkthrough(self.chunks.iter().flatten(), &self.config)
+    }
+
     /// Dropping this future drops all in-flight calls together. The transport
     /// must keep the actual work inside its future, never in detached tasks.
     /// Return Ok(None) for a failed chunk and Err for a fatal driver error.

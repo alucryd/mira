@@ -1,4 +1,5 @@
-//! Read-only server preview. Only trusted deployment settings configure network access.
+//! Server preview. Only an explicit command-line flag enables GitHub writes.
+mod delivery;
 mod dispatch;
 mod github;
 mod model;
@@ -9,6 +10,7 @@ use axum::{
     extract::DefaultBodyLimit,
     routing::{get, post},
 };
+use mira_core::confidence::Score;
 use mira_core::review::{Config, Plan};
 use reqwest::{Client, Url, redirect};
 use serde::Deserialize;
@@ -29,6 +31,7 @@ pub struct Options {
     pub bot_name: String,
     pub github_api_url: String,
     pub show_findings: bool,
+    pub publish: bool,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +47,8 @@ struct Deployment {
 struct Scheduling {
     max_concurrent_reviews: usize,
     review_on_synchronize: Option<bool>,
+    min_merge_confidence: u8,
+    walkthrough: Option<bool>,
 }
 
 struct Shared {
@@ -54,6 +59,9 @@ struct Shared {
     github: github::Github,
     model: model::Model,
     show_findings: bool,
+    publish: bool,
+    minimum: Option<Score>,
+    walkthrough: bool,
 }
 
 fn base_url(raw: &str) -> Result<String> {
@@ -105,7 +113,17 @@ async fn listen(options: Options) -> Result<()> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|_| "could not create HTTP client")?;
+    let minimum = match deployment.review.min_merge_confidence {
+        0 => None,
+        n => Some(Score::try_from(n).map_err(|_| "review.min_merge_confidence must be 0–5")?),
+    };
     let shared = Arc::new(Shared {
+        minimum,
+        publish: options.publish,
+        walkthrough: deployment
+            .review
+            .walkthrough
+            .unwrap_or(options.publish || minimum.is_some()),
         limit: deployment.review.max_concurrent_reviews,
         on_sync: deployment.review.review_on_synchronize.unwrap_or(true),
         model: model::Model::new(deployment.llm, http.clone())?,
@@ -136,7 +154,12 @@ async fn listen(options: Options) -> Result<()> {
         .await
         .map_err(|_| "cannot bind server")?;
     eprintln!(
-        "Mira read-only preview listening on {}",
+        "Mira {} preview listening on {}",
+        if options.publish {
+            "publishing"
+        } else {
+            "read-only"
+        },
         listener
             .local_addr()
             .map_err(|_| "invalid listen address")?

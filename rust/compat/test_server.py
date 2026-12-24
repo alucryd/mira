@@ -69,11 +69,39 @@ class Services(BaseHTTPRequestHandler):
             },
         )
 
+    def github_write(self):
+        sim = self.server.sim
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        sim.writes.append((self.path, body, self.headers.get("Authorization")))
+        if self.path.endswith("/check-runs"):
+            sim.started.set()
+            sim.allow_start.wait(timeout=4)
+            return self.send(sim.check_status, {"id": len(sim.writes)})
+        if "/check-runs/" in self.path:
+            sim.finishing.set()
+            sim.allow_finish.wait(timeout=4)
+            return self.send(sim.finish_status, {})
+        if self.path.endswith("/reviews") and sim.new_head_after_batch:
+            sim.sha = sim.new_head_after_batch
+        if self.path.endswith(("/reviews", "/comments")):
+            return self.send(next(sim.delivery_codes, 200), {"id": 200})
+        sim.unexpected.append(self.path)
+        return self.send(400, {})
+
+    def do_PATCH(self):
+        return self.github_write()
+
     def do_POST(self):
         sim = self.server.sim
         if self.path == "/app/installations/17/access_tokens":
             sim.jwt = self.headers["Authorization"].removeprefix("Bearer ")
             return self.send(201, {"token": "installation-key"})
+        if self.path == "/graphql":
+            args = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            sim.graphql.append(args)
+            return self.send(200, sim.history)
+        if self.path.startswith("/repos/"):
+            return self.github_write()
         if self.path != "/v1/chat/completions":
             sim.unexpected.append(self.path)
             return self.send(400, {})
@@ -96,6 +124,30 @@ class Simulation:
         self.sha = "a" * 40
         self.diff = DIFF
         self.gets = []
+        self.writes = []
+        self.graphql = []
+        self.threads = []
+        self.history = {
+            "data": {
+                "viewer": {"login": "mira[bot]"},
+                "repository": {
+                    "pullRequest": {
+                        "reviewThreads": {"nodes": self.threads, "pageInfo": {"hasNextPage": False}}
+                    }
+                },
+            }
+        }
+        self.check_status = 201
+        self.finish_status = 200
+        self.delivery_codes = iter([])
+        self.new_head_after_batch = None
+        self.started = threading.Event()
+        self.finishing = threading.Event()
+        self.allow_start = threading.Event()
+        self.allow_start.set()
+        self.allow_finish = threading.Event()
+        self.allow_finish.set()
+        self.expected_error = ""
         self.unexpected = []
         self.done = threading.Event()
         self.calls = queue.Queue()
@@ -162,7 +214,7 @@ class Simulation:
 @pytest.fixture
 def serve(mira, tmp_path):
     @contextmanager
-    def launch(*, review=None, filters=None, llm=None, show=False, app=False):
+    def launch(*, review=None, filters=None, llm=None, show=False, app=False, publish=False):
         sim = Simulation()
         with ThreadingHTTPServer(("127.0.0.1", 0), Services) as http:
             http.sim = sim
@@ -207,6 +259,8 @@ def serve(mira, tmp_path):
             else:
                 env["MIRA_GIT_TOKEN"] = "forge-key"
             args = [mira, "serve", "--port", "0", "--github-api-url", api]
+            if publish:
+                args.append("--publish")
             if show:
                 args.append("--show-findings")
             with subprocess.Popen(
@@ -236,7 +290,11 @@ def serve(mira, tmp_path):
                         http.shutdown()
                 assert proc.returncode == 0
                 assert not sim.unexpected
-                assert not proc.stderr.read()
+                errors = proc.stderr.read()
+                if sim.expected_error:
+                    assert sim.expected_error in errors
+                else:
+                    assert not errors
 
     return launch
 
@@ -393,3 +451,269 @@ def test_queued_review_fetches_current_head_on_admission(serve):
         assert updated["pr"]["number"] == 2
         assert updated["result"]["sha"] == sim.sha
         assert updated["result"]["status"] == "completed"
+
+
+def walkthrough(sim, score=5):
+    call = sim.call()
+    prompt = call.body["messages"][0]["content"]
+    assert "src/cart.rs" in prompt and "price + quantity" not in prompt
+    assert "submit_walkthrough" not in prompt
+    call.reply(
+        json.dumps({"summary": "Updates cart totals.", "confidence_score": {"score": score}})
+    )
+
+
+def test_publish_review_and_confidence_check(serve):
+    with serve(app=True, publish=True, review={"min_merge_confidence": 4}) as sim:
+        sim.webhook(1)
+        reply = json.loads(REPLY)
+        reply["comments"][0].update(severity="blocker", line=8, end_line=9)
+        sim.call().reply(json.dumps(reply))
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert result["confidence"] == {"score": 2, "gate_failed": True}
+        assert result["delivery"] == "delivered" and result["check_published"]
+        start, review, finish = sim.writes
+        assert all(w[2] == "Bearer installation-key" for w in sim.writes)
+        assert start[0] == "/repos/demo/repo/check-runs"
+        assert start[1]["status"] == "in_progress" and start[1]["head_sha"] == sim.sha
+        assert start[1]["name"] == "Mira"
+        assert review[0] == "/repos/demo/repo/pulls/1/reviews"
+        assert review[1]["commit_id"] == sim.sha and review[1]["event"] == "COMMENT"
+        assert "2/5" in review[1]["body"] and "Updates cart totals." in review[1]["body"]
+        inline = review[1]["comments"][0]
+        assert inline["path"] == "src/cart.rs" and inline["line"] == 9 and inline["start_line"] == 8
+        assert inline["side"] == inline["start_side"] == "RIGHT"
+        assert "Blocker" in inline["body"] and "```suggestion\nprice * quantity" in inline["body"]
+        assert finish[0] == start[0] + "/1"
+        assert finish[1]["conclusion"] == "failure" and finish[1]["status"] == "completed"
+        assert "2/5" in finish[1]["output"]["summary"]
+
+
+@pytest.mark.parametrize(
+    ("score", "expected"), [(4, "success"), (3, "failure"), (None, "failure"), (6, "failure")]
+)
+def test_threshold_and_missing_score(serve, score, expected):
+    with serve(publish=True, review={"min_merge_confidence": 4}) as sim:
+        sim.webhook(1)
+        sim.call().reply()
+        walkthrough(sim, score)
+        assert sim.result()["result"]["conclusion"] == expected
+        assert sim.writes[-1][1]["conclusion"] == expected
+
+
+def test_read_only_confidence_with_open_threads(serve):
+    with serve(review={"min_merge_confidence": 4}) as sim:
+        sim.threads.append(
+            {
+                "isResolved": False,
+                "isOutdated": False,
+                "comments": {
+                    "nodes": [
+                        {
+                            "author": {"login": "mira[bot]"},
+                            "body": "**Bug**  \n🛑 Blocker — must fix before merge",
+                            "line": 2,
+                            "path": "x",
+                        }
+                    ]
+                },
+            }
+        )
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        walkthrough(sim)
+        assert sim.result()["result"]["confidence"] == {"score": 2, "gate_failed": True}
+        assert sim.graphql[0]["variables"]["number"] == 1
+        assert sim.writes == []
+
+
+def test_repeat_finding_and_resolved_blocker(serve):
+    with serve(publish=True, review={"min_merge_confidence": 4}) as sim:
+        sim.webhook(1)
+        sim.call().reply()
+        walkthrough(sim, 4)
+        sim.result()
+        inline = sim.writes[1][1]["comments"][0]
+        for resolved, body in [
+            (False, inline["body"]),
+            (True, "**Bug**  \n🛑 Blocker — must fix before merge"),
+        ]:
+            sim.threads.append(
+                {
+                    "isResolved": resolved,
+                    "isOutdated": False,
+                    "comments": {
+                        "nodes": [
+                            {
+                                "author": {"login": "mira[bot]"},
+                                "body": body,
+                                "line": 9,
+                                "path": "src/cart.rs",
+                            }
+                        ]
+                    },
+                }
+            )
+        sim.webhook(1, "synchronize")
+        sim.call().reply()
+        walkthrough(sim, 4)
+        result = sim.result()["result"]
+        assert result["delivery"] == "skipped" and result["conclusion"] == "success"
+        assert len(sim.writes) == 5
+
+
+@pytest.mark.parametrize(
+    ("codes", "delivery", "conclusion"),
+    [
+        ([422, 201], "delivered", "success"),
+        ([403], "failed", "failure"),
+        ([503], "unknown", "neutral"),
+    ],
+)
+def test_delivery_fallback_only_for_definitive_validation_failure(
+    serve, codes, delivery, conclusion
+):
+    with serve(publish=True, review={"walkthrough": False}) as sim:
+        sim.delivery_codes = iter(codes)
+        sim.webhook(1)
+        sim.call().reply()
+        result = sim.result()["result"]
+        assert result["delivery"] == delivery
+        assert sim.writes[-1][1]["conclusion"] == conclusion
+        assert len(sim.writes) == 2 + len(codes)
+        if codes[0] == 422:
+            assert sim.writes[2][0].endswith("/comments")
+            assert sim.writes[2][1]["commit_id"] == sim.sha
+
+
+def test_cancel_during_create_joins_check_cleanup_before_replacement(serve):
+    with serve(publish=True, review={"walkthrough": False}) as sim:
+        sim.allow_start.clear()
+        sim.allow_finish.clear()
+        sim.webhook(1)
+        assert sim.started.wait(3)
+        sim.sha = "b" * 40
+        sim.webhook(1, "synchronize")
+        sim.allow_start.set()
+        assert sim.finishing.wait(3)
+        assert sim.writes[1][1]["conclusion"] == "cancelled"
+        assert sim.calls.empty() and len(sim.gets) == 1
+        sim.allow_finish.set()
+        sim.call().reply()
+        assert sim.result()["result"]["sha"] == sim.sha
+        assert sim.writes[2][1]["head_sha"] == sim.sha
+        assert len([p for p, _, _ in sim.writes if p.endswith("/reviews")]) == 1
+
+
+def test_cancel_during_model_and_server_shutdown_close_checks(serve):
+    with serve(publish=True) as sim:
+        sim.webhook(1)
+        first = sim.call()
+        sim.sha = "c" * 40
+        sim.webhook(1, "synchronize")
+        assert first.disconnected.wait(3)
+        sim.call()
+        assert sim.writes[1][1]["conclusion"] == "cancelled"
+    assert sim.writes[-1][1]["conclusion"] == "cancelled"
+    assert len(sim.writes) == 4
+
+
+def test_stale_review_and_failed_model_do_not_post(serve):
+    with serve(publish=True, review={"walkthrough": False}) as sim:
+        sim.webhook(1)
+        first = sim.call()
+        sim.sha = "d" * 40
+        first.reply()
+        assert sim.result()["result"]["conclusion"] == "cancelled"
+        sim.webhook(2)
+        sim.call().reply(status=401)
+        assert sim.result()["result"]["conclusion"] == "failure"
+        assert len(sim.writes) == 4
+        assert all("check-runs" in path for path, _, _ in sim.writes)
+
+
+def test_missing_check_permission_reported_locally(serve):
+    with serve(publish=True, review={"walkthrough": False, "min_merge_confidence": 4}) as sim:
+        sim.check_status = 403
+        sim.expected_error = "check creation rejected"
+        sim.webhook(1)
+        sim.call().reply()
+        result = sim.result()["result"]
+        assert result["delivery"] == "delivered" and result["conclusion"] == "failure"
+        assert result["check_published"] is False
+        assert len(sim.writes) == 2
+
+
+def test_partial_delivery_preserves_low_score_failure(serve):
+    with serve(publish=True, review={"min_merge_confidence": 4}) as sim:
+        sim.delivery_codes = iter([422, 201, 422])
+        sim.webhook(1)
+        reply = json.loads(REPLY)
+        reply["comments"].append(
+            {
+                "path": "src/cart.rs",
+                "line": 8,
+                "title": "Other finding",
+                "body": "More evidence",
+                "severity": "blocker",
+                "confidence": 0.95,
+            }
+        )
+        sim.call().reply(json.dumps(reply))
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert result["delivery"] == "partial"
+        assert result["confidence"]["score"] == 2
+        check = sim.writes[-1][1]
+        assert check["conclusion"] == "failure"
+        assert "Only some findings" in check["output"]["summary"]
+        assert "2/5" in check["output"]["summary"]
+
+
+def test_missing_thread_history_cannot_pass_a_gate(serve):
+    with serve(publish=True, review={"min_merge_confidence": 4}) as sim:
+        sim.history = {"errors": [{"message": "private-canary"}]}
+        sim.webhook(1)
+        sim.call().reply()
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert not result["threads_available"]
+        assert result["confidence"] == {"score": None, "gate_failed": True}
+        assert sim.writes[-1][1]["conclusion"] == "failure"
+        assert "private-canary" not in json.dumps([sim.writes, result])
+
+
+def test_excluded_diff_skips_gate_and_model(serve):
+    with serve(publish=True, review={"min_merge_confidence": 4}) as sim:
+        sim.diff = DIFF.replace("src/cart.rs", "Cargo.lock")
+        sim.webhook(1)
+        result = sim.result()["result"]
+        assert result["confidence"] == {"score": None, "gate_failed": False}
+        assert result["status"] == "skipped"
+        assert sim.calls.empty() and not sim.graphql
+        assert len(sim.writes) == 2 and sim.writes[-1][1]["conclusion"] == "success"
+
+
+def test_check_completion_errors_do_not_report_public_success(serve):
+    with serve(publish=True, review={"walkthrough": False}) as sim:
+        sim.finish_status = 403
+        sim.expected_error = "check completion rejected"
+        sim.webhook(1)
+        sim.call().reply()
+        result = sim.result()["result"]
+        assert result["delivery"] == "delivered"
+        assert not result["check_published"]
+        assert result["check_error"] == "check completion rejected"
+
+
+def test_missed_push_before_fallback_cancels_the_check(serve):
+    with serve(publish=True, review={"walkthrough": False}) as sim:
+        sim.delivery_codes = iter([422])
+        sim.new_head_after_batch = "e" * 40
+        sim.webhook(1)
+        sim.call().reply()
+        result = sim.result()["result"]
+        assert result["status"] == "stale"
+        assert sim.writes[-1][1]["conclusion"] == "cancelled"
+        assert not any(path.endswith("/comments") for path, _, _ in sim.writes)

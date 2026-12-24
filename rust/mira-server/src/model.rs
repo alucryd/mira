@@ -1,5 +1,6 @@
 //! OpenAI-compatible Chat Completions. No implicit network endpoint.
 use crate::{Result, base_url, limited_body};
+use mira_core::confidence::Score;
 use mira_core::review::{Message, Outcome, Plan, review_object};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,14 @@ pub(crate) struct Usage {
     attempts: AtomicU64,
 }
 
+pub(crate) struct Report {
+    pub outcome: Outcome,
+    pub usage: Usage,
+    pub errors: Vec<Value>,
+    pub summary: Option<String>,
+    pub score: Option<Score>,
+}
+
 impl Model {
     pub fn new(mut settings: Settings, http: Client) -> Result<Self> {
         if settings.provider != "openai" || settings.api_style != "chat" {
@@ -98,7 +107,12 @@ impl Model {
         })
     }
 
-    pub async fn review(&self, plan: Plan) -> Result<(Outcome, Usage, Vec<Value>)> {
+    pub async fn review(&self, plan: Plan, walkthrough: bool) -> Result<Report> {
+        let prompt = if walkthrough && plan.requests().len() > 0 {
+            Some(plan.walkthrough_messages()?)
+        } else {
+            None
+        };
         let usage = Usage::default();
         let failures: Vec<OnceLock<String>> = (0..plan.requests().len())
             .map(|_| OnceLock::new())
@@ -121,7 +135,7 @@ impl Model {
                 None,
             )
             .await?;
-        let errors = failures
+        let mut errors: Vec<Value> = failures
             .into_iter()
             .enumerate()
             .filter_map(|(i, failure)| {
@@ -130,11 +144,60 @@ impl Model {
                     .map(|reason| json!({"chunk":i+1, "reason":reason}))
             })
             .collect();
-        Ok((outcome, usage, errors))
+        // Do not exceed the per-review chunk limit by running an extra request
+        // alongside the chunk pass. A fully failed review needs no walkthrough.
+        let mut summary = None;
+        let mut score = None;
+        if let Some(messages) = prompt
+            && outcome.failed_chunks < outcome.total_chunks
+        {
+            match self.complete(messages, &usage).await {
+                Ok(content) => {
+                    let data = review_object(&content).unwrap_or_default();
+                    summary = data["summary"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().take(2000).collect());
+                    score = serde_json::from_value(data["confidence_score"]["score"].clone()).ok();
+                    if score.is_none() {
+                        errors.push(
+                            json!({"stage":"walkthrough","reason":"missing or invalid score"}),
+                        );
+                    }
+                }
+                Err(reason) => errors.push(json!({"stage":"walkthrough","reason":reason})),
+            }
+        }
+        Ok(Report {
+            outcome,
+            usage,
+            errors,
+            summary,
+            score,
+        })
+    }
+
+    async fn chunk(
+        &self,
+        mut messages: Vec<Message>,
+        usage: &Usage,
+    ) -> std::result::Result<String, String> {
+        if let Some(first) = messages.first_mut() {
+            first.content=first.content.replacen(
+                "Use the `submit_review` tool to submit your findings. The tool schema defines the required structure.",
+                "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion.",1);
+        }
+        let content = self.complete(messages, usage).await?;
+        let parsed = review_object(&content).ok_or("invalid structured output")?;
+        if !parsed["comments"].is_array() {
+            return Err("missing comments array".into());
+        }
+        Ok(content)
     }
 
     // Only return locally constructed failure codes. Never log upstream bodies.
-    async fn chunk(
+    async fn complete(
         &self,
         mut messages: Vec<Message>,
         usage: &Usage,
@@ -186,11 +249,6 @@ impl Model {
                     let content = choice["message"]["content"]
                         .as_str()
                         .ok_or("missing model content")?;
-                    // An error object or refusal must never count as a clean review.
-                    let parsed = review_object(content).ok_or("invalid structured output")?;
-                    if !parsed["comments"].is_array() {
-                        return Err("missing comments array".into());
-                    }
                     return Ok(content.to_owned());
                 }
                 Ok(response) => {

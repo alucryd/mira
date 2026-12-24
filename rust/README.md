@@ -1,9 +1,10 @@
 # Mira in Rust
 
 The Rust preview can review GitHub pull requests against an OpenAI-compatible
-Chat Completions endpoint. It reports results locally. Keep Python in production
-for posting, merge checks, the dashboard and the other forges. See the
-[migration plan](PLAN.md) for the remaining work.
+Chat Completions endpoint. It reports results locally by default. The
+[`--publish` option](#publish-github-reviews-and-checks) enables GitHub reviews
+and checks. Keep Python in production while the remaining review passes,
+dashboard and other forges are ported. See the [migration plan](PLAN.md).
 
 ## Run a read-only GitHub preview
 
@@ -37,9 +38,62 @@ cargo run --locked --manifest-path rust/Cargo.toml -p mira-cli -- \
 Each finished review emits one JSON line on stdout with its PR, run ID and
 result. Check `status`, `failed_chunks`, `model_errors`, `findings` and
 `token_usage`. Add `--show-findings` to include comment text, suggestions and
-the summary. These can contain private code. The preview never posts comments,
-votes, checks or statuses. It runs only the first review pass and does not
-calculate a merge gate. Only the explicit deployment YAML is used.
+the summary. These can contain private code. This option only controls local
+output. Only the explicit deployment YAML is used.
+
+## Preview a confidence check
+
+Set these deployment settings to simulate a minimum score of 4 while keeping
+GitHub read-only.
+
+```yaml
+review:
+  max_concurrent_reviews: 1
+  max_concurrent_chunks: 1
+  walkthrough: true
+  min_merge_confidence: 4
+```
+
+Inspect `result.confidence.score`, `result.confidence.gate_failed` and
+`result.conclusion` in the local output. A minimum of 0 disables the gate.
+Values from 1 to 5 set the lowest passing score. The threshold is independent
+of per-comment filtering. Skipped reviews are exempt.
+
+Publishing or setting a positive minimum turns on the walkthrough unless
+explicitly disabled. It adds a sequential model call after chunk reviews.
+The model returns a PR summary and an integer `confidence_score.score`.
+Mira adjusts this score using retained findings, coverage and unresolved
+bot threads. A blocker caps an optimistic score at 2. A missing score,
+disabled walkthrough or unavailable thread history fails an enabled gate.
+
+## Publish GitHub reviews and checks
+
+Use a GitHub App on a test repository with **Pull requests** and **Checks**
+write permissions. Start the server with the same environment and config as
+the preview, adding `--publish` only when you want writes.
+
+```sh
+cargo run --locked --manifest-path rust/Cargo.toml -p mira-cli -- \
+  serve --config /path/to/preview.yaml --port 8800 --publish
+```
+
+Mira starts a check named `Mira` on the fetched head SHA. It rechecks the head
+before posting a comment-only review with inline findings and suggestions.
+Low confidence fails the check without casting a changes-requested vote.
+To enforce the result, require the `Mira` check in the target branch's rules.
+Verify `check_published` first. A missing permission can leave a review visible
+without a check. The local `conclusion` describes the intended result.
+
+- `delivery` distinguishes delivered, partial, failed, unknown and skipped
+  writes. On a batch validation rejection (422), Mira tries individual
+  comments. It avoids resending a write whose result is unknown.
+- A new push or shutdown cancels outstanding review work and attempts to
+  close the check. GitHub may have accepted a write before cancellation.
+  Inspect `check_error` and stderr if GitHub did not confirm a check update.
+- The preview suppresses a finding matching an open bot thread by path,
+  anchor, severity and title. It does not resolve threads automatically.
+  Security and verification passes, manual commands and persisted delivery
+  history are still pending.
 
 ### Controlling load
 
