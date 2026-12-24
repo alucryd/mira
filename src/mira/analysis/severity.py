@@ -71,6 +71,9 @@ def classify_severity(comment: ReviewComment) -> ReviewComment:
     - General security issues get upgraded to at least WARNING
     - Pure style issues get downgraded to at most NITPICK
     """
+    if comment.source_pass == "secrets":
+        return comment  # A leaked key is a fact, not a smell to cap at WARNING.
+
     text = f"{comment.title} {comment.body}".lower()
     is_security = comment.category == "security"
 

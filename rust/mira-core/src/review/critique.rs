@@ -139,9 +139,12 @@ impl Critic {
         }
     }
 
-    pub fn messages(&self, comments: &[Comment]) -> Vec<Message> {
+    /// None if there is nothing to grade. Prompts hide credentials, so the
+    /// grader could not confirm the ones found by the scan.
+    pub fn messages(&self, comments: &[Comment]) -> Option<Vec<Message>> {
         let drafts: Vec<_> = comments
             .iter()
+            .filter(|c| !c.certain)
             .enumerate()
             .map(|(i, c)| {
                 format!(
@@ -156,14 +159,17 @@ impl Critic {
                 )
             })
             .collect();
-        vec![Message {
+        if drafts.is_empty() {
+            return None;
+        }
+        Some(vec![Message {
             role: "user",
             content: redact(&format!(
                 "{PROMPT}{}## Draft comments\n\n{}{OUTPUT}",
                 self.rules,
                 drafts.join("\n")
             )),
-        }]
+        }])
     }
 
     /// Drop the findings the reply does not support. A reply without verdicts
@@ -174,13 +180,13 @@ impl Critic {
             .as_array()
             .filter(|v| !v.is_empty())
             .ok_or("missing verdicts")?;
-        let comments = &mut outcome.comments;
+        let drafts: Vec<_> = outcome.comments.iter().filter(|c| !c.certain).collect();
         // Without any index, trust the order only if no verdict is missing.
-        let ordered = verdicts.len() == comments.len()
+        let ordered = verdicts.len() == drafts.len()
             && verdicts
                 .iter()
                 .all(|verdict| verdict.get("index").is_none());
-        let mut kept = vec![false; comments.len()];
+        let mut kept = vec![false; drafts.len()];
         for (position, verdict) in verdicts.iter().enumerate() {
             let index = &verdict["index"];
             let index = if ordered {
@@ -192,13 +198,14 @@ impl Critic {
                     .or_else(|| index.as_str()?.trim().parse().ok())
             };
             if let Some(i) = index
-                && let Some(comment) = comments.get(i)
+                && let Some(comment) = drafts.get(i)
             {
                 kept[i] |= keep(verdict, comment);
             }
         }
         let mut kept = kept.into_iter();
-        comments.retain(|_| kept.next().unwrap_or(false));
+        let comments = &mut outcome.comments;
+        comments.retain(|c| c.certain || kept.next().unwrap_or(false));
         if comments.is_empty() && outcome.failed_chunks == 0 && !outcome.summary.is_empty() {
             outcome.summary = super::CLEAN.into();
         }

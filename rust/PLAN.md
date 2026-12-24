@@ -178,7 +178,9 @@ one at a time.
   threshold under operator control.
 - Done. [The security pass](README.md#security-pass) uses Python's prompt, file
   selection and fallback, in one request per chunk without repository tools.
-- Port the dependency review, OSV lookup and secrets scan.
+- Done. [The secrets scan](README.md#secrets-scan) uses Python's patterns and runs
+  before the model calls.
+- Port the dependency review and OSV lookup.
 - Finish grounded summary regeneration and full walkthrough rendering.
   Verify cancellation of every additional model call.
 

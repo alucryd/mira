@@ -97,8 +97,8 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title.
-- Python's dependency review, vulnerability lookup and secrets scan are not
-  ported yet. Neither is reading other files of the repository during a review.
+- Python's dependency review and vulnerability lookup are not ported yet.
+  Neither is reading other files of the repository during a review.
 
 ## Guide reviews
 
@@ -261,6 +261,18 @@ else changed. Findings join the review and go through the same filters.
   `max_concurrent_chunks`, so with a limit of one they run after the review.
 - Set `review.security_pass: false` in the YAML, or turn it off in the
   dashboard, to skip it.
+
+### Secrets scan
+
+As in Python, Mira searches added lines for well-known key formats and for
+passwords and tokens in quotes. No model is involved.
+
+- Findings are blockers and never quote the credential. Each kind is reported
+  once per file, up to five kinds.
+- Only reviewed files are scanned. Excluded and skipped files are not.
+- Unlike Python, the self-check cannot drop these findings. Known credentials
+  are hidden from its prompt, so it could not confirm them.
+- Set `review.secrets_scan: false` in the YAML to skip it.
 
 ### Check findings before posting
 

@@ -218,6 +218,36 @@ fn self_check_keeps_only_supported_findings() {
 }
 
 #[test]
+fn a_scanned_secret_survives_the_self_check() {
+    let key = ["AKIA", "ABCDEFGHIJKLMNOP"].concat();
+    let diff = patch("a.rs").replace("after", &format!("key = {key}"));
+    let reply = |title: &str, line: u64| {
+        format!(
+            r#"{{"comments":[{{"path":"a.rs","line":{line},"severity":"blocker","category":"security","confidence":0.95,"title":"{title}"}}]}}"#
+        )
+    };
+    let verdict = r#"{"verdicts":[{"index":0,"evidence":"unsupported"}]}"#;
+    let run = |diff: &str, reply: String| {
+        let plan = Plan::prepare(diff, single_pass(), |_| 1).unwrap();
+        let critic = plan.critic().unwrap();
+        let mut outcome = plan.finish(vec![Some(reply)], None).unwrap();
+        let messages = critic.messages(&outcome.comments);
+        if messages.is_some() {
+            critic.apply(verdict, &mut outcome).unwrap();
+        }
+        let titles: Vec<_> = outcome.comments.into_iter().map(|c| c.title).collect();
+        (messages.is_some(), titles)
+    };
+    let found = "Hardcoded AWS access key in diff".to_string();
+    assert_eq!(run(&diff, "{}".into()), (false, vec![found.clone()]));
+    // Only the more certain finding for a line is left, and it stays exempt.
+    assert_eq!(run(&diff, reply("Leak", 1)), (false, vec![found.clone()]));
+    assert_eq!(run(&diff, reply("XSS", 1)), (false, vec!["XSS".into()]));
+    let diff = format!("{diff}@@ -30 +30 @@\n-before\n+after\n");
+    assert_eq!(run(&diff, reply("Wrong", 30)), (true, vec![found]));
+}
+
+#[test]
 fn security_pass_reads_relevant_files_after_the_review() {
     let paths = |names: &[&str]| {
         let diff: String = names.iter().map(|name| patch(name)).collect();

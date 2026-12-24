@@ -267,9 +267,8 @@ impl Model {
         // shortcut: also grades findings already open on GitHub, which are only
         // dropped later. Load the threads first if repeat reviews cost too much.
         if let Some(critic) = critic
-            && !outcome.comments.is_empty()
+            && let Some(messages) = critic.messages(&outcome.comments)
         {
-            let messages = critic.messages(&outcome.comments);
             let reply = self.complete(messages, &usage, Some(0.0), true).await;
             // A failed check says nothing about the findings, so keep them all.
             if let Err(reason) =

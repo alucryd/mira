@@ -6,6 +6,7 @@ mod findings;
 pub mod learn;
 mod operator;
 mod prompt;
+mod secrets;
 mod select;
 pub mod talk;
 pub mod verify;
@@ -35,6 +36,9 @@ struct Vocabulary {
     never: Vec<String>,
     exploitable: Vec<String>,
     security: Vec<String>,
+    /// Expression, whether to ignore case, and what it finds.
+    secrets: Vec<(String, bool, String)>,
+    secret_placeholder: String,
     security_skip: Vec<String>,
     security_tests: Vec<String>,
     style: Vec<String>,
@@ -81,6 +85,8 @@ pub struct Review {
     pub self_critique: bool,
     /// Read the diff once more, looking for vulnerabilities.
     pub security_pass: bool,
+    /// Look for hardcoded credentials, without a model.
+    pub secrets_scan: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -95,6 +101,7 @@ impl Default for Review {
             focus_only_on_problems: false,
             self_critique: true,
             security_pass: true,
+            secrets_scan: true,
             custom_instructions: None,
         }
     }
@@ -181,6 +188,7 @@ pub struct Plan {
     config: Config,
     chunks: Vec<Vec<diff::File>>,
     security: Vec<Vec<diff::File>>,
+    secrets: Vec<Comment>,
     all: Vec<String>,
     selected: Vec<String>,
     skipped: Vec<String>,
@@ -252,6 +260,11 @@ impl Plan {
         } else {
             vec![]
         };
+        let secrets = if config.review.secrets_scan {
+            secrets::scan(&files)
+        } else {
+            vec![]
+        };
         for file in &mut files {
             file.merge_nearby(config.review.context_lines);
         }
@@ -260,6 +273,7 @@ impl Plan {
             config,
             chunks,
             security,
+            secrets,
             all,
             selected,
             skipped,
@@ -373,6 +387,7 @@ impl Plan {
                 None => failed_security += 1,
             }
         }
+        comments.extend(self.secrets);
         let comments = findings::filter(comments, &self.config);
         let total_chunks = self.chunks.len();
         let original = summaries.join(" ");

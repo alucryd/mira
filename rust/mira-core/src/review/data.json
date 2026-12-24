@@ -625,6 +625,49 @@
       "makefile"
     ]
   ],
+  "secret_placeholder": "xxx|your_|placeholder|example|changeme|dummy|<[^>]*>",
+  "secrets": [
+    [
+      "\\b(AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\\b",
+      false,
+      "AWS access key"
+    ],
+    [
+      "\\b(gh[pousr]_[A-Za-z0-9]{36,255})\\b",
+      true,
+      "GitHub token"
+    ],
+    [
+      "\\bglpat-[A-Za-z0-9\\-_]{20,}\\b",
+      true,
+      "GitLab personal access token"
+    ],
+    [
+      "\\bAIza[0-9A-Za-z\\-_]{35}\\b",
+      true,
+      "Google API key"
+    ],
+    [
+      "\\bxox[baprs]-[A-Za-z0-9\\-]{10,}\\b",
+      true,
+      "Slack token"
+    ],
+    [
+      "\\bsk_live_[0-9a-zA-Z]{24,}\\b",
+      true,
+      "Stripe secret key"
+    ],
+    [
+      "-----BEGIN (RSA |EC |OPENSSH |)PRIVATE KEY-----",
+      false,
+      "private key block"
+    ],
+    [
+      "(?:api[_-]?key|secret|token|password|passwd)\\s*[:=]\\s*[\\\"']([^\\\"']{12,})[\\\"']",
+      true,
+      "credential assignment"
+    ]
+  ],
   "security": [
     "hardcoded",
     "default key",

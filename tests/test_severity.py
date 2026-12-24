@@ -48,6 +48,12 @@ class TestClassifySeverity:
             confidence=0.9,
         )
 
+    def test_scanned_secret_stays_a_blocker(self):
+        comment = self._make_comment(Severity.BLOCKER, "security", "Hardcoded GitHub token")
+        assert classify_severity(comment).severity == Severity.WARNING
+        comment.source_pass = "secrets"
+        assert classify_severity(comment).severity == Severity.BLOCKER
+
     def test_exploitable_upgrade_to_blocker(self):
         comment = self._make_comment(
             Severity.WARNING,

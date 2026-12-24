@@ -97,6 +97,29 @@ pub struct Comment {
     /// Quote and diff for the self-check. Never published.
     #[serde(skip)]
     pub(super) evidence: String,
+    /// Found without a model, so the self-check must not drop it.
+    #[serde(skip)]
+    pub(super) certain: bool,
+}
+
+pub(super) fn secret(path: &str, line: u64, label: &str) -> Comment {
+    let title = format!("Hardcoded {label} in diff");
+    let body = format!(
+        "Deterministic scan found a {label} on the added line. Rotate/remove this key and move it to a secret store. Confidence 0.9."
+    );
+    Comment {
+        path: path.into(),
+        line,
+        end_line: None,
+        severity: Severity::Blocker,
+        category: "security".into(),
+        title,
+        body,
+        confidence: 0.9,
+        suggestion: None,
+        evidence: String::new(),
+        certain: true,
+    }
 }
 
 fn cited(file: &File, quote: &str) -> bool {
@@ -183,6 +206,7 @@ impl Draft {
         let severity = classify(severity(&self.severity), &category, &text);
         Some(Comment {
             evidence: critique::evidence(file, &self.existing_code, line, end_line),
+            certain: false,
             path: self.path,
             line,
             end_line,
@@ -314,13 +338,15 @@ pub(super) fn filter(mut comments: Vec<Comment>, config: &Config) -> Vec<Comment
             .cmp(&a.severity)
             .then_with(|| b.confidence.total_cmp(&a.confidence))
     });
-    let mut retained = vec![];
+    let mut retained: Vec<Comment> = vec![];
     let mut remaining = filter.max_comments;
     for c in comments {
         if c.severity < Severity::Warning && remaining == 0 {
             break;
         }
-        if !retained.iter().any(|prev| duplicate(&c, prev)) {
+        if let Some(prev) = retained.iter_mut().find(|prev| duplicate(&c, prev)) {
+            prev.certain |= c.certain;
+        } else {
             if c.severity < Severity::Warning {
                 remaining -= 1
             }

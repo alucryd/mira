@@ -1,12 +1,14 @@
 """Refresh the static review vocabulary embedded in mira-core."""
 
 import json
+import re
 from pathlib import Path
 
 from mira.analysis import severity
 from mira.config import FilterConfig
 from mira.core import engine, file_filter, file_types, priority
 from mira.llm.prompts import footguns
+from mira.security import secrets_scan
 
 DATA = Path(__file__).parents[1] / "mira-core/src/review/data.json"
 
@@ -25,6 +27,11 @@ def vocabulary():
         "never": [pattern.pattern for pattern in priority._NEVER_PATTERNS],
         "exploitable": severity._EXPLOITABLE_KEYWORDS,
         "security": severity._SECURITY_SMELL_KEYWORDS,
+        "secrets": [
+            (pattern.pattern, bool(pattern.flags & re.IGNORECASE), label)
+            for pattern, label, _ in secrets_scan._SECRET_PATTERNS
+        ],
+        "secret_placeholder": secrets_scan._PLACEHOLDER_RE.pattern,
         "security_skip": engine._SECURITY_PASS_SKIP_PATTERNS,
         "security_tests": engine._SECURITY_TEST_SUFFIXES,
         "style": severity._STYLE_KEYWORDS,

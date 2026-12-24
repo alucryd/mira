@@ -136,6 +136,27 @@ def cases():
         },
     )
     yield "null-instructions", EXAMPLE, ["{}"], {"review": {"custom_instructions": None}}
+    keys = [
+        "glpat-" + "AbCdEfGhIjKlMnOpQrSt",
+        "AIza" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r",
+        "xoxb-" + "1234567890abcdef",
+        "sk_live_" + "AbCdEfGhIjKlMnOpQrStUvWx",
+        "-----BEGIN " + "PRIVATE KEY-----",
+        "SECRET: 'aB3$x9Zk2mQp7wLt'",
+        "secret = 'aB3$x9Zk2mQp7wLt-example'",
+        "secret = 'aaaaaaaaaaaaaaaaaaaa'",
+    ]
+    for i, key in enumerate(keys):
+        yield (
+            f"secret-{i}",
+            patch("a.py", after=key) + f"@@ -30 +30 @@\n-{key}\n+{key}\n",
+            ["{}"],
+            {},
+        )
+    spaced = "".join(f"+{key}\n" + "+ok\n" * 9 for key in keys)
+    yield "secrets", f"--- /dev/null\n+++ b/a.py\n@@ -0,0 +1,80 @@\n{spaced}", ["{}"], {}
+    yield "removed-secret", patch("a.py", before=keys[0]), ["{}"], {}
+    yield "secrets-off", patch("a.py", after=keys[0]), ["{}"], {"review": {"secrets_scan": False}}
     yield "no-summary", EXAMPLE, ["{}"], {"review": {"include_summary": False}}
 
 
@@ -149,7 +170,6 @@ def test_first_pass(mira, monkeypatch, tmp_path, name, diff, replies, settings):
         "self_critique",
         "security_pass",
         "dependency_overlap",
-        "secrets_scan",
         "code_context",
     ):
         setattr(config.review, name, False)
