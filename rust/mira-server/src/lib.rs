@@ -4,6 +4,7 @@ mod delivery;
 mod dispatch;
 mod github;
 mod model;
+mod store;
 mod webhook;
 
 use axum::{
@@ -33,6 +34,7 @@ pub struct Options {
     pub github_api_url: String,
     pub show_findings: bool,
     pub publish: bool,
+    pub database_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +63,7 @@ struct Shared {
     policy: webhook::Policy,
     access: command::Access,
     bot: String,
+    store: Option<store::Store>,
     github: github::Github,
     model: model::Model,
     show_findings: bool,
@@ -136,7 +139,12 @@ async fn listen(options: Options) -> Result<()> {
         0 => None,
         n => Some(Score::try_from(n).map_err(|_| "review.min_merge_confidence must be 0–5")?),
     };
+    let store = match options.database_url.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(url) => Some(store::Store::open(url).await?),
+    };
     let shared = Arc::new(Shared {
+        store,
         minimum,
         publish: options.publish,
         walkthrough: deployment

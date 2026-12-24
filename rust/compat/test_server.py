@@ -72,6 +72,8 @@ class Services(BaseHTTPRequestHandler):
                 "head": {"sha": sim.sha},
                 "base": {"ref": "main"},
                 "title": "Test PR",
+                "html_url": f"https://github.com{self.path.removeprefix('/repos')}",
+                "user": {"login": "author", "avatar_url": "https://example.com/a.png"},
                 "body": "Synthetic description",
                 "labels": [{"name": name} for name in sim.labels],
             },
@@ -260,6 +262,7 @@ def serve(mira, tmp_path):
         show=False,
         app=False,
         publish=False,
+        database=None,
     ):
         sim = Simulation()
         with ThreadingHTTPServer(("127.0.0.1", 0), Services) as http:
@@ -305,6 +308,8 @@ def serve(mira, tmp_path):
                 env.update(MIRA_GITHUB_APP_ID="123", MIRA_GITHUB_PRIVATE_KEY="@" + str(pem))
             else:
                 env["MIRA_GIT_TOKEN"] = "forge-key"
+            if database:
+                env["DATABASE_URL"] = database
             args = [mira, "serve", "--port", "0", "--github-api-url", api]
             if publish:
                 args.append("--publish")

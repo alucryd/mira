@@ -4,7 +4,8 @@ This package builds the committed `rewrite/rust` branch for x86-64. It installs
 `/usr/bin/mira-rust`, `mira-rust.service` and a `mira-rust` system account. The
 service listens on `127.0.0.1:8800` and stays stopped until you start it. It
 shares no files, account or port with the Python `mira-reviewer` package, so
-both can be installed together.
+both can be installed together. They share review history only if you give both
+the same `DATABASE_URL`.
 
 ## Build and install
 
@@ -29,8 +30,8 @@ Keep both files owned by root with mode 0600. Pacman preserves local edits.
   [example deployment](../../serve.example.yaml). Set `llm.base_url` and
   `llm.model`. The [server guide](../../README.md#run-a-read-only-github-preview)
   explains the settings.
-- `/etc/mira-rust/mira.env` holds the webhook secret, GitHub credentials and
-  optional model key. For a GitHub App, install the PEM where the service
+- `/etc/mira-rust/mira.env` holds the webhook secret, GitHub credentials,
+  optional model key and [database URL](../../README.md#share-review-history-with-python). For a GitHub App, install the PEM where the service
   account can read it, then set
   `MIRA_GITHUB_PRIVATE_KEY=@/etc/mira-rust/github.pem`.
 

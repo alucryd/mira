@@ -131,11 +131,17 @@ one at a time.
   authorization rules. Two intentional differences: a handle must match in
   full, so `@mira-bot review` works when the bot is also named `mira`, and
   `help` lists only the commands Rust supports.
-- Add stored delivery records, review diagnostics and automatic thread
-  resolution. Keep drafted, retained, delivered and unknown outcomes distinct.
-- Add the remaining commands. `review-rest` needs stored review progress,
-  `reject` needs thread resolution and stored feedback, and free-form questions
-  need a conversation prompt.
+- Done for PostgreSQL. [Shared review history](README.md#share-review-history-with-python)
+  stores delivery outcomes, diagnostics, findings and file progress in Python's
+  tables, and `review-rest` continues from either backend.
+- Add SQLite as a second implementation inside
+  [the store](mira-server/src/store.rs), selected at runtime from `DATABASE_URL`
+  so one binary replaces Python for both. Use sqlx's native SQLite driver. The
+  `Any` driver has no `TIMESTAMPTZ`, and SQLite splits the tables across
+  `_app.db` and one file per repository. Separate Cargo features would
+  require choosing a database at build time.
+- Add automatic thread resolution, then `reject` with stored feedback and
+  free-form questions with a conversation prompt.
 - Complete [configuration](../src/mira/config.py) precedence tests for deployment
   YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
   environment fallbacks. Keep commands, model execution, author metadata,

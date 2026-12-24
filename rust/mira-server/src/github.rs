@@ -39,6 +39,17 @@ pub(crate) struct State {
     #[serde(default)]
     pub labels: Vec<Label>,
     pub base: Branch,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default)]
+    pub user: Option<Author>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub(crate) struct Author {
+    pub login: String,
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 #[derive(Deserialize)]

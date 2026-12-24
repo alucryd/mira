@@ -9,7 +9,7 @@ use crate::confidence::Severity;
 pub use findings::{Comment, review_object};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 #[derive(Deserialize)]
@@ -106,6 +106,9 @@ pub struct Config {
     pub description: String,
     #[serde(skip)]
     pub round: usize,
+    /// Restrict the pass to files an earlier review left out.
+    #[serde(skip)]
+    pub only_paths: Option<BTreeSet<String>>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -116,6 +119,7 @@ impl Default for Config {
             title: String::new(),
             description: String::new(),
             round: 1,
+            only_paths: None,
         }
     }
 }
@@ -129,6 +133,7 @@ pub struct Message {
 pub struct Plan {
     config: Config,
     chunks: Vec<Vec<diff::File>>,
+    all: Vec<String>,
     selected: Vec<String>,
     skipped: Vec<String>,
     skip_reason: Option<&'static str>,
@@ -138,6 +143,8 @@ pub struct Outcome {
     pub comments: Vec<Comment>,
     pub summary: String,
     pub skip_reason: Option<&'static str>,
+    /// Every reviewable file in the diff, including those left out.
+    pub total_paths: Vec<String>,
     pub reviewed_paths: Vec<String>,
     pub skipped_paths: Vec<String>,
     pub failed_paths: Vec<String>,
@@ -175,7 +182,7 @@ impl Plan {
         let patch = diff::parse(text)?;
         let empty = patch.is_empty();
         let mut skipped = vec![];
-        let files = select::select(patch, &config, &mut skipped)?;
+        let (files, all) = select::select(patch, &config, &mut skipped)?;
         let skip_reason = if empty {
             Some("No files to review.")
         } else if files.is_empty() && skipped.is_empty() {
@@ -190,6 +197,7 @@ impl Plan {
         Ok(Self {
             config,
             chunks,
+            all,
             selected,
             skipped,
             skip_reason,
@@ -202,6 +210,14 @@ impl Plan {
         self.chunks
             .iter()
             .map(|files| prompt::messages(files, &self.config))
+    }
+
+    /// The files in each request, in request order.
+    pub fn chunk_paths(&self) -> Vec<Vec<String>> {
+        self.chunks
+            .iter()
+            .map(|files| files.iter().map(|f| f.path.clone()).collect())
+            .collect()
     }
 
     /// Compact metadata-only walkthrough. Render before consuming the plan.
@@ -306,6 +322,7 @@ impl Plan {
             comments,
             summary: cap(&summary),
             skip_reason: self.skip_reason,
+            total_paths: self.all,
             reviewed_paths,
             skipped_paths: self.skipped,
             failed_paths,

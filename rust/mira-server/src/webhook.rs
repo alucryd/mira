@@ -270,8 +270,8 @@ async fn comment(
     let Some(verb) = parse(text, &shared.names(text).await) else {
         return Ok(None);
     };
-    // Every command except a review only writes to GitHub.
-    if verb != Verb::Review && !shared.publish {
+    // The other commands only write to GitHub.
+    if !matches!(verb, Verb::Review | Verb::ReviewRest) && !shared.publish {
         return Ok(None);
     }
     Ok(Some(Trigger {

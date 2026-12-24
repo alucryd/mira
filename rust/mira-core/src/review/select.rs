@@ -50,7 +50,7 @@ pub(super) fn select(
     mut files: Vec<File>,
     config: &Config,
     skipped: &mut Vec<String>,
-) -> Result<Vec<File>, &'static str> {
+) -> Result<(Vec<File>, Vec<String>), &'static str> {
     let filter = &config.filter;
     let mut builder = GlobSetBuilder::new();
     for pattern in &filter.exclude_patterns {
@@ -72,6 +72,10 @@ pub(super) fn select(
     });
     files.sort_by_key(|f| (f.change, Reverse(f.changes())));
     files.truncate(filter.max_files);
+    let all = files.iter().map(|f| f.path.clone()).collect();
+    if let Some(only) = &config.only_paths {
+        files.retain(|f| only.contains(&f.path));
+    }
     files.sort_by_cached_key(|f| (Reverse(priority(f)), f.path.clone()));
     let mut remaining = config.review.max_diff_size;
     files.retain_mut(|f| {
@@ -84,7 +88,7 @@ pub(super) fn select(
         f.merge_nearby(config.review.context_lines);
         true
     });
-    Ok(files)
+    Ok((files, all))
 }
 
 /// First-fit decreasing with the same prompt reservation as the Python chunker.

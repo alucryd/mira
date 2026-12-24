@@ -60,7 +60,7 @@ fn half() -> f64 {
     0.5
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Clone, Serialize, Debug)]
 pub struct Comment {
     pub path: String,
     pub line: u64,

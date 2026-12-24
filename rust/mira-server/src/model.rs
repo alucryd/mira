@@ -62,8 +62,15 @@ pub(crate) struct Report {
     pub outcome: Outcome,
     pub usage: Usage,
     pub errors: Vec<Value>,
+    pub chunk_paths: Vec<Vec<String>>,
     pub summary: Option<String>,
     pub score: Option<Score>,
+}
+
+impl Usage {
+    pub fn tokens(&self) -> u64 {
+        self.prompt_tokens.load(Relaxed) + self.completion_tokens.load(Relaxed)
+    }
 }
 
 impl Model {
@@ -107,6 +114,10 @@ impl Model {
         })
     }
 
+    pub fn name(&self) -> &str {
+        &self.settings.model
+    }
+
     pub async fn review(&self, plan: Plan, walkthrough: bool) -> Result<Report> {
         let prompt = if walkthrough && plan.requests().len() > 0 {
             Some(plan.walkthrough_messages()?)
@@ -114,6 +125,7 @@ impl Model {
             None
         };
         let usage = Usage::default();
+        let chunk_paths = plan.chunk_paths();
         let failures: Vec<OnceLock<String>> = (0..plan.requests().len())
             .map(|_| OnceLock::new())
             .collect();
@@ -173,6 +185,7 @@ impl Model {
             outcome,
             usage,
             errors,
+            chunk_paths,
             summary,
             score,
         })

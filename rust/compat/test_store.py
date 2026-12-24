@@ -1,0 +1,205 @@
+"""History written by either backend must be readable by the other."""
+
+import json
+import subprocess
+
+from test_server import DIFF, REPLY, serve, walkthrough  # noqa: F401
+
+from mira.dashboard.db import PRReviewProgress
+from mira.review_logs import read_diagnostics
+from mira.review_outcome import ReviewOutcome
+
+TWO_FILES = DIFF + DIFF.replace("src/cart.rs", "src/other.rs")
+SHA = "a" * 40
+
+
+def progress(app, number):
+    return app.get_pr_review_progress("demo", "repo", number)
+
+
+def seed(app, number, *, reviewed=(), skipped=()):
+    app.upsert_pr_review_progress(
+        PRReviewProgress(
+            owner="demo",
+            repo="repo",
+            pr_number=number,
+            total_paths=[*reviewed, *skipped],
+            reviewed_paths=list(reviewed),
+            skipped_paths=list(skipped),
+            chunk_index=1,
+        )
+    )
+
+
+def test_python_reads_a_rust_review(serve, database):  # noqa: F811
+    url, app, index = database
+    with serve(publish=True, database=url) as sim:
+        reply = json.loads(REPLY)
+        reply["comments"][0].update(severity="blocker", body="A NUL \x00 inside")
+        sim.webhook(1)
+        sim.call().reply(json.dumps(reply))
+        walkthrough(sim)
+        assert sim.result()["result"]["history_saved"] is True
+    (event,) = index.list_review_events_for_pr(1)
+    assert (event.pr_title, event.pr_url) == (
+        "Test PR",
+        "https://github.com/demo/repo/pulls/1",
+    )
+    assert (event.author, event.author_avatar_url) == ("author", "https://example.com/a.png")
+    assert (event.comments_posted, event.blockers, event.warnings) == (1, 1, 0)
+    assert (event.files_reviewed, event.tokens_used) == (1, 90)
+    assert event.lines_changed == sum(x.startswith(("+", "-")) for x in DIFF.splitlines())
+    assert json.loads(event.reviewed_paths) == ["src/cart.rs"]
+    outcome = ReviewOutcome.from_json(event.outcome_json)
+    assert (outcome.retained, outcome.delivered, outcome.status) == (1, 1, "complete")
+    assert (outcome.coverage, outcome.delivery_error) == ("complete", False)
+    diagnostics = read_diagnostics(event.outcome_json)
+    assert (diagnostics.review_model, diagnostics.failure_count) == ("reviewer", 0)
+
+    (comment,) = index.list_review_comments(1)
+    assert (comment.review_id, comment.path, comment.line) == (event.id, "src/cart.rs", 9)
+    assert comment.body == "A NUL  inside"
+    # The same finding stored by Python has the same severity representation.
+    from mira.models import Severity
+
+    index.add_review_comments(event.id, 901, "", [{"severity": Severity.BLOCKER.value}])
+    assert comment.severity == index.list_review_comments(901)[0].severity
+
+    stored = progress(app, 1)
+    assert (stored.total_paths, stored.reviewed_paths) == (["src/cart.rs"], ["src/cart.rs"])
+    assert (stored.skipped_paths, stored.chunk_index) == ([], 1)
+    assert stored.updated_at > 0
+    assert app.get_last_reviewed_sha("demo", "repo", 1) == SHA
+
+
+def test_failed_chunk_is_retried_by_review_rest_after_a_restart(serve, database):  # noqa: F811
+    url, app, index = database
+    llm = {"max_context_tokens": 2001, "max_retries": 1}
+    review = {"max_concurrent_chunks": 1, "walkthrough": False}
+    with serve(publish=True, database=url, llm=llm, review=review) as sim:
+        sim.diff = TWO_FILES
+        sim.webhook(2)
+        first = sim.call()
+        kept = "src/cart.rs" if "src/cart.rs" in str(first.body["messages"]) else "src/other.rs"
+        first.reply(json.dumps({"summary": "", "comments": []}))
+        sim.call().reply("private-canary", status=400)
+        assert sim.result()["result"]["status"] == "incomplete"
+    stored = progress(app, 2)
+    (missed,) = stored.skipped_paths
+    assert stored.reviewed_paths == [kept] and missed != kept
+    assert sorted(stored.total_paths) == ["src/cart.rs", "src/other.rs"]
+    # An incomplete review must not become the base of Python's next diff.
+    assert app.get_last_reviewed_sha("demo", "repo", 2) == ""
+    (event,) = index.list_review_events_for_pr(2)
+    (failure,) = read_diagnostics(event.outcome_json).failures
+    assert (failure.paths, failure.reason) == ([missed], "model HTTP 400")
+    assert ReviewOutcome.from_json(event.outcome_json).coverage == "incomplete"
+    assert "private-canary" not in event.outcome_json
+
+    with serve(publish=True, database=url, llm=llm, review=review) as sim:
+        sim.diff = TWO_FILES
+        sim.comment(2, "@miracodeai review-rest")
+        call = sim.call()
+        assert missed in str(call.body["messages"]) and kept not in str(call.body["messages"])
+        call.reply(json.dumps({"summary": "", "comments": []}))
+        assert sim.result()["result"]["reviewed_files"] == 1
+        stored = progress(app, 2)
+        assert (stored.skipped_paths, stored.chunk_index) == ([], 2)
+        assert len(stored.total_paths) == 2
+        # The other file was reviewed on a commit that may be older.
+        assert app.get_last_reviewed_sha("demo", "repo", 2) == ""
+
+        before = len(sim.writes)
+        sim.comment(2, "@miracodeai continue")
+        sim.wait_writes(before + 1)
+        assert "nothing left to review" in sim.writes[-1][1]["body"]
+        sim.comment(77, "@miracodeai rest")
+        sim.wait_writes(before + 2)
+        assert "no earlier review" in sim.writes[-1][1]["body"]
+        assert sim.calls.empty()
+
+
+def test_rust_continues_a_python_review_without_writing_in_read_only(serve, database):  # noqa: F811
+    url, app, index = database
+    seed(app, 3, reviewed=["src/cart.rs"], skipped=["src/other.rs"])
+    app.set_last_reviewed_sha("demo", "repo", 3, "e" * 40)
+    before = progress(app, 3)
+    with serve(database=url) as sim:
+        sim.diff = TWO_FILES
+        sim.comment(3, "@miracodeai review-rest")
+        call = sim.call()
+        assert "src/cart.rs" not in str(call.body["messages"])
+        call.reply(json.dumps({"summary": "", "comments": []}))
+        assert "history_saved" not in sim.result()["result"]
+        assert sim.writes == []
+    assert progress(app, 3) == before
+    assert app.get_last_reviewed_sha("demo", "repo", 3) == "e" * 40
+    assert index.list_review_events_for_pr(3) == []
+
+
+def test_delivery_counts(serve, database):  # noqa: F811
+    url, app, index = database
+    reply = json.loads(REPLY)
+    second = {**reply["comments"][0], "line": 8, "title": "Another finding", "category": "style"}
+    reply["comments"].append(second)
+    for number, codes, status, counts, error in [
+        (10, [422, 200, 422], "partial", (1, 1, 0), False),
+        (11, [403], "failed", (0, 2, 0), True),
+        (12, [500], "unknown", (0, 0, 2), True),
+        (13, [422, 200, 500], "partial", (1, 0, 1), True),
+    ]:
+        with serve(publish=True, database=url, review={"walkthrough": False}) as sim:
+            sim.delivery_codes = iter(codes)
+            sim.webhook(number)
+            sim.call().reply(json.dumps(reply))
+            result = sim.result()["result"]
+            assert (result["findings"], result["history_saved"]) == (2, True)
+        (event,) = index.list_review_events_for_pr(number)
+        outcome = ReviewOutcome.from_json(event.outcome_json)
+        assert outcome is not None, event.outcome_json
+        assert (outcome.status, outcome.delivery_error) == (status, error)
+        assert (outcome.delivered, outcome.failed, outcome.unknown) == counts
+        assert app.get_last_reviewed_sha("demo", "repo", number) == ""
+
+
+def start(mira, tmp_path, url):
+    config = tmp_path / "mira.yaml"
+    config.write_text("llm: {base_url: 'http://127.0.0.1:9/v1', model: test}")
+    env = {"MIRA_GIT_TOKEN": "x", "MIRA_WEBHOOK_SECRET": "x", "DATABASE_URL": url}
+    done = subprocess.run(
+        [mira, "serve", "--port", "0", "--config", str(config)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert done.returncode == 1
+    return done.stderr
+
+
+def test_refuses_an_unusable_database(mira, tmp_path, database):
+    url, app, _ = database
+    app._exec("ALTER TABLE pr_review_progress RENAME COLUMN chunk_index TO moved")
+    try:
+        assert "schema is missing or outdated" in start(mira, tmp_path, url)
+    finally:
+        app._exec("ALTER TABLE pr_review_progress RENAME COLUMN moved TO chunk_index")
+    error = start(mira, tmp_path, "sqlite:///secret-path/app.db")
+    assert "SQLite is not supported yet" in error and "secret-path" not in error
+
+
+def test_database_failure_keeps_the_review(serve, database):  # noqa: F811
+    url, app, index = database
+    with serve(publish=True, database=url, review={"walkthrough": False}) as sim:
+        sim.expected_error = "review history not saved"
+        app._exec("ALTER TABLE pr_review_progress ADD CONSTRAINT broken CHECK (pr_number <> 20)")
+        try:
+            sim.webhook(20)
+            sim.call().reply()
+            result = sim.result()["result"]
+        finally:
+            app._exec("ALTER TABLE pr_review_progress DROP CONSTRAINT broken")
+        assert (result["delivery"], result["check_published"]) == ("delivered", True)
+        assert result["history_saved"] is False
+    # The event is rolled back along with the progress row.
+    assert index.list_review_events_for_pr(20) == []

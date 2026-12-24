@@ -1,0 +1,264 @@
+//! Review history in the Python service's database, so either backend can
+//! continue from the other. Never creates or migrates tables.
+// shortcut: PostgreSQL only. SQLite needs a second implementation, because it
+// splits these tables across `_app.db` and one file per repository.
+use crate::Result;
+use mira_core::{confidence::Severity, review::Comment, scheduler::PullRequest};
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+// shortcut: GitHub only. Other platforms prefix the owner in review_events
+// with `_{platform}/`, needed once their adapters land.
+const PLATFORM: &str = "github";
+
+pub(crate) struct Store {
+    pool: PgPool,
+}
+
+#[derive(Default)]
+pub(crate) struct Progress {
+    reviewed: BTreeSet<String>,
+    /// Size-limited or failed files that `review-rest` can retry.
+    pub remaining: BTreeSet<String>,
+    passes: i32,
+}
+
+/// Everything to persist about one finished review.
+pub(crate) struct Record {
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub avatar: String,
+    pub comments: Vec<Comment>,
+    pub total_paths: Vec<String>,
+    pub reviewed_paths: Vec<String>,
+    pub skipped_paths: Vec<String>,
+    pub failed_paths: Vec<String>,
+    pub lines_changed: usize,
+    pub tokens: u64,
+    pub duration: Duration,
+    pub outcome: Value,
+    /// Set only if every selected file of this commit was reviewed and
+    /// delivered. Python diffs its next review against it.
+    pub reviewed_sha: Option<String>,
+}
+
+// Messages can quote stored values, so log only the SQLSTATE.
+fn failed(error: sqlx::Error) -> &'static str {
+    match &error {
+        sqlx::Error::Database(e) => {
+            eprintln!("Mira database error {}", e.code().unwrap_or_default());
+            "database query failed"
+        }
+        sqlx::Error::Configuration(_) => "invalid DATABASE_URL",
+        _ => "database unavailable",
+    }
+}
+
+fn int(n: impl TryInto<i32>) -> i32 {
+    n.try_into().unwrap_or(i32::MAX)
+}
+
+/// PostgreSQL text cannot hold NUL, which a model may return.
+fn text(s: &str) -> String {
+    s.replace('\0', "")
+}
+
+/// Python writes its IntEnum value into the text column.
+fn severity(s: Severity) -> &'static str {
+    match s {
+        Severity::Blocker => "4",
+        Severity::Warning => "3",
+        Severity::Suggestion => "2",
+        Severity::Nitpick => "1",
+    }
+}
+
+fn coordinates(pr: &PullRequest) -> Result<(&str, &str, i32)> {
+    let (owner, repo) = pr.repo.split_once('/').ok_or("invalid repository")?;
+    let number = i32::try_from(pr.number.get()).map_err(|_| "invalid pull request number")?;
+    Ok((owner, repo, number))
+}
+
+impl Store {
+    pub async fn open(url: &str) -> Result<Self> {
+        if !url.starts_with("postgresql://") && !url.starts_with("postgres://") {
+            return Err("DATABASE_URL must be a PostgreSQL URL. SQLite is not supported yet");
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect(url)
+            .await
+            .map_err(failed)?;
+        for check in [
+            "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
+            "SELECT owner, repo, review_id, severity, github_comment_id FROM review_comments LIMIT 0",
+            "SELECT platform, owner, repo, pr_number, total_paths, reviewed_paths, skipped_paths, chunk_index, last_reviewed_sha FROM pr_review_progress LIMIT 0",
+        ] {
+            sqlx::query(check).execute(&pool).await.map_err(|e| {
+                if matches!(e, sqlx::Error::Database(_)) {
+                    "database schema is missing or outdated. Start the Python server on it once"
+                } else {
+                    failed(e)
+                }
+            })?;
+        }
+        Ok(Self { pool })
+    }
+
+    pub async fn progress(&self, pr: &PullRequest) -> Result<Option<Progress>> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        load(&mut tx, pr).await
+    }
+
+    /// Commit the event, its comments and the progress together or not at all.
+    pub async fn record(&self, pr: &PullRequest, review: &Record) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(20), self.write(pr, review))
+            .await
+            .map_err(|_| "database write timed out")?
+    }
+
+    async fn write(&self, pr: &PullRequest, review: &Record) -> Result<()> {
+        let (owner, repo, number) = coordinates(pr)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "invalid clock")?
+            .as_secs_f64();
+        let count = |wanted: &[Severity]| {
+            int(review
+                .comments
+                .iter()
+                .filter(|c| wanted.contains(&c.severity))
+                .count())
+        };
+        let categories: BTreeSet<&str> = review
+            .comments
+            .iter()
+            .map(|c| c.category.as_str())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let categories = categories.into_iter().collect::<Vec<_>>().join(",");
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let id: i32 = sqlx::query_scalar(
+            "INSERT INTO review_events (owner, repo, pr_number, pr_title, pr_url, \
+             comments_posted, blockers, warnings, suggestions, files_reviewed, lines_changed, \
+             tokens_used, duration_ms, categories, author, author_avatar_url, reviewed_paths, \
+             created_at, outcome_json) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
+             RETURNING id",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(&review.title)
+        .bind(&review.url)
+        .bind(int(review.comments.len()))
+        .bind(count(&[Severity::Blocker]))
+        .bind(count(&[Severity::Warning]))
+        .bind(count(&[Severity::Suggestion, Severity::Nitpick]))
+        .bind(int(review.reviewed_paths.len()))
+        .bind(int(review.lines_changed))
+        .bind(int(review.tokens))
+        .bind(int(review.duration.as_millis()))
+        .bind(text(&categories))
+        .bind(&review.author)
+        .bind(&review.avatar)
+        .bind(json!(review.reviewed_paths).to_string())
+        .bind(now)
+        .bind(review.outcome.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?;
+        for c in &review.comments {
+            // GitHub's batch endpoint returns no comment IDs. Zero means unknown.
+            sqlx::query(
+                "INSERT INTO review_comments (owner, repo, review_id, pr_number, pr_url, path, \
+                 line, severity, category, title, body, github_comment_id, created_at) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,$12)",
+            )
+            .bind(owner)
+            .bind(repo)
+            .bind(id)
+            .bind(number)
+            .bind(&review.url)
+            .bind(text(&c.path))
+            .bind(int(c.line))
+            .bind(severity(c.severity))
+            .bind(text(&c.category))
+            .bind(text(&c.title))
+            .bind(text(&c.body))
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
+        let mut progress = load(&mut tx, pr).await?.unwrap_or_default();
+        progress.merge(review);
+        sqlx::query(
+            "INSERT INTO pr_review_progress (platform, owner, repo, pr_number, total_paths, \
+             reviewed_paths, skipped_paths, chunk_index, last_reviewed_sha, updated_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,COALESCE($9,''),NOW()) \
+             ON CONFLICT (platform, owner, repo, pr_number) DO UPDATE SET \
+             total_paths=EXCLUDED.total_paths, reviewed_paths=EXCLUDED.reviewed_paths, \
+             skipped_paths=EXCLUDED.skipped_paths, chunk_index=EXCLUDED.chunk_index, \
+             last_reviewed_sha=COALESCE($9, pr_review_progress.last_reviewed_sha), \
+             updated_at=NOW()",
+        )
+        .bind(PLATFORM)
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(json!(review.total_paths).to_string())
+        .bind(json!(progress.reviewed).to_string())
+        .bind(json!(progress.remaining).to_string())
+        .bind(progress.passes)
+        .bind(&review.reviewed_sha)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)
+    }
+}
+
+impl Progress {
+    fn merge(&mut self, review: &Record) {
+        self.reviewed.extend(review.reviewed_paths.iter().cloned());
+        self.remaining.extend(review.skipped_paths.iter().cloned());
+        // A failed file needs another pass even if an older commit covered it.
+        for path in &review.failed_paths {
+            self.reviewed.remove(path);
+            self.remaining.insert(path.clone());
+        }
+        self.remaining.retain(|path| !self.reviewed.contains(path));
+        self.passes = self.passes.saturating_add(1);
+    }
+}
+
+async fn load(tx: &mut Transaction<'_, Postgres>, pr: &PullRequest) -> Result<Option<Progress>> {
+    let (owner, repo, number) = coordinates(pr)?;
+    let row: Option<(String, String, i32)> = sqlx::query_as(
+        "SELECT reviewed_paths, skipped_paths, chunk_index FROM pr_review_progress \
+         WHERE platform=$1 AND owner=$2 AND repo=$3 AND pr_number=$4 FOR UPDATE",
+    )
+    .bind(PLATFORM)
+    .bind(owner)
+    .bind(repo)
+    .bind(number)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(failed)?;
+    let Some((reviewed, remaining, passes)) = row else {
+        return Ok(None);
+    };
+    let paths = |raw: &str| serde_json::from_str(raw).map_err(|_| "invalid stored progress");
+    Ok(Some(Progress {
+        reviewed: paths(&reviewed)?,
+        remaining: paths(&remaining)?,
+        passes,
+    }))
+}

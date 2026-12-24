@@ -2,8 +2,9 @@
 //! a request to stop. Capacity is returned when JoinSet confirms cleanup.
 use crate::{
     Result, Shared, command,
-    delivery::{Check, Delivery, Review},
+    delivery::{Check, Delivery, Receipt, Review},
     github::{State, Target},
+    store::Record,
     webhook::Trigger,
 };
 use mira_core::{
@@ -12,7 +13,7 @@ use mira_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
     sync::Arc,
     time::{Duration, Instant},
@@ -26,7 +27,8 @@ pub(crate) enum Command {
     Delivery(Trigger, oneshot::Sender<&'static str>),
     Head(RunId, String),
     /// A manual review that already passed authorization.
-    Review(PullRequest, Option<u64>),
+    /// The flag limits it to files earlier reviews left out.
+    Review(PullRequest, Option<u64>, bool),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -34,6 +36,8 @@ struct Job {
     installation: Option<u64>,
     /// Manual reviews bypass the automatic review filters and the pause label.
     manual: bool,
+    /// Review only the files earlier reviews left out.
+    rest: bool,
 }
 
 struct Worker {
@@ -123,6 +127,7 @@ impl Dispatcher {
         let job = Job {
             installation: trigger.installation,
             manual: false,
+            rest: false,
         };
         self.apply(Event::Request { pr }, job);
         "processing"
@@ -165,11 +170,10 @@ impl Dispatcher {
                     }
                 }
                 Action::Duplicate { pr } => {
-                    // A manual request upgrades the automatic one already waiting.
-                    if job.manual
-                        && let Some(waiting) = self.pending.get_mut(&pr)
-                    {
-                        waiting.manual = true;
+                    // Widen the waiting request until it covers both.
+                    if let Some(waiting) = self.pending.get_mut(&pr) {
+                        waiting.manual |= job.manual;
+                        waiting.rest &= job.rest;
                     }
                 }
             }
@@ -213,7 +217,7 @@ pub(crate) async fn serve(
             Some(command)=rx.recv()=>match command{
                 Command::Delivery(trigger,respond)=>{let _=respond.send(dispatcher.delivery(trigger));}
                 Command::Head(run,sha)=>dispatcher.apply(Event::Head{run,sha},Job::default()),
-                Command::Review(pr,installation)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true}),
+                Command::Review(pr,installation,rest)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true,rest}),
             },
             Some(joined)=dispatcher.tasks.join_next_with_id(),if !dispatcher.tasks.is_empty()=>match joined{
                 Ok((id,result))=>dispatcher.finished(id,result),
@@ -267,6 +271,17 @@ async fn review(
     if !eligible(&shared, &pr, &state, job.manual).await {
         return Ok(json!({"status":"skipped"}));
     }
+    let only = if job.rest {
+        let store = shared.store.as_ref().ok_or("missing database")?;
+        // Read after admission, since the previous run may have covered them.
+        let remaining = store.progress(&pr).await?.unwrap_or_default().remaining;
+        if remaining.is_empty() {
+            return Ok(json!({"status":"skipped"}));
+        }
+        Some(remaining)
+    } else {
+        None
+    };
     let target = Target {
         github,
         pr: &pr,
@@ -282,11 +297,16 @@ async fn review(
     };
     let processed = tokio::select! {
         biased;
-        _=&mut cancelled=>Ok((json!({"status":"cancelled"}),Check::cancelled())),
-        result=analyze(&shared,&target,&state,job.manual)=>result,
+        _=&mut cancelled=>Ok((json!({"status":"cancelled"}),Check::cancelled(),None)),
+        result=analyze(&shared,&target,&state,job.manual,only)=>result,
     };
-    let (mut output, check) = processed
-        .unwrap_or_else(|reason| (json!({"status":"failed","reason":reason}), Check::failed()));
+    let (mut output, check, record) = processed.unwrap_or_else(|reason| {
+        (
+            json!({"status":"failed","reason":reason}),
+            Check::failed(),
+            None,
+        )
+    });
     if shared.publish || shared.walkthrough {
         output["conclusion"] = json!(check.conclusion);
     }
@@ -308,6 +328,17 @@ async fn review(
             );
         }
     }
+    // A push or shutdown must not lose the history of findings already posted.
+    if let (Some(store), Some(record)) = (&shared.store, record) {
+        let saved = store.record(&pr, &record).await;
+        output["history_saved"] = json!(saved.is_ok());
+        if let Err(reason) = saved {
+            eprintln!(
+                "Mira review history not saved for {}#{}: {reason}",
+                pr.repo, pr.number
+            );
+        }
+    }
     Ok(output)
 }
 
@@ -316,13 +347,17 @@ async fn analyze(
     target: &Target<'_>,
     state: &State,
     manual: bool,
-) -> Result<(Value, Check)> {
+    only: Option<BTreeSet<String>>,
+) -> Result<(Value, Check, Option<Record>)> {
+    let started = Instant::now();
+    let rest = only.is_some();
     let github = target.github;
     let pr = target.pr;
     let diff = github.diff(pr, target.token).await?;
     let mut cfg = shared.config.clone();
     cfg.title = state.title.clone();
     cfg.description = state.body.clone().unwrap_or_default();
+    cfg.only_paths = only;
     let plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
     let report = shared.model.review(plan, shared.walkthrough).await?;
     let outcome = &report.outcome;
@@ -336,22 +371,50 @@ async fn analyze(
     let review = Review::prepare(&report, threads.as_deref(), shared.minimum);
     let latest = github.state(pr, target.token).await?;
     if latest.head.sha != target.sha || !eligible(shared, pr, &latest, manual).await {
-        return Ok((json!({"status":"stale"}), Check::cancelled()));
+        return Ok((json!({"status":"stale"}), Check::cancelled(), None));
     }
-    let delivery = if !shared.publish {
-        Delivery::Preview
+    let receipt = if !shared.publish {
+        Receipt::new(Delivery::Preview, 0, 0)
     } else if skipped
         || all_failed
         || (review.comments.is_empty()
             && (report.summary.is_none() || !outcome.comments.is_empty()))
     {
-        Delivery::Skipped
+        Receipt::new(Delivery::Skipped, 0, 0)
     } else {
         review.post(target).await
     };
+    let delivery = receipt.status;
+    let interrupted = matches!(delivery, Delivery::Stale);
+    // A read-only trial must not change the progress Python relies on.
+    let record = (shared.store.is_some()
+        && shared.publish
+        && (!interrupted || receipt.delivered > 0))
+        .then(|| {
+            let author = state.user.clone().unwrap_or_default();
+            let complete = !rest
+                && outcome.failed_chunks == 0
+                && matches!(delivery, Delivery::Delivered | Delivery::Skipped);
+            Record {
+                title: state.title.clone(),
+                url: state.html_url.clone(),
+                author: author.login,
+                avatar: author.avatar_url,
+                comments: review.kept.iter().map(|&c| c.clone()).collect(),
+                total_paths: outcome.total_paths.clone(),
+                reviewed_paths: outcome.reviewed_paths.clone(),
+                skipped_paths: outcome.skipped_paths.clone(),
+                failed_paths: outcome.failed_paths.clone(),
+                lines_changed: diff.lines().filter(|l| l.starts_with(['+', '-'])).count(),
+                tokens: report.usage.tokens(),
+                duration: started.elapsed(),
+                outcome: receipt.outcome(&report, review.kept.len(), shared.model.name()),
+                reviewed_sha: complete.then(|| target.sha.to_owned()),
+            }
+        });
     let check = Check::evaluate(&report, &review, delivery, shared.walkthrough);
-    let status = if matches!(delivery, Delivery::Stale) {
-        return Ok((json!({"status":"stale"}), check));
+    let status = if interrupted {
+        return Ok((json!({"status":"stale"}), check, record));
     } else if outcome.failed_chunks > 0 {
         "incomplete"
     } else if skipped {
@@ -371,5 +434,5 @@ async fn analyze(
         result["summary"] = json!(outcome.summary);
         result["walkthrough"] = json!(report.summary);
     }
-    Ok((result, check))
+    Ok((result, check, record))
 }

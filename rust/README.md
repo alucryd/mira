@@ -12,7 +12,8 @@ for rollback. The dashboard, MCP and additional Git platforms come later.
 Use a test repository with its own webhook. Routing the same events to Python
 and Rust doubles model traffic. The preview sends the PR title, description
 and selected diffs to your configured model. Treat the endpoint and deployment
-file as trusted. The preview has no dashboard or database access.
+file as trusted. The preview has no dashboard. It can
+[share Python's PostgreSQL database](#share-review-history-with-python).
 
 1. Copy [serve.example.yaml](serve.example.yaml) outside the repository. Set
    `llm.base_url` to the API root including any `/v1` suffix, and `llm.model`
@@ -96,8 +97,7 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title. It does not resolve threads automatically.
-  Security and verification passes and persisted delivery history are still
-  pending.
+  Security and verification passes are still pending.
 
 ## Use pull request commands
 
@@ -107,21 +107,42 @@ Subscribe the GitHub App or webhook to **Issue comments**. Mention the bot by
 | Command | Effect |
 | --- | --- |
 | `@mira review` | Review the current commit. Also retries a failed review. |
+| `@mira review-rest` | Review files that were skipped or failed. Needs the shared database. Aliases: `rest`, `continue`. |
 | `@mira pause` | Stop automatic reviews by adding the `mira-paused` label. |
 | `@mira resume` | Remove the label. The next push is reviewed. |
 | `@mira help` | List the commands. |
 
 A manual review joins the same queue and bypasses the author, branch, pause and
 `ignore` filters. It is a no-op while that pull request is already under review.
-Without `--publish` only `review` is accepted, because the others write to GitHub.
+Without `--publish` only the two review commands are accepted, because the
+others write to GitHub.
 
 Repository write access is required by default. The deployment YAML accepts the
 same `commands` section as Python: `allowed_users`, `blocked_users`,
 `allow_repo_write_access` and overrides per command. A failed permission lookup
 denies the command. Denials and failures are logged to stderr, not posted.
 
-`review-rest`, free-form questions and replies to inline comments are ignored
-for now.
+Free-form questions and replies to inline comments are ignored for now.
+
+## Share review history with Python
+
+Set `DATABASE_URL` to the PostgreSQL URL the Python server uses. With `--publish`,
+each finished review adds its outcome, findings and file progress in one
+transaction. The Python dashboard and `review-rest` can then continue from it, and
+Rust continues from Python's progress in the same way. Back up the database first.
+
+- Rust never creates or migrates tables. It refuses to start if they are missing
+  or outdated. Start the current Python server on the database once to fix that.
+- Without `--publish` the database is only read, so a trial cannot change the
+  progress Python relies on.
+- An unset `DATABASE_URL` disables history. SQLite is not supported yet and a
+  SQLite URL is refused.
+- A failed write does not undo the review. Check `history_saved` in the JSON
+  output and stderr.
+- A push or shutdown that interrupts delivery itself leaves no record, even if
+  GitHub accepted some findings. Comment IDs are stored as 0.
+- `last_reviewed_sha` moves only after a complete, delivered review. Python then
+  re-reads more code after a partial review, but never skips unreviewed changes.
 
 ### Controlling load
 
@@ -250,6 +271,9 @@ JSON output, stderr and exit status against Python using synthetic responses.
 [Server tests](compat/test_server.py) bind temporary loopback ports and use
 synthetic credentials, GitHub data and model responses. No external accounts
 or running models are needed.
+[Database tests](compat/test_store.py) start a temporary PostgreSQL cluster with
+Python's schema and read the results back through Python. They are skipped locally
+if the PostgreSQL server binaries are missing.
 
 [The inventory](compat/surface.txt) lists Python interface names to port.
 Generate a more detailed reference containing CLI options, config schema,

@@ -17,6 +17,7 @@ pub(crate) const PAUSE_LABEL: &str = "mira-paused";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Verb {
     Review,
+    ReviewRest,
     Help,
     Pause,
     Resume,
@@ -60,6 +61,7 @@ pub(crate) fn parse(text: &str, names: &[&str]) -> Option<Verb> {
     });
     match rest.trim().to_lowercase().as_str() {
         "review" | "review this" | "review this pr" => Some(Verb::Review),
+        "review-rest" | "review rest" | "rest" | "continue" => Some(Verb::ReviewRest),
         "help" | "?" | "commands" => Some(Verb::Help),
         _ => None,
     }
@@ -82,6 +84,7 @@ pub(crate) struct Access {
     blocked_users: Vec<String>,
     allow_repo_write_access: bool,
     review: Override,
+    review_rest: Override,
     help: Override,
     pause: Override,
     resume: Override,
@@ -102,6 +105,7 @@ impl Default for Access {
             blocked_users: vec![],
             allow_repo_write_access: true,
             review: Override::default(),
+            review_rest: Override::default(),
             help: Override::default(),
             pause: Override::default(),
             resume: Override::default(),
@@ -114,6 +118,7 @@ impl Access {
     fn listed(&self, verb: Verb, actor: &Actor) -> Option<bool> {
         let rule = match verb {
             Verb::Review => &self.review,
+            Verb::ReviewRest => &self.review_rest,
             Verb::Help => &self.help,
             Verb::Pause => &self.pause,
             Verb::Resume => &self.resume,
@@ -137,13 +142,21 @@ impl Access {
     }
 }
 
-fn help(bot: &str) -> String {
+fn help(bot: &str, history: bool) -> String {
+    let rest = if history {
+        format!(
+            "| `@{bot} review-rest` | Review files that were skipped or failed. Aliases: `rest`, `continue`. |\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "### Mira commands\n\n\
         Mention `@{bot}` in a PR comment followed by one of these verbs:\n\n\
         | Command | What it does |\n\
         |---|---|\n\
         | `@{bot} review` | Review the current commit. Works on paused PRs and retries failed reviews. |\n\
+        {rest}\
         | `@{bot} pause` | Pause automatic reviews on this PR. Adds a `{PAUSE_LABEL}` label. |\n\
         | `@{bot} resume` | Resume automatic reviews from the next push. |\n\
         | `@{bot} help` | Show this message. Aliases: `?`, `commands`. |\n\n\
@@ -198,11 +211,37 @@ async fn execute(
     let reply = match verb {
         Verb::Review => {
             return tx
-                .send(Command::Review(pr.clone(), installation))
+                .send(Command::Review(pr.clone(), installation, false))
                 .await
                 .map_err(|_| "server is stopping");
         }
-        Verb::Help => help(bot),
+        Verb::ReviewRest => {
+            let store = shared
+                .store
+                .as_ref()
+                .ok_or("review-rest needs DATABASE_URL")?;
+            let progress = store.progress(pr).await?;
+            if progress.as_ref().is_some_and(|p| !p.remaining.is_empty()) {
+                return tx
+                    .send(Command::Review(pr.clone(), installation, true))
+                    .await
+                    .map_err(|_| "server is stopping");
+            }
+            if !shared.publish {
+                return Err("no files left to review");
+            }
+            let login = &actor.login;
+            if progress.is_some() {
+                format!(
+                    "> @{login}: nothing left to review — every file in this PR has already been covered. 🎉"
+                )
+            } else {
+                format!(
+                    "> @{login}: no earlier review of this PR is on record. Comment `@{bot} review` to start one."
+                )
+            }
+        }
+        Verb::Help => help(bot, shared.store.is_some()),
         Verb::Pause => {
             target
                 .issue(Method::POST, "labels", &json!({"labels":[PAUSE_LABEL]}))
@@ -234,6 +273,8 @@ mod tests {
             ("@mira-bot[bot] review", Some(Verb::Review)),
             ("review @mira", Some(Verb::Review)),
             ("@mira ?", Some(Verb::Help)),
+            ("@mira review-rest", Some(Verb::ReviewRest)),
+            ("@mira-bot continue", Some(Verb::ReviewRest)),
             ("hey @mira pause for now", Some(Verb::Pause)),
             ("cc @dev, @mira resume", Some(Verb::Resume)),
             ("@mirabelle review", None),

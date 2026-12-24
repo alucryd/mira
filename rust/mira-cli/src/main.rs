@@ -42,6 +42,9 @@ enum Command {
         /// Publish GitHub checks and comment-only reviews on the reviewed commit.
         #[arg(long)]
         publish: bool,
+        /// PostgreSQL database shared with the Python server. Written only with --publish.
+        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+        database_url: Option<String>,
     },
     /// Review a unified diff using recorded model responses. No network access.
     Review {
@@ -94,6 +97,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             github_api_url,
             show_findings,
             publish,
+            database_url,
         } => {
             mira_server::serve(mira_server::Options {
                 host,
@@ -107,6 +111,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
                 github_api_url,
                 show_findings,
                 publish,
+                database_url,
             })?;
             return Ok(ExitCode::SUCCESS);
         }

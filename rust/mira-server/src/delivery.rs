@@ -86,15 +86,17 @@ fn severity(t: &Thread) -> Option<Severity> {
     .find(|&s| line == badge(s))
 }
 
-pub(crate) struct Review {
+pub(crate) struct Review<'a> {
+    /// Findings left after dropping those already open on GitHub.
+    pub kept: Vec<&'a Comment>,
     pub verdict: Verdict,
     pub confidence: String,
     pub comments: Vec<Value>,
     pub body: String,
 }
 
-impl Review {
-    pub fn prepare(report: &Report, threads: Option<&[Thread]>, minimum: Option<Score>) -> Self {
+impl<'a> Review<'a> {
+    pub fn prepare(report: &'a Report, threads: Option<&[Thread]>, minimum: Option<Score>) -> Self {
         let outcome = &report.outcome;
         let skipped = outcome.skip_reason.is_some();
         let history_missing = threads.is_none();
@@ -151,18 +153,20 @@ impl Review {
         Self {
             verdict,
             confidence,
-            comments: comments.into_iter().map(inline).collect(),
+            comments: comments.iter().copied().map(inline).collect(),
+            kept: comments,
             body,
         }
     }
 
-    pub async fn post(&self, target: &Target<'_>) -> Delivery {
+    pub async fn post(&self, target: &Target<'_>) -> Receipt {
+        let total = self.comments.len();
         let body = json!({"commit_id":target.sha,"event":"COMMENT","body":self.body,"comments":self.comments});
         match target.post("reviews", &body).await {
-            Some(200..=299) => return Delivery::Delivered,
-            Some(422) if !self.comments.is_empty() => {}
-            Some(400..=499) => return Delivery::Failed,
-            _ => return Delivery::Unknown,
+            Some(200..=299) => return Receipt::new(Delivery::Delivered, total, 0),
+            Some(422) if total > 0 => {}
+            Some(400..=499) => return Receipt::new(Delivery::Failed, 0, 0),
+            _ => return Receipt::new(Delivery::Unknown, 0, total),
         }
         // Only a definitive validation rejection permits a second attempt.
         // Fall back to the individual comment endpoint, pinned to the same SHA.
@@ -174,7 +178,7 @@ impl Review {
                 break;
             };
             if latest.head.sha != target.sha || latest.state != "open" || latest.merged {
-                return Delivery::Stale;
+                return Receipt::new(Delivery::Stale, posted, 0);
             }
             let mut item = comment.clone();
             item["commit_id"] = json!(target.sha);
@@ -182,16 +186,84 @@ impl Review {
                 Some(200..=299) => posted += 1,
                 Some(422) => continue,
                 Some(400..=499) => break,
-                _ => return Delivery::Unknown,
+                _ => return Receipt::new(Delivery::Unknown, posted, 1),
             }
         }
-        if posted == self.comments.len() {
+        let status = if posted == total {
             Delivery::Delivered
         } else if posted > 0 {
             Delivery::Partial
         } else {
             Delivery::Failed
+        };
+        Receipt::new(status, posted, 0)
+    }
+}
+
+/// What GitHub confirmed. Findings neither delivered nor unknown failed.
+pub(crate) struct Receipt {
+    pub status: Delivery,
+    pub delivered: usize,
+    pub unknown: usize,
+}
+
+impl Receipt {
+    pub fn new(status: Delivery, delivered: usize, unknown: usize) -> Self {
+        Self {
+            status,
+            delivered,
+            unknown,
         }
+    }
+
+    /// Python's versioned `outcome_json`. The dashboard validates the counts.
+    /// Keep model output and provider errors out of it.
+    pub fn outcome(&self, report: &Report, retained: usize, model: &str) -> Value {
+        let outcome = &report.outcome;
+        let failed = retained - self.delivered - self.unknown;
+        let status = if self.delivered == retained {
+            "complete"
+        } else if self.delivered > 0 {
+            "partial"
+        } else if self.unknown > 0 {
+            "unknown"
+        } else {
+            "failed"
+        };
+        let coverage = if outcome.skip_reason.is_some() {
+            "skipped"
+        } else if outcome.failed_chunks == 0 {
+            "complete"
+        } else if outcome.failed_chunks == outcome.total_chunks {
+            "failed"
+        } else {
+            "incomplete"
+        };
+        let failures: Vec<_> = report
+            .errors
+            .iter()
+            .filter_map(|e| Some((e["chunk"].as_u64()?, &e["reason"])))
+            .take(20)
+            .map(|(chunk, reason)| {
+                let paths: Vec<String> = report.chunk_paths[chunk as usize - 1]
+                    .iter()
+                    .take(8)
+                    .map(|p| p.chars().take(256).collect())
+                    .collect();
+                json!({"stage":"review","chunk":chunk,"paths":paths,"reason":reason,
+                    "hops":null,"diagnostics":[]})
+            })
+            .collect();
+        json!({
+            "version":1,"drafted":null,"retained":retained,"delivered":self.delivered,
+            "failed":failed,"unknown":self.unknown,"status":status,"coverage":coverage,
+            "delivery_error":matches!(self.status, Delivery::Failed | Delivery::Unknown),
+            "diagnostics":{
+                "review_model":model,"fallback_model":null,"api_style":"chat",
+                "total_chunks":outcome.total_chunks,"failure_count":outcome.failed_chunks,
+                "failures":failures,
+            },
+        })
     }
 }
 
