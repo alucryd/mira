@@ -21,7 +21,7 @@
 </p>
 
 > **Rust rewrite in progress.** The Python service remains the deployable version.
-> [Run the offline Rust replay](rust/README.md) or read the [migration plan](rust/PLAN.md).
+> [Try the read-only Rust server](rust/README.md) or read the [migration plan](rust/PLAN.md).
 
 Self-host every feature: full review engine, codebase indexing, vulnerability scanning, custom rules, org-wide package search, dashboard, learning loop. No paid tier, no license key, no SaaS upsell.
 

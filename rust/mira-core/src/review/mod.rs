@@ -6,7 +6,7 @@ mod prompt;
 mod select;
 
 use crate::confidence::Severity;
-pub use findings::Comment;
+pub use findings::{Comment, review_object};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,7 +32,7 @@ static DATA: LazyLock<Vocabulary> = LazyLock::new(|| {
     serde_json::from_str(include_str!("data.json")).expect("valid embedded vocabulary")
 });
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct Filter {
     pub confidence_threshold: f64,
@@ -57,7 +57,7 @@ impl Default for Filter {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct Review {
     pub max_concurrent_chunks: usize,
@@ -80,7 +80,7 @@ impl Default for Review {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct Llm {
     pub max_context_tokens: usize,
@@ -93,7 +93,7 @@ impl Default for Llm {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub review: Review,

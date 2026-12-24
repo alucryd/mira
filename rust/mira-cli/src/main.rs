@@ -1,4 +1,4 @@
-//! Offline compatibility driver. No provider credentials or posting capability.
+//! Offline compatibility driver and read-only GitHub server.
 use clap::{Parser, Subcommand, ValueEnum};
 use mira_core::review::{Config, Plan};
 use serde::Deserialize;
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(name = "mira", about = "Mira Rust preview (recorded reviews only)")]
+#[command(name = "mira", about = "Mira Rust preview")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -16,6 +16,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run live model reviews from GitHub webhooks without posting to GitHub.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, env = "PORT", default_value_t = 8000)]
+        port: u16,
+        #[arg(long, env = "MIRA_CONFIG")]
+        config: PathBuf,
+        #[arg(long, env = "MIRA_GITHUB_APP_ID")]
+        app_id: Option<u64>,
+        #[arg(long, env = "MIRA_GITHUB_PRIVATE_KEY", hide_env_values = true)]
+        private_key: Option<String>,
+        #[arg(long, env = "MIRA_GIT_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        #[arg(long, env = "MIRA_WEBHOOK_SECRET", hide_env_values = true)]
+        webhook_secret: String,
+        #[arg(long, env = "MIRA_BOT_NAME", default_value = "miracodeai")]
+        bot_name: String,
+        #[arg(long, default_value = "https://api.github.com")]
+        github_api_url: String,
+        /// Include private review text in the local JSON output.
+        #[arg(long)]
+        show_findings: bool,
+    },
     /// Review a unified diff using recorded model responses. No network access.
     Review {
         #[arg(long, required = true)]
@@ -54,13 +78,41 @@ struct Recording {
 }
 
 fn run(command: Command) -> Result<ExitCode, &'static str> {
-    let Command::Review {
-        recording,
-        config,
-        max_comments,
-        confidence,
-        ..
-    } = command;
+    let (recording, config, max_comments, confidence) = match command {
+        Command::Serve {
+            host,
+            port,
+            config,
+            app_id,
+            private_key,
+            token,
+            webhook_secret,
+            bot_name,
+            github_api_url,
+            show_findings,
+        } => {
+            mira_server::serve(mira_server::Options {
+                host,
+                port,
+                config,
+                app_id,
+                private_key,
+                token,
+                webhook_secret,
+                bot_name,
+                github_api_url,
+                show_findings,
+            })?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Review {
+            recording,
+            config,
+            max_comments,
+            confidence,
+            ..
+        } => (recording, config, max_comments, confidence),
+    };
     let mut settings = if let Some(path) = config {
         let bytes = std::fs::read(path).map_err(|_| "could not read configuration")?;
         yaml_serde::from_slice::<Config>(&bytes).map_err(|_| "invalid configuration")?

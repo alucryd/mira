@@ -1,8 +1,62 @@
 # Mira in Rust
 
-This workspace is the first step toward replacing the Python backend. It runs offline.
-Use the Python service for real reviews. The [migration plan](PLAN.md) tracks the
-remaining work and the criteria for switching a server over.
+The Rust preview can review GitHub pull requests against an OpenAI-compatible
+Chat Completions endpoint. It reports results locally. Keep Python in production
+for posting, merge checks, the dashboard and the other forges. See the
+[migration plan](PLAN.md) for the remaining work.
+
+## Run a read-only GitHub preview
+
+Use a test repository with its own webhook. Routing the same events to Python
+and Rust doubles model traffic. The preview sends the PR title, description
+and selected diffs to your configured model. Treat the endpoint and deployment
+file as trusted. The preview has no dashboard or database access.
+
+1. Copy [serve.example.yaml](serve.example.yaml) outside the repository. Set
+   `llm.base_url` to the API root including any `/v1` suffix, and `llm.model`
+   to a model available there. `review_model` takes precedence. The client
+   appends `/chat/completions`. Set `api_key_env` to an environment variable
+   name if the endpoint needs a bearer token. Empty or omitted means no key.
+2. Set `MIRA_WEBHOOK_SECRET` to match GitHub. For a GitHub App, set
+   `MIRA_GITHUB_APP_ID` and `MIRA_GITHUB_PRIVATE_KEY` (PEM or `@/path/to/key.pem`).
+   For a repository webhook, set `MIRA_GIT_TOKEN` to a read token instead.
+   The integration needs read access to pull requests.
+3. From the repository root, start the preview on a separate port.
+
+```sh
+cargo run --locked --manifest-path rust/Cargo.toml -p mira-cli -- \
+  serve --config /path/to/preview.yaml --port 8800
+```
+
+4. Check `curl -fsS http://127.0.0.1:8800/health`. It reports process liveness.
+   Route GitHub pull request deliveries through your HTTPS reverse proxy to
+   `POST /github/webhook` or `/webhook`. The server binds to loopback by
+   default. Use `--host` to change it. `--github-api-url` overrides the API
+   base for testing. Use only a trusted URL because it receives credentials.
+
+Each finished review emits one JSON line on stdout with its PR, run ID and
+result. Check `status`, `failed_chunks`, `model_errors`, `findings` and
+`token_usage`. Add `--show-findings` to include comment text, suggestions and
+the summary. These can contain private code. The preview never posts comments,
+votes, checks or statuses. It runs only the first review pass and does not
+calculate a merge gate. Only the explicit deployment YAML is used.
+
+### Controlling load
+
+The example permits **one review and one chunk at a time**. With both limits
+positive, the model can receive up to their product in simultaneous requests.
+An omitted or zero `max_concurrent_reviews` means unlimited reviews. The
+default chunk cap is five. `max_retries` counts total attempts per chunk.
+Timeouts are in seconds. A model must support JSON object responses and return
+a `comments` array. Failed chunks yield an incomplete review.
+
+Open and reopen events request a review. A changed head cancels the previous
+worker even with `review_on_synchronize: false`. Closing the HTTP request frees
+the client slot after worker cleanup. A model server may continue generating
+if it ignores disconnects. Merges remove queued reviews. Workers fetch current
+state on admission and recheck the SHA before reporting findings. Queued work
+and duplicate delivery IDs live in memory. Shutdown cancels active workers and
+discards the queue.
 
 ## Replay a single review
 
@@ -111,6 +165,9 @@ implementation on the same inputs. They exercise configuration, a live Python
 tracker with controlled cleanup, and 5,190 combinations of confidence inputs.
 [First-pass comparisons](compat/test_review.py) check the rendered chunk requests,
 JSON output, stderr and exit status against Python using synthetic responses.
+[Server tests](compat/test_server.py) bind temporary loopback ports and use
+synthetic credentials, GitHub data and model responses. No external accounts
+or running models are needed.
 
 [The inventory](compat/surface.txt) lists Python interface names to port.
 Generate a more detailed reference containing CLI options, config schema,

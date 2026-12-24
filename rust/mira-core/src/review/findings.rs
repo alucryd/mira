@@ -167,14 +167,8 @@ impl Draft {
     }
 }
 
-pub(super) fn parse(text: &str, files: &[File]) -> Option<(Vec<Comment>, String)> {
-    #[derive(Deserialize)]
-    struct Response {
-        #[serde(default)]
-        comments: Vec<Draft>,
-        #[serde(default)]
-        summary: String,
-    }
+/// Decode common local-model wrappers before checking the response schema.
+pub fn review_object(text: &str) -> Option<serde_json::Value> {
     let mut text = text.trim();
     if text.starts_with("<think>") {
         text = text.split_once("</think>")?.1.trim();
@@ -189,7 +183,18 @@ pub(super) fn parse(text: &str, files: &[File]) -> Option<(Vec<Comment>, String)
     {
         *raw = serde_json::from_str(s).ok()?;
     }
-    let result: Response = serde_json::from_value(value).ok()?;
+    Some(value)
+}
+
+pub(super) fn parse(text: &str, files: &[File]) -> Option<(Vec<Comment>, String)> {
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        comments: Vec<Draft>,
+        #[serde(default)]
+        summary: String,
+    }
+    let result: Response = serde_json::from_value(review_object(text)?).ok()?;
     if result
         .comments
         .iter()

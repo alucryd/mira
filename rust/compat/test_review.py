@@ -18,22 +18,6 @@ RECORDING = json.loads((HERE / "example.json").read_text())
 ARGS = ["review", "--stdin", "--output", "json", "--no-walkthrough"]
 
 
-@pytest.fixture(scope="session")
-def mira():
-    result = subprocess.run(
-        ["cargo", "build", "--locked", "--message-format=json", "-p", "mira-cli"],
-        cwd=HERE.parent,
-        capture_output=True,
-        check=True,
-        text=True,
-    )
-    return next(
-        item["executable"]
-        for item in map(json.loads, result.stdout.splitlines())
-        if item.get("executable") and item["target"]["name"] == "mira"
-    )
-
-
 def test_review_vocabulary_matches_python():
     module = runpy.run_path(str(HERE / "review_data.py"))
     assert module["DATA"].read_text() == module["render"]()

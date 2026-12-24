@@ -1,0 +1,24 @@
+[package]
+name = "mira-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+globset = "0.4"
+hex = "0.4"
+hmac = "0.12"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+mira-core = { path = "../mira-core" }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+yaml_serde = "0.10"

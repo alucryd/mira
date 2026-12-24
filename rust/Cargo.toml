@@ -1,5 +1,5 @@
 [workspace]
-members = ["mira-core", "mira-replay", "mira-cli"]
+members = ["mira-core", "mira-replay", "mira-cli", "mira-server"]
 resolver = "3"
 
 [workspace.package]

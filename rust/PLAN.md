@@ -28,8 +28,8 @@ shipping them.
 - Keep **mira-core** deterministic. Feed it typed diffs, findings, policy and
   lifecycle events. Return review decisions and actions. Its tests need no
   clock, executor, network or filesystem.
-- Keep **mira-replay** as a developer tool. Add the real **mira** binary when
-  the first CLI command works. Use Clap at the entry point, Tokio for tasks
+- Keep **mira-replay** as a developer tool. The **mira** binary uses
+  Clap at the entry point, Tokio for tasks
   and Axum for HTTP. Share one review engine across CLI, webhook and manual
   triggers. Add adapter modules as their first callers land.
 - Isolate model requests, forge operations, storage, Git and child processes
@@ -67,19 +67,21 @@ before transport, which can intentionally change a prompt. Test additional
 provider JSON repairs, unusual Git path quoting and secret scanning before
 enabling production traffic.
 
-### 2 · Local model transport for the server — next
+### 2 · Local model transport — loopback tests passing
+
+The [read-only preview](README.md#run-a-read-only-github-preview) connects
+the scheduler and first review pass to Chat Completions. The [server tests](compat/test_server.py)
+exercise delayed calls, disconnects, retries, deadlines, malformed replies,
+token counts and 500-push bursts with limits of 1, 2 and unlimited.
+The next acceptance step is a smoke review with a real local model.
 
 - Complete [configuration](../src/mira/config.py) and its precedence tests.
   Cover deployment settings, dashboard overrides, discovered `.mira.yaml`
   and legacy `.mira.yml`, CLI overrides and environment fallbacks. Keep commands,
   model execution, author metadata, trusted instructions, global review
   capacity and merge threshold under operator control.
-- Connect an OpenAI-compatible endpoint to `Plan::execute`. Start with a
-  delayed mock server and verify request cancellation, deadlines, retries,
-  structured output and token accounting. Wire the scheduler's cancellation
-  action to the review future. Keep the slot occupied through cleanup.
 - Finish grounded summary regeneration, walkthrough, verification and security
-  passes. Use the resulting engine to start the first forge integration.
+  passes. Verify cancellation of every additional model call.
 
 **Done when** the corpus passes through a local mock HTTP server, both
 concurrency settings hold under delays, and a real local endpoint completes
@@ -87,8 +89,10 @@ a smoke review without leaking secrets to output or logs.
 
 ### 3 · One live forge, then the remaining three
 
-Start with GitHub to exercise installation auth, checks and inline reviews.
-Implement `review --pr`, `serve`, `/health`, `/webhook` and `/github/webhook`.
+The GitHub preview supports App and token auth, signed deliveries, automatic
+review triggers, queue management, `serve`, `/health`, `/webhook` and
+`/github/webhook`. It emits local results only. Add delivery tracking, inline
+reviews, confidence checks, manual triggers and `review --pr` next.
 Follow with `/gitlab/webhook`, `/forgejo/webhook` and `/bitbucket/webhook`.
 Use the [Python adapters](../src/mira/platforms) as fixtures for signature or
 token verification, delivery deduplication, trigger filters and bot commands.
