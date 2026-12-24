@@ -495,6 +495,10 @@ async def dispatch_bitbucket_event(
 
     Self-authored events (the bot's own comments) are ignored to avoid loops.
     """
+    if event == "pullrequest:fulfilled":
+        from mira.platforms.handlers import cancel_queued_review
+
+        cancel_queued_review("bitbucket", event, payload)
     on_skip = skip_recorder(background_tasks, "bitbucket", event, payload, delivery_id)
     actor_user = payload.get("actor") or {}
     actor = user_handle(actor_user)

@@ -28,6 +28,7 @@ from mira.platforms.handlers import (
     _RESUME_KEYWORDS,
     PAUSE_LABEL,
     _open_store,
+    cancel_queued_review,
     run_pr_command,
     run_pr_merged_learning,
     run_pr_review,
@@ -495,6 +496,7 @@ async def dispatch_github_event(
         and action in _PR_MERGE_ACTIONS
         and payload.get("pull_request", {}).get("merged")
     ):
+        cancel_queued_review("github", event, payload)
         if payload.get("sender", {}).get("login", "") == f"{bot_name}[bot]":
             on_skip(SkipReason.BOT)
             return "ignored"

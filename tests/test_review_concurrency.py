@@ -10,6 +10,10 @@ from mira import config
 from mira.core.review_status import ReviewTracker
 from mira.models import ReviewResult
 from mira.platforms import handlers
+from mira.platforms.bitbucket.webhook import dispatch_bitbucket_event
+from mira.platforms.forgejo.webhook import dispatch_forgejo_event
+from mira.platforms.github.webhook import dispatch_github_event
+from mira.platforms.gitlab.webhook import dispatch_gitlab_event
 from mira.platforms.webhook_skips import SkipReason
 
 
@@ -77,8 +81,8 @@ async def test_resize_while_busy_and_cancel_before_and_after_admission():
     started = asyncio.Queue()
 
     async def run(number):
-        async with tracker.slot("org/api", number, "", "", 2) as admitted:
-            assert admitted
+        async with tracker.slot("org/api", number, "", "", 2) as admission:
+            assert admission == "admitted"
             started.put_nowait(number)
             await release.wait()
 
@@ -106,5 +110,113 @@ async def test_failed_review_releases_capacity_and_pr_claim():
             async with tracker.slot("org/api", 1, "", "", 1):
                 raise RuntimeError("model unavailable")
         assert tracker.get_all()[0].error == "model unavailable"
-        async with tracker.slot("org/api", 1, "", "", 1) as admitted:
-            assert admitted
+        async with tracker.slot("org/api", 1, "", "", 1) as admission:
+            assert admission == "admitted"
+
+
+@pytest.mark.parametrize(
+    ("platform", "dispatch", "event", "payload"),
+    [
+        (
+            "github",
+            dispatch_github_event,
+            "pull_request",
+            {
+                "action": "closed",
+                "repository": {"owner": {"login": "org"}, "name": "api"},
+                "pull_request": {"number": 7, "merged": True},
+            },
+        ),
+        (
+            "forgejo",
+            dispatch_forgejo_event,
+            "pull_request",
+            {
+                "action": "closed",
+                "repository": {"full_name": "org/api"},
+                "pull_request": {"number": 7, "merged": True},
+            },
+        ),
+        (
+            "gitlab",
+            dispatch_gitlab_event,
+            "Merge Request Hook",
+            {
+                "project": {"path_with_namespace": "group/org/api"},
+                "object_attributes": {"action": "merge", "iid": 7},
+            },
+        ),
+        (
+            "bitbucket",
+            dispatch_bitbucket_event,
+            "pullrequest:fulfilled",
+            {
+                "repository": {"full_name": "org/api"},
+                "pullrequest": {"id": 7},
+            },
+        ),
+    ],
+)
+async def test_merge_webhook_cancels_waiter_without_starting_review(
+    monkeypatch, platform, dispatch, event, payload
+):
+    tracker = ReviewTracker()
+    monkeypatch.setattr(handlers, "review_tracker", tracker)
+    cfg = config.MiraConfig()
+    cfg.review.max_concurrent_reviews = 1
+    monkeypatch.setattr(handlers, "load_config", lambda: cfg)
+    engine = MagicMock()
+    monkeypatch.setattr(handlers, "_review_engine", engine)
+    skip = MagicMock()
+    auth = AsyncMock()
+    auth.get_bot_ids.return_value = set()
+    owner = "group/org" if platform == "gitlab" else "org"
+
+    async with (
+        asyncio.timeout(5),
+        asyncio.TaskGroup() as tasks,
+        tracker.slot("other/repo", 1, "", "", 1),
+    ):
+        waiting = tasks.create_task(
+            handlers.run_pr_review(
+                None, owner, "api", 7, "url", False, "mira", platform=platform, on_skip=skip
+            )
+        )
+        await asyncio.sleep(0)
+        assert tracker.get_all()[-1].status == "queued"
+        # Deliver twice without running the background merge-learning task.
+        for _ in range(2):
+            await dispatch(event, payload, auth, "mira", MagicMock())
+        await waiting
+        assert tracker.get_all()[-1].status == "cancelled"
+        assert len(tracker.get_active()) == 1
+        skip.assert_called_once_with(SkipReason.MERGED)
+        engine.assert_not_called()
+
+
+async def test_merge_preserves_running_review_and_other_platforms(monkeypatch):
+    tracker = ReviewTracker()
+    monkeypatch.setattr(handlers, "review_tracker", tracker)
+    payload = {
+        "action": "closed",
+        "repository": {"full_name": "org/api"},
+        "pull_request": {"number": 7, "merged": False},
+    }
+
+    async def review(platform):
+        async with tracker.slot("org/api", 7, "", "", 1, platform=platform) as admission:
+            return admission
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with tracker.slot("org/api", 8, "", "", 1):
+            first = tasks.create_task(review("github"))
+            second = tasks.create_task(review("forgejo"))
+            await asyncio.sleep(0)
+            await dispatch_github_event("pull_request", payload, AsyncMock(), "mira", MagicMock())
+            assert [job.status for job in tracker.get_all()] == ["reviewing", "queued", "queued"]
+            tracker.cancel_queued("github", "org/api", 8)
+            tracker.cancel_queued("github", "org/api", 7)
+            assert await first == "merged"
+            assert not second.done()
+            assert [job.pr_number for job in tracker.get_active()] == [8]
+        assert await second == "admitted"

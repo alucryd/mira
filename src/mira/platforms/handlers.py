@@ -24,7 +24,7 @@ from mira.llm.tool_schemas import SUBMIT_THREAD_REPLY_TOOL
 from mira.llm.utils import strip_code_fences, strip_think_blocks
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.mentions import strip_mentions
-from mira.platforms.webhook_skips import SkipCallback, SkipReason, noop_skip
+from mira.platforms.webhook_skips import SkipCallback, SkipReason, noop_skip, webhook_coordinates
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,13 @@ def _help_message(bot_name: str) -> str:
     )
 
 
+def cancel_queued_review(platform: str, event: str, payload: dict[str, Any]) -> None:
+    """Handle a verified merge before scheduling any background work."""
+    repo, number = webhook_coordinates(platform, event, payload)
+    if repo and number is not None:
+        review_tracker.cancel_queued(platform, repo, number)
+
+
 def _review_engine(config: MiraConfig, provider: Any, bot_name: str) -> ReviewEngine:
     """Allocate model clients only after a review has a slot."""
     return ReviewEngine(
@@ -132,11 +139,10 @@ async def run_pr_review(
 
     config = load_config()
     async with review_tracker.slot(
-        repo_full, number, pr_title, pr_url, config.review.max_concurrent_reviews
-    ) as admitted:
-        if not admitted:
-            on_skip(SkipReason.BUSY)
-            logger.info("Review already queued or running for %s, skipping", pr_url)
+        repo_full, number, pr_title, pr_url, config.review.max_concurrent_reviews, platform=platform
+    ) as admission:
+        if admission != "admitted":
+            on_skip(SkipReason.MERGED if admission == "merged" else SkipReason.BUSY)
             return
         engine = _review_engine(config, provider, bot_name)
 
@@ -255,11 +261,15 @@ async def run_pr_command(
 
     if is_review or is_review_rest:
         async with review_tracker.slot(
-            repo_full, number, pr_title, pr_url, config.review.max_concurrent_reviews
-        ) as admitted:
-            if not admitted:
-                on_skip(SkipReason.BUSY)
-                logger.info("Review already queued or running for %s, skipping", pr_url)
+            repo_full,
+            number,
+            pr_title,
+            pr_url,
+            config.review.max_concurrent_reviews,
+            platform=platform,
+        ) as admission:
+            if admission != "admitted":
+                on_skip(SkipReason.MERGED if admission == "merged" else SkipReason.BUSY)
                 return
             engine = _review_engine(config, provider, bot_name)
             if remaining_paths is not None:

@@ -361,6 +361,13 @@ async def dispatch_gitlab_event(
 
     Self-authored events (the bot's own notes/MRs) are ignored to avoid loops.
     """
+    if (
+        event == "Merge Request Hook"
+        and payload.get("object_attributes", {}).get("action") == "merge"
+    ):
+        from mira.platforms.handlers import cancel_queued_review
+
+        cancel_queued_review("gitlab", event, payload)
     on_skip = skip_recorder(background_tasks, "gitlab", event, payload, delivery_id)
     actor = payload.get("user", {}).get("username", "") or payload.get("user_username", "")
     bot_identity = await auth.get_bot_identity()

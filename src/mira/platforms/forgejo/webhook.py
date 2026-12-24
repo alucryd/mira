@@ -422,6 +422,14 @@ async def dispatch_forgejo_event(
 
     Self-authored events (the bot's own comments) are ignored to avoid loops.
     """
+    if (
+        event == "pull_request"
+        and payload.get("action") == "closed"
+        and payload.get("pull_request", {}).get("merged")
+    ):
+        from mira.platforms.handlers import cancel_queued_review
+
+        cancel_queued_review("forgejo", event, payload)
     on_skip = skip_recorder(background_tasks, "forgejo", event, payload, delivery_id)
     sender = payload.get("sender", {})
     actor = sender.get("login", "")

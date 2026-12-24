@@ -7,7 +7,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 ### Added
 
-- **Concurrent review limit.** Set `review.max_concurrent_reviews` in the deployment config or dashboard to queue excess automatic and manual reviews across repositories in each server process. The default of 0 keeps reviews unlimited.
+- **Concurrent review limit.** Set `review.max_concurrent_reviews` in the deployment config or dashboard to queue excess automatic and manual reviews across repositories in each server process. A merge webhook cancels the queued review for that request. The default of 0 keeps reviews unlimited.
 
 - **Operator instructions for every user-facing prompt.** `review.custom_instructions` takes free-form text of up to 4,000 characters — for example "Keep every comment, summary and reply concise and use a formal tone." — and Mira adds it as an "Operator Instructions" block to the review, security and dependency passes, the walkthrough, the PR-description and review summaries, `@mira` answers, thread replies, cross-PR overlap notes and fix verification. The block tells the model the instructions govern the language, tone and style of human-readable text and never JSON keys, response formats or code identifiers. It is appended to the per-request part of the prompt, so the cached instruction prefix is unaffected, and an empty value leaves every prompt byte-for-byte unchanged. Set it in `mira.yaml`, a repository `.mira.yaml` or the dashboard's global settings. Index summaries are internal and do not receive it.
 
