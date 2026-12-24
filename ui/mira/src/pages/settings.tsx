@@ -827,10 +827,10 @@ export function SettingsPage() {
               Tune the noise filter and review knobs without restarting the
               server. These overrides deep-merge over{" "}
               <code className="text-xs">mira.yaml</code> and apply to every repo
-              this Mira instance reviews. Per-repo{" "}
+              this Mira instance reviews. Minimum merge confidence applies
+              globally. For other settings, per-repo{" "}
               <code className="text-xs">.mira.yml</code> files still take
-              precedence for individual repos, except for custom instructions
-              and minimum merge confidence.
+              precedence for individual repos, except for custom instructions.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
