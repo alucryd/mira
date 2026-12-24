@@ -5,6 +5,7 @@ use crate::{
     dispatch::Command,
     github::{ReviewComment, Target, Thread, valid_name},
     model::Usage,
+    settings::Settings,
 };
 use mira_core::{
     review::{Message, review_object, talk, without_thoughts},
@@ -345,15 +346,16 @@ async fn execute(
         Verb::Ask(question) => {
             let state = github.state(pr, &token).await?;
             let diff = github.diff(pr, &token).await?;
+            let settings = shared.settings(&pr.repo).await;
             let messages = talk::question(
                 question,
                 &diff,
                 &state.title,
                 state.body.as_deref().unwrap_or_default(),
-                shared.configured(pr).await.instructions(),
-                room(shared),
+                settings.config.instructions(),
+                room(&settings),
             )?;
-            let answer = complete(shared, messages, None, false, closing).await?;
+            let answer = complete(shared, &settings, messages, None, false, closing).await?;
             let answer = without_thoughts(&answer)
                 .filter(|s| !s.is_empty())
                 .ok_or("empty model answer")?;
@@ -390,13 +392,14 @@ fn signed(text: &str) -> String {
 }
 
 /// Prompt size in characters, with the same reserve as the review chunks.
-pub(crate) fn room(shared: &Shared) -> usize {
-    shared.config.llm.max_context_tokens.saturating_sub(2000) * 4
+pub(crate) fn room(settings: &Settings) -> usize {
+    settings.config.llm.max_context_tokens.saturating_sub(2000) * 4
 }
 
 /// Wait for a turn and the reply, but never hold up a shutdown.
 pub(crate) async fn complete(
     shared: &Shared,
+    settings: &Settings,
     messages: Vec<Message>,
     temperature: Option<f64>,
     json_mode: bool,
@@ -408,7 +411,7 @@ pub(crate) async fn complete(
         _ = closing.changed() => Err("server is stopping"),
         reply = async {
             let _turn = shared.answering.acquire().await;
-            shared.model.complete(messages, &usage, temperature, json_mode).await
+            settings.model.complete(messages, &usage, temperature, json_mode).await
         } => reply.map_err(|_| "model request failed"),
     }
 }
@@ -473,13 +476,13 @@ async fn discuss(
         None => ReviewComment::default(),
     };
     let finding: String = root.body.chars().take(1500).collect();
-    let config = shared.configured(target.pr).await;
-    let instructions = config.instructions();
-    if text.chars().count() + instructions.chars().count() + 5000 > room(shared) {
+    let settings = shared.settings(&target.pr.repo).await;
+    let instructions = settings.config.instructions();
+    if text.chars().count() + instructions.chars().count() + 5000 > room(&settings) {
         return Err("comment does not fit the model context");
     }
     let messages = talk::thread_reply(text, &finding, instructions)?;
-    let raw = complete(shared, messages, Some(0.0), true, closing).await?;
+    let raw = complete(shared, &settings, messages, Some(0.0), true, closing).await?;
     let data = review_object(&raw).ok_or("invalid model answer")?;
     let reply = data["reply"]
         .as_str()

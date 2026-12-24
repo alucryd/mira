@@ -7,11 +7,12 @@ use crate::{
     command::{Actor, Inline},
     delivery::metadata,
     github::Thread,
+    settings::Dashboard,
 };
 use mira_core::{
     confidence::Severity,
     review::{
-        Comment, Config, Rule,
+        Comment, Rule,
         learn::{Decided, Feedback, HumanComment, Suggestion, patterns},
     },
     scheduler::PullRequest,
@@ -138,6 +139,7 @@ impl Store {
             "SELECT owner, repo, title, content, updated_at FROM review_context LIMIT 0",
             "SELECT title, content, enabled, updated_at FROM global_rules LIMIT 0",
             "SELECT key, value FROM settings LIMIT 0",
+            "SELECT platform, owner, repo, base_branch_policy FROM repos LIMIT 0",
             "SELECT owner, repo, pr_number, comment_category, signal, actor, pr_author FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
@@ -160,11 +162,34 @@ impl Store {
         load(&mut tx, pr).await
     }
 
-    /// Add what admins set in the dashboard. Leaves `config` alone on failure.
-    pub async fn configure(&self, pr: &PullRequest, config: &mut Config) -> Result<()> {
+    /// Settings admins changed in the dashboard.
+    pub async fn dashboard(&self, repo: &str) -> Result<Dashboard> {
+        let (owner, name) = repo.split_once('/').unwrap_or_default();
+        let query = sqlx::query_as(
+            "SELECT (SELECT value FROM settings WHERE key='global_review_overrides'), \
+             (SELECT value FROM settings WHERE key='review_model'), \
+             (SELECT base_branch_policy FROM repos WHERE platform=$1 AND owner=$2 AND repo=$3)",
+        )
+        .bind(PLATFORM)
+        .bind(owner)
+        .bind(name)
+        .fetch_one(&self.pool);
+        // Webhooks wait for this and GitHub gives up after 10 seconds.
+        let (overrides, model, branches) = tokio::time::timeout(Duration::from_secs(3), query)
+            .await
+            .map_err(|_| "database timed out")?
+            .map_err(failed)?;
+        Ok(Dashboard {
+            overrides,
+            model,
+            branches,
+        })
+    }
+
+    /// Learned rules and the rules admins wrote, in the order Python uses.
+    pub async fn guidance(&self, pr: &PullRequest) -> Result<(Vec<String>, Vec<Rule>)> {
         let (owner, repo, _) = coordinates(pr)?;
         let load = async {
-            // The limits and order match Python.
             let learned: Vec<String> = sqlx::query_scalar(
                 "SELECT rule_text FROM learned_rules WHERE owner=$1 AND repo=$2 AND active=1 \
                  AND status='approved' ORDER BY sample_count DESC LIMIT 10",
@@ -190,31 +215,17 @@ impl Store {
                 .fetch_all(&self.pool)
                 .await?,
             );
-            let settings: Option<String> = sqlx::query_scalar(
-                "SELECT value FROM settings WHERE key='global_review_overrides'",
-            )
-            .fetch_optional(&self.pool)
-            .await?;
-            Ok((learned, rules, settings))
+            Ok((learned, rules))
         };
-        let (learned, rules, settings) = tokio::time::timeout(Duration::from_secs(20), load)
+        let (learned, rules) = tokio::time::timeout(Duration::from_secs(20), load)
             .await
             .map_err(|_| "database timed out")?
             .map_err(failed)?;
-        config.learned_rules = learned;
-        config.custom_rules = rules
+        let rules = rules
             .into_iter()
             .map(|(title, content)| Rule { title, content })
             .collect();
-        // shortcut: the only dashboard setting honored so far. Merge the whole
-        // object once configuration precedence is ported.
-        let settings: Value = settings
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        if let Some(value) = settings["review"].get("custom_instructions") {
-            config.review.custom_instructions = value.as_str().map(str::to_owned);
-        }
-        Ok(())
+        Ok((learned, rules))
     }
 
     /// A person's comment on a thread, shown in the dashboard's timeline.

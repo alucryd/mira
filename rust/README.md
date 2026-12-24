@@ -109,16 +109,37 @@ instructions never change which findings it reports.
 With the [shared database](#share-review-history-with-python), each review also
 follows what is set in the Python dashboard.
 
-- Custom instructions on the Settings page replace the ones in the YAML. Rust
-  ignores all other dashboard settings for now.
+- Custom instructions on the [Settings page](#change-settings-in-the-dashboard)
+  replace the ones in the YAML.
 - Enabled global rules (the 20 most recently updated) and all rules of the
   repository are added to the review prompt.
 - [Learned rules](#learn-from-feedback) apply once approved. The ten with the
   most samples are used.
 
-Changes take effect on the next review without a restart. If the database is
-unavailable, the review runs with the YAML instructions only and stderr says so.
+Changes take effect on the next review without a restart. If the rules cannot be
+read, the review runs without them and stderr says so.
 Rules come on top of `llm.max_context_tokens`, so leave room for long ones.
+
+## Change settings in the dashboard
+
+With the [shared database](#share-review-history-with-python), values set in the
+Python dashboard replace those in the deployment YAML.
+
+- **Settings page:** every `filter` and `review` option Rust supports. Lists
+  replace the YAML's list. Endpoints, credentials and `commands` come only from
+  the YAML.
+- **Models page:** the review model, which Rust uses for every request. Thinking
+  mode, the API style and the other models are ignored.
+- **Review Policy tab of a repository:** its destination branches for automatic
+  reviews.
+
+Changes apply to the next webhook or review. A new `max_concurrent_reviews`
+applies to reviews already waiting once the next webhook arrives. If the database
+is unavailable or a stored value is invalid, Mira logs it and keeps the last
+usable settings, so an outage does not lift the merge gate or the review limit.
+
+Like the Python server, Rust does not read `.mira.yaml` from the repositories it
+reviews.
 
 ## Resolve fixed threads
 

@@ -21,7 +21,7 @@ use sha2::Sha256;
 use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct Filters {
     allowed_authors: Vec<String>,
@@ -30,9 +30,9 @@ pub(crate) struct Filters {
     allowed_base_branch_overrides: HashMap<String, Vec<String>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Policy {
     filters: Filters,
-    bot: String,
     branches: GlobSet,
     overrides: HashMap<String, GlobSet>,
 }
@@ -40,13 +40,17 @@ pub(crate) struct Policy {
 fn patterns(list: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for p in list {
+        let p = p.trim();
+        if p.is_empty() {
+            return Err("empty branch glob");
+        }
         builder.add(Glob::new(p).map_err(|_| "invalid branch glob")?);
     }
     builder.build().map_err(|_| "invalid branch globs")
 }
 
 impl Policy {
-    pub fn new(filters: Filters, bot: &str) -> Result<Self> {
+    pub fn new(filters: Filters) -> Result<Self> {
         let branches = patterns(&filters.allowed_base_branches)?;
         let mut overrides = HashMap::new();
         for (repo, list) in &filters.allowed_base_branch_overrides {
@@ -54,21 +58,36 @@ impl Policy {
         }
         Ok(Self {
             filters,
-            bot: format!("{bot}[bot]"),
             branches,
             overrides,
         })
     }
 
-    pub fn is_self(&self, login: &str) -> bool {
-        login == self.bot
+    /// Apply the repository's own policy from the dashboard.
+    pub fn apply(&mut self, repo: &str, stored: Option<&str>) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(tag = "mode", rename_all = "snake_case")]
+        enum Stored {
+            Inherit,
+            Disable,
+            Override { branches: Vec<String> },
+        }
+        let Some(stored) = stored.filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let list = match serde_json::from_str(stored).map_err(|_| "invalid stored policy")? {
+            Stored::Inherit => return Ok(()),
+            Stored::Disable => vec![],
+            Stored::Override { branches } => branches,
+        };
+        self.overrides.insert(repo.to_lowercase(), patterns(&list)?);
+        Ok(())
     }
 
     fn accepts_sender(&self, sender: &str) -> bool {
         let user = sender.strip_suffix("[bot]").unwrap_or(sender);
         let matches = |list: &[String]| list.iter().any(|s| s == sender || s == user);
-        sender != self.bot
-            && !matches(&self.filters.blocked_authors)
+        !matches(&self.filters.blocked_authors)
             && (self.filters.allowed_authors.is_empty() || matches(&self.filters.allowed_authors))
     }
 
@@ -175,6 +194,8 @@ pub(crate) struct Trigger {
     pub installation: Option<u64>,
     pub push: Option<String>,
     pub merged: bool,
+    /// The review limit now in effect.
+    pub limit: usize,
     /// Set if this merge should be learned from.
     pub lesson: Option<Merge>,
     pub skip: Option<&'static str>,
@@ -284,7 +305,7 @@ async fn comment(
     let Some(actor) = comment.user else {
         return Ok(None);
     };
-    if data.action != "created" || actor.kind == "Bot" || shared.policy.is_self(&actor.login) {
+    if data.action != "created" || actor.kind == "Bot" || shared.is_self(&actor.login) {
         return Ok(None);
     }
     let names = shared.names(&comment.body).await;
@@ -308,20 +329,23 @@ async fn comment(
     let Some(verb) = verb else {
         return Ok(None);
     };
+    let repo = data.repository.path()?;
     // The other commands only write to GitHub.
     if !matches!(verb, Verb::Review | Verb::ReviewRest) && !shared.publish {
         return Ok(None);
     }
+    let limit = shared.settings(&repo).await.limit;
     Ok(Some(Trigger {
         delivery: header(headers, "x-github-delivery").to_owned(),
         pr: PullRequest {
             platform: Platform::Github,
-            repo: data.repository.path()?,
+            repo,
             number,
         },
         installation: installation(shared, data.installation, true)?,
         push: None,
         merged: false,
+        limit,
         lesson: None,
         skip: None,
         command: Some((verb, actor)),
@@ -351,22 +375,25 @@ async fn pull_request(
     };
     let login = |user: Option<User>| user.map(|u| u.login).unwrap_or_default();
     let sender = data.sender.map(|u| u.login).unwrap_or_default();
-    let skip = if !shared.policy.accepts_sender(&sender) || (push.is_some() && !shared.on_sync) {
+    let settings = shared.settings(&repo).await;
+    let skip = if shared.is_self(&sender)
+        || !settings.policy.accepts_sender(&sender)
+        || (push.is_some() && !settings.on_sync)
+    {
         Some("ignored")
     } else {
         let names = shared.names(pr.body.as_deref().unwrap_or_default()).await;
-        shared
+        settings
             .policy
             .skip(&repo, &pr.base, pr.body.as_deref(), &pr.labels, &names)
     };
     // As in Python, the author and branch filters do not apply to learning.
-    let lesson =
-        (merged && shared.publish && shared.store.is_some() && !shared.policy.is_self(&sender))
-            .then(|| Merge {
-                url: pr.html_url,
-                author: login(pr.user),
-                by: login(pr.merged_by),
-            });
+    let lesson = (merged && shared.publish && shared.store.is_some() && !shared.is_self(&sender))
+        .then(|| Merge {
+            url: pr.html_url,
+            author: login(pr.user),
+            by: login(pr.merged_by),
+        });
     Ok(Some(Trigger {
         delivery: header(headers, "x-github-delivery").to_owned(),
         installation: installation(shared, data.installation, !merged && skip.is_none())?,
@@ -377,6 +404,7 @@ async fn pull_request(
         },
         push,
         merged,
+        limit: settings.limit,
         lesson,
         skip,
         command: None,

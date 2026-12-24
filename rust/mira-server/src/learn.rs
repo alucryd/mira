@@ -71,7 +71,7 @@ async fn execute(
         // this team reviews. With a personal token Mira is a normal user.
         if body.is_empty()
             || user.kind == "Bot"
-            || shared.policy.is_self(&user.login)
+            || shared.is_self(&user.login)
             || body.contains(MARKER)
             || severity(body).is_some()
             || addressed(body, &shared.names(body).await).is_some()
@@ -92,13 +92,14 @@ async fn execute(
     if !store.merged(pr, merge, findings, human).await? || !reviewed {
         return Ok(());
     }
+    let settings = shared.settings(&pr.repo).await;
     let (comments, decided) = store
-        .human_reviews(pr, shared.config.llm.include_author_metadata)
+        .human_reviews(pr, settings.config.llm.include_author_metadata)
         .await?;
-    let Some((messages, count)) = request(&comments, &decided, room(shared)) else {
+    let Some((messages, count)) = request(&comments, &decided, room(&settings)) else {
         return Ok(());
     };
-    let reply = complete(shared, messages, Some(0.0), true, closing).await?;
+    let reply = complete(shared, &settings, messages, Some(0.0), true, closing).await?;
     let rules = suggestions(&reply)
         .ok_or("invalid model answer")?
         .into_iter()

@@ -1,0 +1,120 @@
+//! Settings an admin can change while the server runs. The dashboard's values
+//! replace the deployment YAML's, as in Python.
+use crate::{Result, model::Model, webhook::Policy};
+use mira_core::{
+    confidence::Score,
+    review::{Config, Plan},
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// What the dashboard stores for a repository.
+pub(crate) struct Dashboard {
+    /// The Settings page, with the structure of the YAML.
+    pub overrides: Option<String>,
+    pub model: Option<String>,
+    /// The repository's Review Policy tab.
+    pub branches: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Review {
+    max_concurrent_reviews: usize,
+    review_on_synchronize: Option<bool>,
+    min_merge_confidence: u8,
+    walkthrough: Option<bool>,
+    auto_resolve_conversations: Option<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Settings {
+    pub config: Config,
+    pub policy: Policy,
+    pub model: Model,
+    /// Reviews running at once, or zero for no limit.
+    pub limit: usize,
+    pub on_sync: bool,
+    pub minimum: Option<Score>,
+    pub walkthrough: bool,
+    pub auto_resolve: bool,
+}
+
+/// Maps merge key by key. Anything else is replaced.
+fn merge(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (key, value) in over {
+                merge(base.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (base, over) => *base = over,
+    }
+}
+
+impl Settings {
+    pub fn new(document: &Value, model: Model, publish: bool) -> Result<Self> {
+        fn read<T: Default + for<'a> Deserialize<'a>>(section: &Value) -> Result<T> {
+            if section.is_null() {
+                return Ok(T::default());
+            }
+            T::deserialize(section).map_err(|_| "invalid filter or review settings")
+        }
+        let review: Review = read(&document["review"])?;
+        let config: Config = read(document)?;
+        Plan::prepare("", config.clone(), |_| 0)?;
+        let minimum = match review.min_merge_confidence {
+            0 => None,
+            n => Some(Score::try_from(n).map_err(|_| "review.min_merge_confidence must be 0–5")?),
+        };
+        Ok(Self {
+            config,
+            policy: Policy::new(read(&document["filter"])?)?,
+            model,
+            limit: review.max_concurrent_reviews,
+            on_sync: review.review_on_synchronize.unwrap_or(true),
+            minimum,
+            walkthrough: review.walkthrough.unwrap_or(publish || minimum.is_some()),
+            auto_resolve: review.auto_resolve_conversations.unwrap_or(true),
+        })
+    }
+
+    /// The deployment's settings with the dashboard's on top.
+    pub fn layered(
+        mut document: Value,
+        dashboard: &Dashboard,
+        model: Model,
+        publish: bool,
+    ) -> Result<Self> {
+        if let Some(raw) = dashboard.overrides.as_deref().filter(|s| !s.is_empty()) {
+            let mut overrides: Value =
+                serde_json::from_str(raw).map_err(|_| "invalid stored settings")?;
+            // Credentials, endpoints and command permissions stay in the file.
+            for section in ["filter", "review"] {
+                if let Some(value) = overrides.get_mut(section) {
+                    merge(&mut document[section], value.take());
+                }
+            }
+        }
+        let name = dashboard.model.as_deref().unwrap_or_default().trim();
+        let model = if name.is_empty() {
+            model
+        } else {
+            model.renamed(name)
+        };
+        Self::new(&document, model, publish)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn maps_merge_and_lists_are_replaced() {
+        let mut base = json!({"a":{"b":1,"c":[1,2]},"d":null});
+        merge(&mut base, json!({"a":{"c":[3],"e":true},"d":{"f":1}}));
+        assert_eq!(base, json!({"a":{"b":1,"c":[3],"e":true},"d":{"f":1}}));
+    }
+}

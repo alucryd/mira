@@ -1,6 +1,6 @@
 //! Close Mira's own threads once the model confirms the finding is gone.
 //! Runs before the review so it never adds a parallel model request.
-use crate::{Result, Shared, delivery::severity, github::Target, model::Usage};
+use crate::{Result, Shared, delivery::severity, github::Target, model::Usage, settings::Settings};
 use mira_core::review::{
     instruct,
     verify::{FileIssues, Issue, requests},
@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 
 pub(crate) async fn run(
     shared: &Shared,
+    settings: &Settings,
     target: &Target<'_>,
-    instructions: &str,
     usage: &Usage,
 ) -> Result<Value> {
     let mut files: Vec<FileIssues> = vec![];
@@ -49,15 +49,16 @@ pub(crate) async fn run(
     }
     let mut fixed = BTreeSet::new();
     let mut failed = 0;
+    let instructions = settings.config.instructions();
     let count = |s: &str| s.chars().count() / 4;
-    let room = shared
+    let room = settings
         .config
         .llm
         .max_context_tokens
         .saturating_sub(count(instructions));
     for mut request in requests(&readable, room, count) {
         instruct(&mut request.messages, instructions);
-        let reply = shared
+        let reply = settings
             .model
             .complete(request.messages.clone(), usage, Some(0.0), true)
             .await;

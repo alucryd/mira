@@ -6,6 +6,7 @@ mod github;
 mod learn;
 mod model;
 mod resolve;
+mod settings;
 mod store;
 mod webhook;
 
@@ -14,13 +15,16 @@ use axum::{
     extract::DefaultBodyLimit,
     routing::{get, post},
 };
-use mira_core::confidence::Score;
-use mira_core::review::{Config, Plan};
-use mira_core::scheduler::PullRequest;
+use model::Model;
 use reqwest::{Client, Url, redirect};
 use serde::Deserialize;
-use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use settings::Settings;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -44,55 +48,58 @@ pub struct Options {
 struct Deployment {
     llm: model::Settings,
     #[serde(default)]
-    filter: webhook::Filters,
-    #[serde(default)]
-    review: Scheduling,
-    #[serde(default)]
     commands: command::Access,
-}
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Scheduling {
-    max_concurrent_reviews: usize,
-    review_on_synchronize: Option<bool>,
-    min_merge_confidence: u8,
-    walkthrough: Option<bool>,
-    auto_resolve_conversations: Option<bool>,
 }
 
 struct Shared {
-    limit: usize,
-    on_sync: bool,
-    config: Config,
-    policy: webhook::Policy,
+    /// The deployment YAML and its model, before the dashboard's changes.
+    document: Value,
+    model: Model,
+    /// The last usable settings, kept while the database is unavailable.
+    current: Mutex<Settings>,
     access: command::Access,
     bot: String,
     store: Option<store::Store>,
     /// Answers comments one at a time, so they add one model request at most.
     answering: Semaphore,
     github: github::Github,
-    model: model::Model,
     show_findings: bool,
     publish: bool,
-    minimum: Option<Score>,
-    walkthrough: bool,
-    auto_resolve: bool,
 }
 
 impl Shared {
-    /// The deployment config with the dashboard's rules and instructions.
-    /// Like Python, review without them if the database is unavailable.
-    async fn configured(&self, pr: &PullRequest) -> Config {
-        let mut config = self.config.clone();
-        if let Some(store) = &self.store
-            && let Err(reason) = store.configure(pr, &mut config).await
-        {
-            eprintln!(
-                "Mira rules and instructions not loaded for {}#{}: {reason}",
-                pr.repo, pr.number
-            );
+    /// The settings in effect for a repository right now.
+    async fn settings(&self, repo: &str) -> Settings {
+        let last = || self.current.lock().unwrap().clone();
+        let Some(store) = &self.store else {
+            return last();
+        };
+        let loaded = store.dashboard(repo).await.and_then(|dashboard| {
+            let settings = Settings::layered(
+                self.document.clone(),
+                &dashboard,
+                self.model.clone(),
+                self.publish,
+            )?;
+            Ok((settings, dashboard.branches))
+        });
+        match loaded {
+            Ok((mut settings, branches)) => {
+                *self.current.lock().unwrap() = settings.clone();
+                if let Err(reason) = settings.policy.apply(repo, branches.as_deref()) {
+                    eprintln!("Mira branch policy ignored for {repo}: {reason}");
+                }
+                settings
+            }
+            Err(reason) => {
+                eprintln!("Mira dashboard settings not loaded, using the last known: {reason}");
+                last()
+            }
         }
-        config
+    }
+
+    fn is_self(&self, login: &str) -> bool {
+        login.strip_suffix("[bot]") == Some(&self.bot)
     }
 
     /// Handles that address the bot: the configured name and the App's slug.
@@ -148,8 +155,7 @@ async fn listen(options: Options) -> Result<()> {
     let yaml = std::fs::read(options.config).map_err(|_| "could not read deployment config")?;
     let deployment: Deployment =
         yaml_serde::from_slice(&yaml).map_err(|_| "invalid deployment config")?;
-    let config: Config = yaml_serde::from_slice(&yaml).map_err(|_| "invalid review config")?;
-    Plan::prepare("", config.clone(), |_| 0)?;
+    let document: Value = yaml_serde::from_slice(&yaml).map_err(|_| "invalid deployment config")?;
     let http = Client::builder()
         .user_agent("mira-rust-preview")
         .redirect(redirect::Policy::none())
@@ -157,10 +163,8 @@ async fn listen(options: Options) -> Result<()> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|_| "could not create HTTP client")?;
-    let minimum = match deployment.review.min_merge_confidence {
-        0 => None,
-        n => Some(Score::try_from(n).map_err(|_| "review.min_merge_confidence must be 0–5")?),
-    };
+    let model = Model::new(deployment.llm, http.clone())?;
+    let settings = Settings::new(&document, model.clone(), options.publish)?;
     let store = match options.database_url.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(url) => Some(store::Store::open(url).await?),
@@ -168,16 +172,10 @@ async fn listen(options: Options) -> Result<()> {
     let shared = Arc::new(Shared {
         store,
         answering: Semaphore::new(1),
-        minimum,
+        document,
+        model,
+        current: Mutex::new(settings),
         publish: options.publish,
-        walkthrough: deployment
-            .review
-            .walkthrough
-            .unwrap_or(options.publish || minimum.is_some()),
-        auto_resolve: deployment.review.auto_resolve_conversations.unwrap_or(true),
-        limit: deployment.review.max_concurrent_reviews,
-        on_sync: deployment.review.review_on_synchronize.unwrap_or(true),
-        model: model::Model::new(deployment.llm, http.clone())?,
         github: github::Github::new(
             http,
             &options.github_api_url,
@@ -185,10 +183,8 @@ async fn listen(options: Options) -> Result<()> {
             options.private_key,
             options.token,
         )?,
-        policy: webhook::Policy::new(deployment.filter, &options.bot_name)?,
         access: deployment.commands,
         bot: options.bot_name,
-        config,
         show_findings: options.show_findings,
     });
     let (tx, rx) = mpsc::channel(256);

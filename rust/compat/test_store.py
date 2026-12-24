@@ -5,6 +5,7 @@ import json
 import subprocess
 import time
 
+import pytest
 from test_server import (  # noqa: F401
     DIFF,
     MARKER,
@@ -317,7 +318,7 @@ def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # no
 
         # A database problem must not stop the review.
         with serve(database=url, review={**yaml, "walkthrough": False}) as sim:
-            sim.expected_error = "rules and instructions not loaded for demo/repo#41"
+            sim.expected_error = "rules not loaded for demo/repo#41"
             app._exec("ALTER TABLE global_rules RENAME COLUMN content TO moved")
             try:
                 sim.webhook(41)
@@ -326,8 +327,7 @@ def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # no
                 assert sim.result()["result"]["status"] == "completed"
             finally:
                 app._exec("ALTER TABLE global_rules RENAME COLUMN moved TO content")
-            fallback = render_operator_instructions("From the YAML.")
-            assert call.body["messages"][-2]["content"].endswith(fallback)
+            assert call.body["messages"][-2]["content"].endswith(block)
     finally:
         app.set_global_review_overrides({})
         for rule in globals_:
@@ -336,6 +336,116 @@ def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # no
             index.delete_review_context(context.id)
         with index._cursor() as cur:
             cur.execute("DELETE FROM learned_rules")
+
+
+@pytest.fixture
+def dashboard(database):
+    """Change what the dashboard stores and restore it afterwards."""
+    _, app, _ = database
+    yield app
+    app.set_global_review_overrides({})
+    app.set_setting("review_model", "")
+    app._exec("DELETE FROM repos")
+
+
+def test_dashboard_settings_apply_without_a_restart(serve, database, dashboard):  # noqa: F811
+    url, app, _ = database
+    yaml = {"walkthrough": False, "min_merge_confidence": 0}
+    # The comment limit does not apply to warnings and blockers.
+    finding = {**json.loads(REPLY)["comments"][0], "severity": "suggestion"}
+    two = json.dumps(
+        {"comments": [finding, {**finding, "line": 8, "title": "Other", "category": "style"}]}
+    )
+    with serve(database=url, review=yaml, filters={"min_severity": "nitpick"}) as sim:
+        sim.webhook(60)
+        call = sim.call()
+        assert call.body["model"] == "reviewer"
+        call.reply(two)
+        result = sim.result()["result"]
+        assert (result["findings"], result["confidence"]["gate_failed"]) == (2, False)
+
+        app.set_setting("review_model", "from-dashboard")
+        app.set_global_review_overrides(
+            {
+                "filter": {"max_comments": 1, "blocked_authors": ["eve"]},
+                "review": {"min_merge_confidence": 5, "review_on_synchronize": False},
+                # Never accepted by the dashboard, so never trusted from it.
+                "llm": {"model": "wrong", "base_url": "http://127.0.0.1:9"},
+                "commands": {"blocked_users": ["dev"]},
+            }
+        )
+        assert sim.webhook(61, "synchronize")[1]["status"] == "ignored"
+        assert sim.webhook(61, sender="eve")[1]["status"] == "ignored"
+        sim.comment(61, "@miracodeai review")
+        call = sim.call()
+        assert call.body["model"] == "from-dashboard"
+        call.reply(two)
+        result = sim.result()["result"]
+        assert (result["findings"], result["confidence"]["gate_failed"]) == (1, True)
+
+        # An outage or an unusable value must not silently open the gate.
+        sim.expected_error = "using the last known: database query failed"
+        app._exec("ALTER TABLE settings RENAME COLUMN value TO moved")
+        try:
+            assert sim.webhook(62, sender="eve")[1]["status"] == "ignored"
+        finally:
+            app._exec("ALTER TABLE settings RENAME COLUMN moved TO value")
+        app.set_global_review_overrides({"review": {"min_merge_confidence": 9}})
+        sim.webhook(62)
+        call = sim.call()
+        assert call.body["model"] == "from-dashboard"
+        call.reply(two)
+        assert sim.result()["result"]["confidence"]["gate_failed"] is True
+
+
+def test_dashboard_limit_admits_waiting_reviews(serve, database, dashboard):  # noqa: F811
+    url, app, _ = database
+    with serve(database=url, review={"max_concurrent_reviews": 0}) as sim:
+        app.set_global_review_overrides({"review": {"max_concurrent_reviews": 1}})
+        sim.webhook(63)
+        first = sim.call()
+        sim.webhook(64)
+        time.sleep(0.2)
+        assert sim.calls.empty()
+        app.set_global_review_overrides({"review": {"max_concurrent_reviews": 2}})
+        sim.webhook(63, "synchronize")  # Same commit, so only the limit changes.
+        second = sim.call()
+        first.reply()
+        second.reply()
+        assert {sim.result()["pr"]["number"] for _ in range(2)} == {63, 64}
+
+
+def test_repository_branch_policy(serve, database, dashboard):  # noqa: F811
+    url, app, _ = database
+    from mira.config import MiraConfig
+    from mira.platforms.base_branch_policy import base_branch_is_filtered
+
+    app.register_repo("demo", "repo", 17)
+    filters = {
+        "allowed_base_branches": ["main"],
+        "allowed_base_branch_overrides": {"Demo/Repo": ["yaml"]},
+    }
+    config = MiraConfig.model_validate({"filter": filters})
+    policies = [
+        "",
+        '{"mode": "inherit", "branches": []}',
+        '{"mode": "disable"}',
+        '{"mode": "override", "branches": ["release/*", " dev "]}',
+        '{"mode": "override", "branches": []}',
+        '{"mode": "override", "branches": [""]}',
+        '{"mode": "other"}',
+        "not json",
+    ]
+    with serve(database=url, filters=filters) as sim:
+        sim.expected_error = "branch policy ignored for demo/repo"
+        number = 100
+        for policy in policies:
+            app.set_repo_base_branch_policy("demo", "repo", policy)
+            for branch in ["main", "yaml", "release/1/x", "dev"]:
+                number += 1
+                expected = base_branch_is_filtered("demo/repo", branch, config, policy)
+                status = sim.webhook(number, branch=branch)[1]["status"]
+                assert (status == "ignored") == expected, (policy, branch)
 
 
 def forget(index):

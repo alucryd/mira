@@ -7,6 +7,7 @@ use crate::{
     learn,
     model::Usage,
     resolve,
+    settings::Settings,
     store::Record,
     webhook::Trigger,
 };
@@ -83,6 +84,7 @@ struct Dispatcher {
     shared: Arc<Shared>,
     tx: mpsc::Sender<Command>,
     scheduler: Scheduler,
+    limit: usize,
     seen: Deliveries,
     pending: HashMap<PullRequest, Job>,
     workers: HashMap<Id, Worker>,
@@ -95,6 +97,10 @@ impl Dispatcher {
     fn delivery(&mut self, trigger: Trigger) -> &'static str {
         if self.seen.duplicate(trigger.delivery) {
             return "ignored";
+        }
+        if trigger.limit != self.limit {
+            self.limit = trigger.limit;
+            self.apply(Event::Resize { limit: self.limit }, Job::default());
         }
         let pr = trigger.pr;
         if let Some((verb, actor)) = trigger.command {
@@ -220,8 +226,10 @@ pub(crate) async fn serve(
     mut rx: mpsc::Receiver<Command>,
     stop: oneshot::Receiver<()>,
 ) {
+    let limit = shared.settings("").await.limit;
     let mut dispatcher = Dispatcher {
-        scheduler: Scheduler::new(shared.limit),
+        scheduler: Scheduler::new(limit),
+        limit,
         shared,
         tx,
         seen: Deliveries::default(),
@@ -252,13 +260,19 @@ pub(crate) async fn serve(
     while dispatcher.tasks.join_next().await.is_some() {}
 }
 
-async fn eligible(shared: &Shared, pr: &PullRequest, state: &State, manual: bool) -> bool {
+async fn eligible(
+    shared: &Shared,
+    settings: &Settings,
+    pr: &PullRequest,
+    state: &State,
+    manual: bool,
+) -> bool {
     if state.merged || state.state != "open" {
         return false;
     }
     let body = state.body.as_deref();
     manual
-        || shared
+        || settings
             .policy
             .skip(
                 &pr.repo,
@@ -279,17 +293,17 @@ async fn review(
     mut cancelled: oneshot::Receiver<()>,
 ) -> Result<Value> {
     let github = &shared.github;
-    let (token, state) = tokio::select! {
+    let (token, state, settings) = tokio::select! {
         biased;
         _=&mut cancelled=>return Ok(json!({"status":"cancelled"})),
         result=async{
             let token=github.token(job.installation).await?;
             let state=github.state(&pr,&token).await?;
             tx.send(Command::Head(run,state.head.sha.clone())).await.map_err(|_|"scheduler stopped")?;
-            Result::Ok((token,state))
+            Result::Ok((token,state,shared.settings(&pr.repo).await))
         }=>result?,
     };
-    if !eligible(&shared, &pr, &state, job.manual).await {
+    if !eligible(&shared, &settings, &pr, &state, job.manual).await {
         return Ok(json!({"status":"skipped"}));
     }
     let only = if job.rest {
@@ -319,7 +333,7 @@ async fn review(
     let processed = tokio::select! {
         biased;
         _=&mut cancelled=>Ok((json!({"status":"cancelled"}),Check::cancelled(),None)),
-        result=analyze(&shared,&target,&state,job.manual,only)=>result,
+        result=analyze(&shared,&settings,&target,&state,job.manual,only)=>result,
     };
     let (mut output, check, record) = processed.unwrap_or_else(|reason| {
         (
@@ -328,7 +342,7 @@ async fn review(
             None,
         )
     });
-    if shared.publish || shared.walkthrough {
+    if shared.publish || settings.walkthrough {
         output["conclusion"] = json!(check.conclusion);
     }
     if let Some(start) = started {
@@ -369,6 +383,7 @@ async fn review(
 
 async fn analyze(
     shared: &Shared,
+    settings: &Settings,
     target: &Target<'_>,
     state: &State,
     manual: bool,
@@ -379,35 +394,52 @@ async fn analyze(
     let github = target.github;
     let pr = target.pr;
     let diff = github.diff(pr, target.token).await?;
-    let mut cfg = shared.configured(pr).await;
+    let mut cfg = settings.config.clone();
+    // Like Python, review without the rules if they cannot be read.
+    if let Some(store) = &shared.store {
+        match store.guidance(pr).await {
+            Ok((learned, custom)) => {
+                cfg.learned_rules = learned;
+                cfg.custom_rules = custom;
+            }
+            Err(reason) => {
+                eprintln!(
+                    "Mira rules not loaded for {}#{}: {reason}",
+                    pr.repo, pr.number
+                )
+            }
+        }
+    }
     cfg.title = state.title.clone();
     cfg.description = state.body.clone().unwrap_or_default();
     cfg.only_paths = only;
-    let instructions = cfg.instructions().to_owned();
     let plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
     let usage = Usage::default();
     // A failure here leaves threads open and must not stop the review.
-    let resolution = if shared.auto_resolve {
+    let resolution = if settings.auto_resolve {
         Some(
-            resolve::run(shared, target, &instructions, &usage)
+            resolve::run(shared, settings, target, &usage)
                 .await
                 .unwrap_or_else(|reason| json!({"error":reason})),
         )
     } else {
         None
     };
-    let report = shared.model.review(plan, shared.walkthrough, usage).await?;
+    let report = settings
+        .model
+        .review(plan, settings.walkthrough, usage)
+        .await?;
     let outcome = &report.outcome;
     let skipped = outcome.skip_reason.is_some();
     let all_failed = outcome.failed_chunks > 0 && outcome.failed_chunks == outcome.total_chunks;
-    let threads = if !skipped && !all_failed && (shared.publish || shared.walkthrough) {
+    let threads = if !skipped && !all_failed && (shared.publish || settings.walkthrough) {
         target.threads().await.ok()
     } else {
         Some(vec![])
     };
-    let review = Review::prepare(&report, threads.as_deref(), shared.minimum);
+    let review = Review::prepare(&report, threads.as_deref(), settings.minimum);
     let latest = github.state(pr, target.token).await?;
-    if latest.head.sha != target.sha || !eligible(shared, pr, &latest, manual).await {
+    if latest.head.sha != target.sha || !eligible(shared, settings, pr, &latest, manual).await {
         return Ok((json!({"status":"stale"}), Check::cancelled(), None));
     }
     let receipt = if !shared.publish {
@@ -445,11 +477,11 @@ async fn analyze(
                 lines_changed: diff.lines().filter(|l| l.starts_with(['+', '-'])).count(),
                 tokens: report.usage.tokens(),
                 duration: started.elapsed(),
-                outcome: receipt.outcome(&report, review.kept.len(), shared.model.name()),
+                outcome: receipt.outcome(&report, review.kept.len(), settings.model.name()),
                 reviewed_sha: complete.then(|| target.sha.to_owned()),
             }
         });
-    let check = Check::evaluate(&report, &review, delivery, shared.walkthrough);
+    let check = Check::evaluate(&report, &review, delivery, settings.walkthrough);
     let status = if interrupted {
         return Ok((json!({"status":"stale"}), check, record));
     } else if outcome.failed_chunks > 0 {

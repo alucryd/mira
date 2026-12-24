@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub(crate) struct Settings {
     base_url: String,
@@ -44,6 +44,7 @@ impl Default for Settings {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Model {
     settings: Settings,
     url: String,
@@ -112,6 +113,11 @@ impl Model {
             key,
             http,
         })
+    }
+
+    pub fn renamed(mut self, name: &str) -> Self {
+        self.settings.model = name.into();
+        self
     }
 
     pub fn name(&self) -> &str {

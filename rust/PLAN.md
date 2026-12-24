@@ -159,11 +159,18 @@ one at a time.
   the undocumented `MIRA_FEEDBACK_*` and `MIRA_HUMAN_SYNTH_*` variables are ignored.
 - Record merge contributions, pull request lifecycle and human review events for
   the dashboard's statistics. Only Python does this today.
-- Complete [configuration](../src/mira/config.py) precedence tests for deployment
-  YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
-  environment fallbacks. Keep commands, model execution, author metadata,
-  trusted instructions, global review capacity and merge threshold under
-  operator control.
+- Done. [Dashboard settings](README.md#change-settings-in-the-dashboard) replace
+  the YAML's at runtime, including the review model and each repository's branch
+  policy. Intentional difference: a failed read keeps the last usable settings
+  instead of falling back to the YAML.
+- Send `review_reasoning_effort` and the dashboard's thinking mode to the model.
+  Python defaults to `medium`. Rust sends nothing, so the endpoint decides.
+- Decide on repository `.mira.yaml` files. The root README documents them, but
+  Python's server never fetches them. It only looks in its own working directory.
+  Reading them would be a new feature. Take them from the base branch, so a pull
+  request cannot change its own review, and keep commands, model execution,
+  author metadata, trusted instructions, global review capacity and the merge
+  threshold under operator control.
 - Finish grounded summary regeneration, full walkthrough rendering, verification
   and security passes. Verify cancellation of every additional model call.
 
