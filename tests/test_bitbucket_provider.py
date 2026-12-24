@@ -1014,7 +1014,12 @@ class TestReviewBuildStatus:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("conclusion", "state"),
-        [("success", "SUCCESSFUL"), ("failure", "FAILED"), ("neutral", "SUCCESSFUL")],
+        [
+            ("success", "SUCCESSFUL"),
+            ("failure", "FAILED"),
+            ("neutral", "SUCCESSFUL"),
+            ("cancelled", "STOPPED"),
+        ],
     )
     async def test_finish_overwrites_same_key(self, conclusion, state):
         handler, calls = self._capture()

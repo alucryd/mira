@@ -486,7 +486,13 @@ class TestRegistry:
 
 
 @pytest.mark.parametrize(
-    ("conclusion", "state"), [("failure", "failed"), ("success", "success"), ("neutral", "skipped")]
+    ("conclusion", "state"),
+    [
+        ("failure", "failed"),
+        ("success", "success"),
+        ("neutral", "skipped"),
+        ("cancelled", "canceled"),
+    ],
 )
 async def test_commit_status_on_source_project(conclusion, state):
     calls = []

@@ -248,8 +248,9 @@ class TestCheckRuns:
         with _patch(handler):
             await provider.finish_check_run(pr_info, 0, "failure", summary="It failed")
             await provider.finish_check_run(pr_info, 0, "neutral", summary="Warnings")
+            await provider.finish_check_run(pr_info, 0, "cancelled", summary="Cancelled")
         # Forgejo statuses have no neutral state: neutral renders as success.
-        assert [j["state"] for j in seen] == ["failure", "success"]
+        assert [j["state"] for j in seen] == ["failure", "success", "failure"]
         assert all(j["context"] == "Mira" for j in seen)
         assert seen[0]["description"] == "It failed"
 

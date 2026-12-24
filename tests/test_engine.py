@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1103,6 +1104,64 @@ class TestCheckRunLifecycle:
             provider=mock_provider,
             dry_run=dry_run,
         )
+
+    async def test_cancellation_during_check_creation_closes_old_check(
+        self, mock_llm, mock_provider
+    ):
+        info = replace(mock_provider.get_pr_info.return_value, head_sha="old")
+        mock_provider.get_pr_info.return_value = info
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def create(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return 42
+
+        mock_provider.start_check_run.side_effect = create
+        engine = self._engine(mock_llm, mock_provider)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            review = tasks.create_task(engine.review_pr(info.url))
+            await started.wait()
+            review.cancel()
+            release.set()
+        assert review.cancelled()
+        mock_provider.get_pr_diff.assert_not_awaited()
+        assert mock_provider.finish_check_run.await_args.args == (info, 42, "cancelled")
+
+    async def test_cancel_review_stops_parallel_model_work(self, mock_llm, mock_provider):
+        info = replace(mock_provider.get_pr_info.return_value, head_sha="old")
+        mock_provider.get_pr_info.return_value = info
+        mock_provider.get_all_bot_threads.return_value = []
+        mock_provider.start_check_run.return_value = 42
+        mock_provider.find_bot_comment.return_value = 123
+        engine = self._engine(mock_llm, mock_provider)
+        started = {name: asyncio.Event() for name in ("walkthrough", "overlap", "chunk")}
+        stopped = set()
+
+        def hanging(name):
+            async def run(*args, **kwargs):
+                started[name].set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.add(name)
+
+            return run
+
+        mock_llm.walkthrough = hanging("walkthrough")
+        mock_llm.review = hanging("chunk")
+        engine._detect_overlaps_safe = hanging("overlap")
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            review = tasks.create_task(engine.review_pr(info.url))
+            await asyncio.gather(*(event.wait() for event in started.values()))
+            review.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await review
+        assert stopped == set(started)
+        mock_provider.post_review.assert_not_awaited()
+        assert mock_provider.finish_check_run.await_args.args == (info, 42, "cancelled")
+        assert "cancelled" in mock_provider.update_comment.await_args.args[2]
 
     async def test_gate_uses_final_score_and_keeps_findings(self, mock_llm, mock_provider):
         info = replace(mock_provider.get_pr_info.return_value, head_sha="abc")

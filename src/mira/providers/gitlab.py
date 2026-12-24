@@ -214,7 +214,12 @@ class GitLabProvider(BaseProvider):
     ) -> None:
         if run_id is None or not pr_info.head_sha:
             return
-        state = {"success": "success", "failure": "failed", "neutral": "skipped"}[conclusion]
+        state = {
+            "success": "success",
+            "failure": "failed",
+            "neutral": "skipped",
+            "cancelled": "canceled",
+        }[conclusion]
         await self._post_commit_status(pr_info, state, summary or title)
 
     async def get_repo_permission(
