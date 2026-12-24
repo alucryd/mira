@@ -128,8 +128,8 @@ Python dashboard replace those in the deployment YAML.
 - **Settings page:** every `filter` and `review` option Rust supports. Lists
   replace the YAML's list. Endpoints, credentials and `commands` come only from
   the YAML.
-- **Models page:** the review model, which Rust uses for every request. Thinking
-  mode, the API style and the other models are ignored.
+- **Models page:** the review model, which Rust uses for every request, and the
+  [thinking mode](#thinking-mode). The API style and the other models are ignored.
 - **Review Policy tab of a repository:** its destination branches for automatic
   reviews.
 
@@ -244,6 +244,20 @@ Rust continues from Python's progress in the same way. Back up the database firs
   GitHub accepted some findings. Comment IDs are stored as 0.
 - `last_reviewed_sha` moves only after a complete, delivered review. Python then
   re-reads more code after a partial review, but never skips unreviewed changes.
+
+### Thinking mode
+
+As in Python, reviews, walkthroughs and questions ask the model to think with
+`reasoning_effort: medium`. Set `llm.review_reasoning_effort` to `low`, `high`,
+`xhigh`, `max` or `off`, or choose a mode in the dashboard. Fix verification,
+thread replies and rule learning never ask for thinking.
+
+- `llm.temperature` is not sent while thinking, because some models refuse it.
+- If the endpoint answers 400 and mentions reasoning, Mira logs it and continues
+  without thinking for that model and mode until it restarts.
+- Thinking uses up `llm.max_tokens` and `llm.request_timeout`. A reply cut off by
+  a budget below 16,384 tokens is retried once at 16,384. Raise both for slow
+  local models, or set the mode to `off`.
 
 ### Controlling load
 

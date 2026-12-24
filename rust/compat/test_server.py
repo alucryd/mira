@@ -39,12 +39,12 @@ class Call:
         self.response = queue.Queue()
         self.disconnected = threading.Event()
 
-    def reply(self, content=REPLY, status=200):
+    def reply(self, content=REPLY, status=200, finish="stop"):
         self.response.put(
             (
                 status,
                 {
-                    "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                    "choices": [{"message": {"content": content}, "finish_reason": finish}],
                     "usage": {"prompt_tokens": 33, "completion_tokens": 12},
                 },
             )
@@ -1222,3 +1222,68 @@ def test_comment_that_starts_a_thread_is_answered_in_place(serve):
         assert sim.writes[0][0] == REPLIES.replace("100", "900")
         time.sleep(0.1)
         assert sim.resolved == [] and sim.graphql == []
+
+
+def test_reviews_and_questions_think(serve):
+    with serve(publish=True) as sim:
+        sim.files = {"src/cart.rs": "one\ntwo\n"}
+        add_thread(sim, "open")
+        sim.webhook(1)
+        verify = sim.call()
+        verify.reply(verdicts(open=False))
+        review = sim.call()
+        review.reply()
+        summary = sim.call()
+        summary.reply("{}")
+        sim.result()
+        before = len(sim.writes)
+        sim.comment(1, "@miracodeai why?")
+        question = sim.call()
+        question.reply("Because.")
+        sim.wait_writes(before + 1)
+        for call in (review, summary, question):
+            assert call.body["reasoning_effort"] == "medium" and "temperature" not in call.body
+        assert "reasoning_effort" not in verify.body and verify.body["temperature"] == 0
+
+
+def test_thinking_refused_by_the_endpoint(serve):
+    llm = {"review_reasoning_effort": "high", "max_retries": 1, "temperature": 0.4}
+    with serve(llm=llm, review={"walkthrough": False}) as sim:
+        sim.expected_error = "refused thinking mode"
+        sim.webhook(1)
+        call = sim.call()
+        assert call.body["reasoning_effort"] == "high"
+        call.reply("private: Reasoning_effort is unsupported", status=400)
+        for number in (1, 2):
+            if number == 2:
+                sim.webhook(2)
+            call = sim.call()
+            assert "reasoning_effort" not in call.body and call.body["temperature"] == 0.4
+            call.reply()
+            assert sim.result()["result"]["status"] == "completed"
+
+
+def test_thinking_can_be_disabled(serve):
+    with serve(llm={"review_reasoning_effort": "off"}) as sim:
+        sim.webhook(1)
+        call = sim.call()
+        assert "reasoning_effort" not in call.body and call.body["temperature"] == 0.2
+        # Without thinking a refusal is an ordinary failure.
+        call.reply("reasoning", status=400)
+        assert sim.result()["result"]["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("second", ["stop", "length"])
+def test_cut_off_reply_gets_one_larger_budget(serve, second):
+    with serve(llm={"max_tokens": 2048, "max_retries": 1}) as sim:
+        sim.webhook(1)
+        call = sim.call()
+        assert call.body["max_tokens"] == 2048
+        call.reply("{", finish="length")
+        call = sim.call()
+        assert (call.body["max_tokens"], call.body["reasoning_effort"]) == (16384, "medium")
+        call.reply(finish=second)
+        result = sim.result()["result"]
+        assert result["status"] == ("completed" if second == "stop" else "incomplete")
+        assert result["token_usage"]["prompt_tokens"] == 66
+        assert sim.calls.empty()

@@ -163,8 +163,11 @@ one at a time.
   the YAML's at runtime, including the review model and each repository's branch
   policy. Intentional difference: a failed read keeps the last usable settings
   instead of falling back to the YAML.
-- Send `review_reasoning_effort` and the dashboard's thinking mode to the model.
-  Python defaults to `medium`. Rust sends nothing, so the endpoint decides.
+- Done. [Thinking mode](README.md#thinking-mode) matches Python, including each
+  provider's own fields and the larger budget after a cut-off reply.
+- Port the rest of [the provider table](../src/mira/llm/providers.json) for hosted
+  endpoints: model prefixes, extra headers, `max_completion_tokens` and prompt
+  caching. Also `fallback_model` and lowering an output budget the endpoint refuses.
 - Decide on repository `.mira.yaml` files. The root README documents them, but
   Python's server never fetches them. It only looks in its own working directory.
   Reading them would be a new feature. Take them from the base branch, so a pull

@@ -5,9 +5,21 @@ use mira_core::review::{Message, Outcome, Plan, review_object};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::OnceLock;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
+
+/// Output budget for one more try after a reply was cut off.
+const RETRY_TOKENS: u32 = 16384;
+
+/// Python's table of provider quirks, matched by endpoint.
+// shortcut: only the thinking fields are used. Port the headers, model prefixes
+// and token field too when hosted providers need to work.
+static PROVIDERS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../src/mira/llm/providers.json"))
+        .expect("valid embedded providers")
+});
 
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -15,6 +27,7 @@ pub(crate) struct Settings {
     base_url: String,
     model: String,
     review_model: Option<String>,
+    review_reasoning_effort: Option<String>,
     api_key_env: String,
     temperature: f64,
     max_tokens: u32,
@@ -31,6 +44,7 @@ impl Default for Settings {
             base_url: String::new(),
             model: String::new(),
             review_model: None,
+            review_reasoning_effort: None,
             api_key_env: String::new(),
             temperature: 0.2,
             max_tokens: 16384,
@@ -50,6 +64,9 @@ pub(crate) struct Model {
     url: String,
     key: Option<String>,
     http: Client,
+    provider: &'static Value,
+    /// Models and efforts the endpoint refused, so each is only tried once.
+    refused: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 #[derive(Default, Serialize)]
@@ -66,6 +83,12 @@ pub(crate) struct Report {
     pub chunk_paths: Vec<Vec<String>>,
     pub summary: Option<String>,
     pub score: Option<Score>,
+}
+
+fn extend(body: &mut Value, extra: &Value) {
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        body[key] = value.clone();
+    }
 }
 
 impl Usage {
@@ -107,17 +130,60 @@ impl Model {
                     .ok_or("missing model API key")?,
             )
         };
+        let endpoint = settings.base_url.trim_end_matches('/');
+        let provider = PROVIDERS
+            .as_object()
+            .and_then(|all| all.values().find(|p| p["base_url"] == endpoint))
+            .unwrap_or(&Value::Null);
         Ok(Self {
             settings,
             url,
             key,
             http,
+            provider,
+            refused: Arc::default(),
         })
     }
 
-    pub fn renamed(mut self, name: &str) -> Self {
-        self.settings.model = name.into();
+    /// Apply the dashboard's choices. Empty means unset.
+    pub fn with(mut self, name: &str, effort: &str) -> Self {
+        if !name.is_empty() {
+            self.settings.model = name.into();
+        }
+        if !effort.is_empty() {
+            self.settings.review_reasoning_effort = Some(effort.into());
+        }
         self
+    }
+
+    /// How hard to think. Defaults to medium, as in Python.
+    fn effort(&self) -> Option<&str> {
+        let effort = self.settings.review_reasoning_effort.as_deref();
+        let effort = effort.filter(|s| !s.is_empty()).unwrap_or("medium");
+        (effort != "off").then_some(effort)
+    }
+
+    /// The request without thinking, using the provider's switch if it has one.
+    fn plain(&self, body: &Value) -> Value {
+        let mut body = body.clone();
+        // A refusal covers the switch too, unless it is a separate field.
+        let model = &self.settings.model;
+        if self.provider["reasoning_on_payload"].is_object()
+            || !self.refused.lock().unwrap().iter().any(|(m, _)| m == model)
+        {
+            extend(&mut body, &self.provider["reasoning_off_payload"]);
+        }
+        body
+    }
+
+    fn thinking(&self, body: &Value, effort: &str) -> Value {
+        let mut body = body.clone();
+        let mapped = self.provider["reasoning_effort_map"][effort].as_str();
+        body["reasoning_effort"] = json!(mapped.unwrap_or(effort));
+        extend(&mut body, &self.provider["reasoning_on_payload"]);
+        // Some models refuse a custom temperature while thinking.
+        body.as_object_mut().unwrap().remove("temperature");
+        body
     }
 
     pub fn name(&self) -> &str {
@@ -215,7 +281,7 @@ impl Model {
     }
 
     // Only return locally constructed failure codes. Never log upstream bodies.
-    /// Defaults to the configured temperature.
+    /// Without a temperature this uses the review settings, including thinking.
     pub async fn complete(
         &self,
         mut messages: Vec<Message>,
@@ -231,13 +297,23 @@ impl Model {
             last.content
                 .push_str("\n\nRespond with a JSON object only. No markdown fences, no prose.");
         }
-        let mut body = json!({"model":settings.model,"messages":messages,
+        let mut base = json!({"model":settings.model,"messages":messages,
             "temperature":temperature.unwrap_or(settings.temperature),"max_tokens":settings.max_tokens});
         if json_mode {
-            body["response_format"] = json!({"type":"json_object"});
+            base["response_format"] = json!({"type":"json_object"});
         }
+        let key = |effort: &str| (settings.model.clone(), effort.to_owned());
+        let mut effort = self
+            .effort()
+            .filter(|e| temperature.is_none() && !self.refused.lock().unwrap().contains(&key(e)));
+        let mut body = match effort {
+            Some(effort) => self.thinking(&base, effort),
+            None => self.plain(&base),
+        };
+        let mut cut_off = false;
+        let mut attempt = 0;
         let mut wait = settings.retry_min_wait.min(settings.retry_max_wait);
-        for attempt in 0..settings.max_retries {
+        loop {
             usage.attempts.fetch_add(1, Relaxed);
             let mut request = self
                 .http
@@ -264,10 +340,32 @@ impl Model {
                         Relaxed,
                     );
                     let choice = &data["choices"][0];
-                    if matches!(
-                        choice["finish_reason"].as_str(),
-                        Some("length" | "content_filter")
-                    ) {
+                    let reason = choice["finish_reason"].as_str();
+                    if reason == Some("length") && !cut_off {
+                        cut_off = true;
+                        // Thinking counts against the output budget. If it used
+                        // nearly all of it, more room does not help.
+                        let used = &data["usage"];
+                        let thought = used["completion_tokens_details"]["reasoning_tokens"]
+                            .as_u64()
+                            .unwrap_or(0);
+                        let total = used["completion_tokens"].as_u64().unwrap_or(0);
+                        let stop = effort.is_some()
+                            && thought > 0
+                            && thought.saturating_mul(10) >= total.saturating_mul(9)
+                            && self.provider["reasoning_off_payload"].is_object();
+                        let raise = settings.max_tokens < RETRY_TOKENS;
+                        if stop {
+                            body = self.plain(&base);
+                        }
+                        if raise {
+                            body["max_tokens"] = json!(RETRY_TOKENS);
+                        }
+                        if stop || raise {
+                            continue;
+                        }
+                    }
+                    if matches!(reason, Some("length" | "content_filter")) {
                         return Err("truncated or filtered model response".into());
                     }
                     let content = choice["message"]["content"]
@@ -278,6 +376,20 @@ impl Model {
                 Ok(response) => {
                     let status = response.status();
                     failure = format!("model HTTP {}", status.as_u16());
+                    if status == StatusCode::BAD_REQUEST
+                        && let Some(refused) = effort
+                    {
+                        let bytes = limited_body(response, 1024 * 1024).await?;
+                        let text = String::from_utf8_lossy(&bytes).to_lowercase();
+                        if !text.contains("reasoning") {
+                            return Err(failure);
+                        }
+                        eprintln!("Mira model refused thinking mode, continuing without it");
+                        self.refused.lock().unwrap().insert(key(refused));
+                        effort = None;
+                        body = self.plain(&base);
+                        continue;
+                    }
                     if !status.is_server_error()
                         && !matches!(
                             status,
@@ -308,12 +420,70 @@ impl Model {
                 }
                 Err(_) => return Err("model request failed".into()),
             }
-            if attempt + 1 == settings.max_retries {
+            attempt += 1;
+            if attempt == settings.max_retries {
                 return Err(failure);
             }
             tokio::time::sleep(Duration::from_secs(delay)).await;
             wait = wait.saturating_mul(2).min(settings.retry_max_wait);
         }
-        Err("no model attempts configured".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(base_url: &str, effort: &str) -> Model {
+        let settings = Settings {
+            base_url: base_url.into(),
+            model: "m".into(),
+            ..Settings::default()
+        };
+        Model::new(settings, Client::new())
+            .unwrap()
+            .with("", effort)
+    }
+
+    #[test]
+    fn thinking_follows_the_provider() {
+        let base = json!({"temperature":0.2});
+        let send = |url: &str, effort: &str| {
+            let model = model(url, effort);
+            match model.effort() {
+                Some(effort) => model.thinking(&base, effort),
+                None => model.plain(&base),
+            }
+        };
+        let local = "http://localhost:1/v1";
+        assert_eq!(send(local, ""), json!({"reasoning_effort":"medium"}));
+        assert_eq!(send(local, "max"), json!({"reasoning_effort":"max"}));
+        assert_eq!(send(local, "off"), base);
+        let router = "https://openrouter.ai/api/v1/";
+        assert_eq!(send(router, "max"), json!({"reasoning_effort":"xhigh"}));
+        assert_eq!(
+            send(router, "off"),
+            json!({"temperature":0.2,"reasoning":{"enabled":false}})
+        );
+        assert_eq!(
+            send("https://api.deepseek.com", "medium"),
+            json!({"reasoning_effort":"high","thinking":{"type":"enabled"}})
+        );
+    }
+
+    #[test]
+    fn a_refusal_covers_a_shared_switch() {
+        for (url, expected) in [
+            ("https://openrouter.ai/api/v1", json!({})),
+            (
+                "https://api.deepseek.com",
+                json!({"thinking":{"type":"disabled"}}),
+            ),
+        ] {
+            let model = model(url, "");
+            let refused = ("m".into(), "medium".into());
+            model.refused.lock().unwrap().insert(refused);
+            assert_eq!(model.plain(&json!({})), expected);
+        }
     }
 }

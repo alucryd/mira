@@ -345,6 +345,7 @@ def dashboard(database):
     yield app
     app.set_global_review_overrides({})
     app.set_setting("review_model", "")
+    app.set_setting("review_thinking_mode", "")
     app._exec("DELETE FROM repos")
 
 
@@ -359,12 +360,13 @@ def test_dashboard_settings_apply_without_a_restart(serve, database, dashboard):
     with serve(database=url, review=yaml, filters={"min_severity": "nitpick"}) as sim:
         sim.webhook(60)
         call = sim.call()
-        assert call.body["model"] == "reviewer"
+        assert (call.body["model"], call.body["reasoning_effort"]) == ("reviewer", "medium")
         call.reply(two)
         result = sim.result()["result"]
         assert (result["findings"], result["confidence"]["gate_failed"]) == (2, False)
 
         app.set_setting("review_model", "from-dashboard")
+        app.set_setting("review_thinking_mode", "high")
         app.set_global_review_overrides(
             {
                 "filter": {"max_comments": 1, "blocked_authors": ["eve"]},
@@ -379,6 +381,7 @@ def test_dashboard_settings_apply_without_a_restart(serve, database, dashboard):
         sim.comment(61, "@miracodeai review")
         call = sim.call()
         assert call.body["model"] == "from-dashboard"
+        assert call.body["reasoning_effort"] == "high"
         call.reply(two)
         result = sim.result()["result"]
         assert (result["findings"], result["confidence"]["gate_failed"]) == (1, True)
