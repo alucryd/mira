@@ -10,6 +10,8 @@ from mira.index.manifests import (
     ParsedPackage,
     _is_lockfile_path,
     is_manifest,
+    parse_cargo_lock,
+    parse_cargo_toml,
     parse_composer_json,
     parse_composer_lock,
     parse_dockerfile,
@@ -149,6 +151,61 @@ require (
         pkgs = parse_go_mod(content, "go.mod")
         assert len(pkgs) == 1
         assert pkgs[0].name == "github.com/foo/bar"
+
+
+class TestCargo:
+    def test_manifest(self):
+        pkgs = parse_cargo_toml(
+            """
+[package]
+name = "app"
+[dependencies]
+serde = "1"
+exact = "=1.2.3"
+renamed = { package = "real-name", version = "0.4" }
+local = { path = "../local" }
+shared.workspace = true
+forked = { git = "https://example.com/forked", version = "=1.0.0" }
+[dev-dependencies]
+tempfile = "3"
+[target.'cfg(unix)'.dependencies]
+nix = "0.29"
+[workspace.dependencies]
+shared = { version = "2", features = ["x"] }
+""",
+            "Cargo.toml",
+        )
+        assert {(p.name, p.version, p.is_dev, p.scan_eligible) for p in pkgs} == {
+            ("serde", "1", False, False),
+            ("exact", "=1.2.3", False, True),
+            ("real-name", "0.4", False, False),
+            ("forked", "=1.0.0", False, False),
+            ("tempfile", "3", True, False),
+            ("nix", "0.29", False, False),
+            ("shared", "2", False, False),
+        }
+        assert {p.kind for p in pkgs} == {"rust"}
+
+    def test_lockfile(self):
+        crates_io = "registry+https://github.com/rust-lang/crates.io-index"
+        sources = {"own": None, "serde": crates_io, "private": "registry+https://example.com/index"}
+        content = "version = 4\n" + "".join(
+            f'[[package]]\nname = "{name}"\nversion = "1.0.1"\n'
+            + (f'source = "{source}"\n' if source else "")
+            for name, source in sources.items()
+        )
+        pkgs = parse_cargo_lock(content, "Cargo.lock")
+        assert [(p.name, p.version, p.scan_eligible) for p in pkgs] == [
+            ("serde", "1.0.1", True),
+            ("private", "1.0.1", False),
+        ]
+
+    def test_invalid_toml_returns_empty(self):
+        assert parse_cargo_toml("[", "Cargo.toml") == parse_cargo_lock("[", "Cargo.lock") == []
+
+    @pytest.mark.parametrize("path", ["Cargo.toml", "crates/a/Cargo.toml", "Cargo.lock"])
+    def test_dispatch(self, path):
+        assert is_manifest(path) and _is_lockfile_path(path) == path.endswith(".lock")
 
 
 class TestDockerfile:

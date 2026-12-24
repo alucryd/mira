@@ -118,7 +118,7 @@ async def scan_manifest_changes(
 
         for pkg, line_no, line_text in origins:
             eco = osv_ecosystem(pkg.kind)
-            if eco is None:
+            if eco is None or not pkg.scan_eligible:
                 continue
             ver = normalize_version(pkg.version)
             if not ver:

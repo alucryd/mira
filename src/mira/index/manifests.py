@@ -1,7 +1,7 @@
 """Deterministic parsers for package manifest files.
 
 Covers the common formats — package.json, requirements.txt, pyproject.toml,
-go.mod, Dockerfile. Unlike LLM-based extraction, these parsers are precise,
+go.mod, Cargo.toml, Dockerfile. Unlike LLM-based extraction, these parsers are precise,
 zero-cost at inference time, and don't hallucinate versions. Each parser
 returns a list of ``ParsedPackage`` entries; a dispatcher matches file paths
 to the right parser.
@@ -208,6 +208,83 @@ def _split_pep508(spec: str) -> tuple[str, str]:
     if not m:
         return "", ""
     return m.group(1).strip(), m.group(2).strip()
+
+
+# ── Cargo.toml / Cargo.lock ──
+
+_CARGO_EXACT = re.compile(r"=\s*\d+\.\d+\.\d+[0-9A-Za-z.+-]*")
+_CRATES_IO = (
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+)
+
+
+def parse_cargo_toml(content: str, file_path: str) -> list[ParsedPackage]:
+    """Declared crates. Skips local crates and members' ``workspace = true``
+    entries, whose version is in the workspace root.
+
+    Only an exact ``=1.2.3`` may be scanned for vulnerabilities. ``"1"`` accepts
+    any 1.x release, so matching it as a version would report long-fixed issues.
+    """
+    if tomllib is None:
+        return []
+    try:
+        data = tomllib.loads(content)
+    except Exception as exc:
+        logger.debug("Skipping %s (invalid TOML): %s", file_path, exc)
+        return []
+
+    out: list[ParsedPackage] = []
+    targets = data.get("target")
+    tables = [data, data.get("workspace")]
+    tables += targets.values() if isinstance(targets, dict) else []
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+            deps = table.get(section)
+            for name, spec in deps.items() if isinstance(deps, dict) else ():
+                if isinstance(spec, str):
+                    spec = {"version": spec}
+                if not isinstance(spec, dict) or spec.get("workspace") or "path" in spec:
+                    continue
+                version = str(spec.get("version", "")).strip()
+                hosted_elsewhere = any(k in spec for k in ("git", "registry", "registry-index"))
+                out.append(
+                    ParsedPackage(
+                        name=str(spec.get("package", name)),
+                        kind="rust",
+                        version=version,
+                        file_path=file_path,
+                        is_dev=section == "dev-dependencies",
+                        scan_eligible=not hosted_elsewhere
+                        and _CARGO_EXACT.fullmatch(version) is not None,
+                    )
+                )
+    return out
+
+
+def parse_cargo_lock(content: str, file_path: str) -> list[ParsedPackage]:
+    """Resolved crates. The project's own crates have no ``source``."""
+    if tomllib is None:
+        return []
+    try:
+        data = tomllib.loads(content)
+    except Exception as exc:
+        logger.debug("Skipping %s (invalid TOML): %s", file_path, exc)
+        return []
+    return [
+        ParsedPackage(
+            name=pkg["name"],
+            kind="rust",
+            version=pkg["version"],
+            file_path=file_path,
+            # Never send the names of privately hosted crates to OSV.
+            scan_eligible=pkg["source"] in _CRATES_IO,
+        )
+        for pkg in data.get("package") or []
+        if isinstance(pkg, dict) and all(pkg.get(k) for k in ("name", "version", "source"))
+    ]
 
 
 # ── go.mod ──
@@ -554,19 +631,24 @@ _PARSERS: list[tuple[re.Pattern[str], object]] = [
     (re.compile(r"(^|/)uv\.lock$"), parse_uv_lock),
     (re.compile(r"(^|/)poetry\.lock$"), parse_poetry_lock),
     (re.compile(r"(^|/)composer\.lock$"), parse_composer_lock),
+    (re.compile(r"(^|/)Cargo\.lock$"), parse_cargo_lock),
     (_NPM_LOCKFILE, parse_package_lock_json),
     (re.compile(r"(^|/)package\.json$"), parse_package_json),
     (re.compile(r"(^|/)requirements[^/]*\.txt$"), parse_requirements_txt),
     (re.compile(r"(^|/)pyproject\.toml$"), parse_pyproject_toml),
     (re.compile(r"(^|/)go\.mod$"), parse_go_mod),
+    (re.compile(r"(^|/)Cargo\.toml$"), parse_cargo_toml),
     (re.compile(r"(^|/)composer\.json$"), parse_composer_json),
     (re.compile(r"(^|/)(Dockerfile|[^/]+\.Dockerfile)$"), parse_dockerfile),
 ]
 
 
+_LOCKFILE = re.compile(r"(^|/)((uv|poetry|composer|Cargo)\.lock|package-lock\.json)$")
+
+
 def _is_lockfile_path(path: str) -> bool:
     """Heuristic — does this path look like a lockfile (resolved versions)?"""
-    return bool(re.search(r"(^|/)(uv|poetry|composer)\.lock$|(^|/)package-lock\.json$", path))
+    return bool(_LOCKFILE.search(path))
 
 
 def is_manifest(path: str) -> bool:
