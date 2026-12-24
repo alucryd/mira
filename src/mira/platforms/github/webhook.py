@@ -33,6 +33,7 @@ from mira.platforms.handlers import (
     run_pr_merged_learning,
     run_pr_review,
     run_thread_reply,
+    supersede_review,
 )
 from mira.platforms.index_handlers import _get_app_db, run_incremental_index
 from mira.platforms.mentions import (
@@ -474,6 +475,9 @@ async def dispatch_github_event(
     """
     on_skip = skip_recorder(background_tasks, "github", event, payload, delivery_id)
     action = payload.get("action", "")
+    if event == "pull_request" and action == "synchronize":
+        head = (payload.get("pull_request", {}).get("head") or {}).get("sha")
+        supersede_review("github", event, payload, head or payload.get("after", ""))
     cfg = load_config()
 
     # Track PR review lifecycle for every pull_request event (open/close/

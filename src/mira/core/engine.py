@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -623,6 +624,13 @@ class ReviewEngine:
         self._index_was_empty = False
         self._agentic_source_fetcher: SourceFetcher | None = None
         self._agentic_repo_tree: list[str] = []
+        self._walkthrough_notify_task: asyncio.Task[None] | None = None
+        self._walkthrough_task: asyncio.Task[WalkthroughResult | None] | None = None
+
+    @property
+    def head_sha(self) -> str:
+        """The commit actually fetched for this run, including after a queue wait."""
+        return self._pr_info.head_sha if hasattr(self, "_pr_info") else ""
 
     async def _post_placeholder_comment(self, pr_info: PRInfo) -> int | None:
         """Post an immediate 'Reviewing this PR...' comment and return its ID.
@@ -685,6 +693,11 @@ class ReviewEngine:
             "Code Review Completed with Warnings",
             "Review finished, but the walkthrough summary could not be "
             "generated. Findings (if any) were posted as PR/file comments.",
+        ),
+        "cancelled": (
+            "cancelled",
+            "Code Review Cancelled",
+            "Review cancelled before completion. Check the latest commit for the current review.",
         ),
         "review_failed": (
             "failure",
@@ -812,7 +825,7 @@ class ReviewEngine:
     async def _finish_check(
         self, pr_info: PRInfo, run_id: int | None, status_key: str, result: ReviewResult | None
     ) -> None:
-        """Best-effort: complete the check run (success/failure/neutral)."""
+        """Best-effort: complete the check run (success/failure/neutral/cancelled)."""
         if run_id is None:
             return
         conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
@@ -951,9 +964,22 @@ class ReviewEngine:
         pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
 
-        run_id = await self._start_check(pr_info)
+        # A check can already exist remotely before its ID reaches us.
+        # Let the create request finish so cancellation can close it.
+        starting = asyncio.create_task(self._start_check(pr_info))
+        self._placeholder_id: int | None = None
+        run_id = None
         try:
+            run_id = await asyncio.shield(starting)
             result = await self._review_pr(pr_info)
+            await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
+        except asyncio.CancelledError:
+            await self._finish_check(pr_info, await starting, "cancelled", None)
+            if self._placeholder_id is not None:
+                await self._finalize_placeholder(
+                    pr_info, self._placeholder_id, "Review cancelled before completion."
+                )
+            raise
         except ReviewDeliveryError as exc:
             await self._finish_check(
                 pr_info, run_id, self._check_status_key(exc.result), exc.result
@@ -962,7 +988,6 @@ class ReviewEngine:
         except BaseException:
             await self._finish_check(pr_info, run_id, "failure", None)
             raise
-        await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
         return result
 
     async def _review_pr(self, pr_info: PRInfo) -> ReviewResult:
@@ -1014,6 +1039,7 @@ class ReviewEngine:
         if not self.dry_run:
             try:
                 placeholder_id = await self._post_placeholder_comment(pr_info)
+                self._placeholder_id = placeholder_id
             except Exception as exc:
                 logger.warning("Failed to post walkthrough placeholder: %s", exc)
 
@@ -1171,6 +1197,36 @@ class ReviewEngine:
             )
             result.incremental_since = incremental_since
             result.pr_file_count = pr_file_count
+
+            # The final walkthrough must land after the in-progress one, or it gets
+            # overwritten on fast PRs and stays stuck on "in progress".
+            notify_task = getattr(self, "_walkthrough_notify_task", None)
+            if notify_task is not None:
+                with contextlib.suppress(Exception):
+                    await notify_task
+
+            overlaps: list[OverlapFinding] = []
+            if overlap_task is not None:
+                with contextlib.suppress(Exception):
+                    overlaps = await overlap_task
+
+        except _asyncio.CancelledError:
+            # These tasks run alongside the chunk gather. Drain them before
+            # releasing the slot or they can keep using the model and overwrite
+            # the next review's walkthrough.
+            pending = [
+                task
+                for task in (
+                    overlap_task,
+                    self._walkthrough_notify_task,
+                    self._walkthrough_task,
+                )
+                if task is not None
+            ]
+            for task in pending:
+                task.cancel()
+            await _asyncio.gather(*pending, return_exceptions=True)
+            raise
         except BaseException as exc:
             if overlap_task is not None:
                 overlap_task.cancel()
@@ -1218,18 +1274,6 @@ class ReviewEngine:
                     )
 
             raise
-
-        # The final walkthrough must land after the in-progress one, or it gets
-        # overwritten on fast PRs and stays stuck on "in progress".
-        notify_task = getattr(self, "_walkthrough_notify_task", None)
-        if notify_task is not None:
-            with contextlib.suppress(Exception):
-                await notify_task
-
-        overlaps: list[OverlapFinding] = []
-        if overlap_task is not None:
-            with contextlib.suppress(Exception):
-                overlaps = await overlap_task
 
         # Inline comments must anchor to lines in the PR's diff vs base, or
         # GitHub 422s them at posting time and the key-issues table ends up
@@ -1901,6 +1945,7 @@ class ReviewEngine:
 
         # Fire walkthrough early so review_pr can post it before chunk review finishes.
         walkthrough_task = _asyncio.create_task(_generate_walkthrough())
+        self._walkthrough_task = walkthrough_task
 
         # `_walkthrough_notify_task` exposed on self so review_pr can await it
         # before its own final write — otherwise the in-progress update can land

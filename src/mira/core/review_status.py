@@ -10,7 +10,11 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from mira.core.engine import ReviewEngine
+    from mira.models import ReviewResult
 
 logger = logging.getLogger(__name__)
 
@@ -21,10 +25,16 @@ class ReviewStatus:
     pr_number: int
     pr_title: str
     pr_url: str
-    status: str  # "queued", "reviewing", "completed", "failed", "cancelled"
+    status: str  # "queued", "reviewing", "completed", "failed", "cancelled", "superseded"
     started_at: float = 0.0
     finished_at: float = 0.0
     error: str = ""
+
+
+@dataclass
+class _ActiveReview:
+    engine: ReviewEngine
+    task: asyncio.Task[ReviewResult]
 
 
 class ReviewTracker:
@@ -41,6 +51,7 @@ class ReviewTracker:
         self._jobs: dict[str, ReviewStatus] = {}
         self._limit = 0
         self._running = 0
+        self._active: dict[str, _ActiveReview] = {}
         self._waiting: OrderedDict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = (
             OrderedDict()
         )
@@ -66,13 +77,51 @@ class ReviewTracker:
             ready = asyncio.Event()
             job = ReviewStatus(repo, pr_number, pr_title, pr_url, "queued")
             self._jobs[key] = job
-            if self._limit and self._running >= self._limit:
+            # A replacement may have arrived while its predecessor is still
+            # closing model streams and finalizing the old commit check.
+            if key in self._active or (self._limit and self._running >= self._limit):
                 self._waiting[key] = (asyncio.get_running_loop(), ready)
                 logger.info("Queued review for %s (%d waiting)", key, len(self._waiting))
             else:
                 self._admit(job)
                 ready.set()
             return job, ready
+
+    async def run(
+        self, platform: str, repo: str, number: int, engine: ReviewEngine, url: str
+    ) -> ReviewResult | None:
+        """Run the admitted review separately from the webhook's background task."""
+        key = self._key(platform, repo, number)
+        task = asyncio.create_task(engine.review_pr(url))
+        with self._lock:
+            job = self._jobs[key]
+            self._active[key] = _ActiveReview(engine, task)
+        try:
+            result = await task
+            return None if job.status == "superseded" else result
+        except asyncio.CancelledError:
+            parent = asyncio.current_task()
+            if job.status != "superseded" or (parent and parent.cancelling()):
+                raise
+            return None
+
+    def supersede(self, platform: str, repo: str, number: int, head: str) -> None:
+        """Stop an older head, leaving queued jobs to fetch current metadata on admission."""
+        key = self._key(platform, repo, number)
+        with self._lock:
+            active = self._active.get(key)
+            if not head or not active or active.task.done():
+                return
+            job = self._jobs[key]
+            if job.status != "reviewing" or active.engine.head_sha == head:
+                return
+            job.status = "superseded"
+            loop = active.task.get_loop()
+            if loop is asyncio.get_running_loop():
+                active.task.cancel()
+            else:
+                loop.call_soon_threadsafe(active.task.cancel)
+        logger.info("Superseded review for %s after push to %s", key, head)
 
     def cancel_queued(self, platform: str, repo: str, number: int) -> None:
         """Remove only a waiting review. Admission and cancellation share the lock."""
@@ -103,7 +152,10 @@ class ReviewTracker:
         # Reserve capacity under the lock before waking tasks, so a new
         # arrival cannot take a slot promised to an older request.
         while self._waiting and (not self._limit or self._running < self._limit):
-            key, (loop, ready) = self._waiting.popitem(last=False)
+            key = next((k for k in self._waiting if k not in self._active), None)
+            if key is None:
+                break
+            loop, ready = self._waiting.pop(key)
             self._admit(self._jobs[key])
             loop.call_soon_threadsafe(ready.set)
 
@@ -131,12 +183,17 @@ class ReviewTracker:
                 # A merge removed this waiter without taking capacity. A new
                 # request may already own the same key by the time we wake.
                 if job.status != "cancelled":
-                    job.status = "completed" if error is None else "failed"
-                    job.error = error or ""
-                    job.finished_at = time.time()
-                    # A cancelled waiter may already have been granted a slot.
-                    if self._waiting.pop(key, None) is None:
+                    if job.status == "queued":
+                        self._waiting.pop(key)
+                    else:
+                        # Admission reserves capacity before the task wakes.
+                        # A waiting entry for this key now belongs to a newer push.
+                        self._active.pop(key, None)
                         self._running -= 1
+                    if job.status != "superseded":
+                        job.status = "completed" if error is None else "failed"
+                        job.error = error or ""
+                    job.finished_at = time.time()
                     self._admit_waiters()
 
     def get_active(self) -> list[ReviewStatus]:

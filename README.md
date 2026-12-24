@@ -340,9 +340,19 @@ review:
 
 `max_concurrent_reviews` defaults to `0` (unlimited). Each server process
 shares one in-memory queue across repositories and platforms. Automatic
-reviews, manual reviews and `review-rest` wait in arrival order. Repeated
-requests for a queued or running PR are skipped. A merge webhook removes
-a waiting review from the queue. Reviews already running continue. Make
+reviews, manual reviews and `review-rest` wait in arrival order.
+
+A push to a PR under review cancels the run for the previous commit.
+If automatic reviews on push are enabled, the new review waits for the
+old run to stop and for a free slot. Duplicate events for the running
+commit are ignored. Further pushes to a queued PR keep its place in line
+and Mira fetches the latest head when the review starts. With
+`review.review_on_synchronize: false`, a push still cancels the old run
+and you can request a new review manually. Comments already delivered
+to the platform remain visible.
+
+A merge webhook removes a waiting review from the queue. Reviews already
+running continue. Make
 sure the server receives merge events, including `pullrequest:fulfilled`
 on Bitbucket and Merge Request Hooks on GitLab. Raising the limit lets
 waiting reviews start immediately. Lowering it lets running reviews finish.

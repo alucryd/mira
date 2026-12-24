@@ -14,7 +14,7 @@ from mira.models import (
     UnresolvedThread,
 )
 
-CheckConclusion = Literal["success", "failure", "neutral"]
+CheckConclusion = Literal["success", "failure", "neutral", "cancelled"]
 CHECK_RUN_NAME = "Mira"
 
 
@@ -127,7 +127,7 @@ class BaseProvider(abc.ABC):
         summary: str = "",
         details: str = "",
     ) -> None:
-        """Finish a check run with a conclusion (success/failure/neutral).
+        """Finish a check run with a conclusion (success/failure/neutral/cancelled).
 
         ``details`` is the expanded detail text (e.g. review stats); platforms
         without an expandable details area (Forgejo commit statuses) ignore it.

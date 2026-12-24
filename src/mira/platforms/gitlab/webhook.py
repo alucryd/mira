@@ -368,6 +368,13 @@ async def dispatch_gitlab_event(
         from mira.platforms.handlers import cancel_queued_review
 
         cancel_queued_review("gitlab", event, payload)
+    if event == "Merge Request Hook":
+        attrs = payload.get("object_attributes", {})
+        if attrs.get("action") == "update" and attrs.get("oldrev"):
+            from mira.platforms.handlers import supersede_review
+
+            head = (attrs.get("last_commit") or {}).get("id", "")
+            supersede_review("gitlab", event, payload, head)
     on_skip = skip_recorder(background_tasks, "gitlab", event, payload, delivery_id)
     actor = payload.get("user", {}).get("username", "") or payload.get("user_username", "")
     bot_identity = await auth.get_bot_identity()

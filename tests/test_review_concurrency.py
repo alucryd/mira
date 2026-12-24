@@ -220,3 +220,142 @@ async def test_merge_preserves_running_review_and_other_platforms(monkeypatch):
             assert not second.done()
             assert [job.pr_number for job in tracker.get_active()] == [8]
         assert await second == "admitted"
+
+
+@pytest.mark.parametrize(
+    ("platform", "dispatch", "event", "fields"),
+    [
+        (
+            "github",
+            dispatch_github_event,
+            "pull_request",
+            {"action": "synchronize", "pull_request": {"number": 7, "head": {"sha": "new"}}},
+        ),
+        (
+            "forgejo",
+            dispatch_forgejo_event,
+            "pull_request",
+            {"action": "synchronized", "pull_request": {"number": 7, "head": {"sha": "new"}}},
+        ),
+        (
+            "gitlab",
+            dispatch_gitlab_event,
+            "Merge Request Hook",
+            {
+                "project": {"path_with_namespace": "org/api"},
+                "object_attributes": {
+                    "action": "update",
+                    "iid": 7,
+                    "oldrev": "old",
+                    "last_commit": {"id": "new"},
+                },
+            },
+        ),
+        (
+            "bitbucket",
+            dispatch_bitbucket_event,
+            "pullrequest:updated",
+            {"pullrequest": {"id": 7, "source": {"commit": {"hash": "new"}}}},
+        ),
+    ],
+)
+async def test_push_cancels_only_older_review(monkeypatch, platform, dispatch, event, fields):
+    tracker = ReviewTracker()
+    monkeypatch.setattr(handlers, "review_tracker", tracker)
+    monkeypatch.setattr("mira.platforms.bitbucket.state.swap_head", lambda *args: "old")
+    cfg = config.MiraConfig()
+    monkeypatch.setattr(dispatch.__module__ + ".load_config", lambda: cfg)
+    monkeypatch.setattr(
+        dispatch.__module__ + ".base_branch_is_filtered_for_repo", lambda *a, **kw: False
+    )
+    auth = AsyncMock()
+    auth.get_bot_identity.return_value = "bot"
+    auth.get_bot_ids.return_value = set()
+    payload = {
+        "repository": {"full_name": "org/api", "owner": {"login": "org"}, "name": "api"},
+        **fields,
+    }
+    engine = MagicMock(head_sha="old")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def review(url):
+        entered.set()
+        await release.wait()
+        return ReviewResult()
+
+    engine.review_pr = review
+
+    async def run():
+        async with tracker.slot("org/api", 7, "", "", 1, platform=platform):
+            return await tracker.run(platform, "org/api", 7, engine, "url")
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        original = tasks.create_task(run())
+        await entered.wait()
+        await dispatch(event, payload, auth, "mira", MagicMock())
+        assert await original is None
+        assert tracker.get_all()[0].status == "superseded"
+        # A redelivery for the already running head must leave it alone.
+        engine.head_sha = "new"
+        entered.clear()
+        current = tasks.create_task(run())
+        await entered.wait()
+        await dispatch(event, payload, auth, "mira", MagicMock())
+        release.set()
+        assert await current is not None
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2])
+async def test_replacement_waits_for_cleanup_and_coalesces_pushes(monkeypatch, limit):
+    tracker = ReviewTracker()
+    cfg = config.MiraConfig()
+    cfg.review.max_concurrent_reviews = limit
+    monkeypatch.setattr(handlers, "review_tracker", tracker)
+    monkeypatch.setattr(handlers, "load_config", lambda: cfg)
+    monkeypatch.setattr("mira.dashboard.api._app_db", MagicMock())
+    dispatch = AsyncMock()
+    monkeypatch.setattr("mira.outbound_webhooks.dispatch_event", dispatch)
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def review(url):
+        calls.append(url)
+        if url == "old":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+        return ReviewResult()
+
+    engine = MagicMock(head_sha="a")
+    engine.review_pr = review
+    monkeypatch.setattr(handlers, "_review_engine", MagicMock(return_value=engine))
+
+    async def auto(url):
+        await handlers.run_pr_review(None, "org", "api", 7, url, False, "bot")
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(auto("old"))
+        await started.wait()
+        tracker.supersede("gitlab", "org/api", 7, "b")
+        tracker.supersede("github", "org/api", 8, "b")
+        tracker.supersede("github", "org/api", 7, "a")
+        await asyncio.sleep(0)
+        assert not cleaning.is_set()
+        tracker.supersede("github", "org/api", 7, "b")
+        await cleaning.wait()
+        tasks.create_task(auto("new"))
+        await asyncio.sleep(0)
+        tracker.supersede("github", "org/api", 7, "c")
+        await auto("duplicate")
+        assert tracker.get_all()[0].status == "queued"
+        assert calls == ["old"]
+        release.set()
+    assert calls == ["old", "new"]
+    assert tracker.get_all()[0].status == "completed"
+    dispatch.assert_awaited_once()

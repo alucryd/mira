@@ -98,6 +98,13 @@ def _help_message(bot_name: str) -> str:
     )
 
 
+def supersede_review(platform: str, event: str, payload: dict[str, Any], head: str) -> None:
+    """A push invalidates the running review even when auto-review is disabled."""
+    repo, number = webhook_coordinates(platform, event, payload)
+    if repo and number is not None and head:
+        review_tracker.supersede(platform, repo, number, head)
+
+
 def cancel_queued_review(platform: str, event: str, payload: dict[str, Any]) -> None:
     """Handle a verified merge before scheduling any background work."""
     repo, number = webhook_coordinates(platform, event, payload)
@@ -159,7 +166,9 @@ async def run_pr_review(
         is_indexed = bool(repo_record and repo_record.status == "ready")
 
         logger.info("Reviewing %s (indexed=%s)", pr_url, is_indexed)
-        result = await engine.review_pr(pr_url)
+        result = await review_tracker.run(platform, repo_full, number, engine, pr_url)
+        if result is None:
+            return
 
     # The walkthrough comment already carries the "more accurate after indexing"
     # nudge for unindexed repos, so we don't post a separate note here — that
@@ -275,7 +284,7 @@ async def run_pr_command(
             if remaining_paths is not None:
                 engine._review_only_paths = remaining_paths  # type: ignore[attr-defined]
             logger.info("%s triggered for %s by @%s", command, pr_url, actor)
-            await engine.review_pr(pr_url)
+            await review_tracker.run(platform, repo_full, number, engine, pr_url)
     else:
         llm = create_llm(llm_config_for("review", config.llm))
         pr_info = await provider.get_pr_info(pr_url)

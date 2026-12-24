@@ -430,6 +430,11 @@ async def dispatch_forgejo_event(
         from mira.platforms.handlers import cancel_queued_review
 
         cancel_queued_review("forgejo", event, payload)
+    if event == "pull_request" and payload.get("action") == "synchronized":
+        from mira.platforms.handlers import supersede_review
+
+        head = (payload.get("pull_request", {}).get("head") or {}).get("sha", "")
+        supersede_review("forgejo", event, payload, head)
     on_skip = skip_recorder(background_tasks, "forgejo", event, payload, delivery_id)
     sender = payload.get("sender", {})
     actor = sender.get("login", "")

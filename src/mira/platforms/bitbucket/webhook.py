@@ -546,6 +546,9 @@ async def dispatch_bitbucket_event(
             if not head or head == previous:
                 on_skip(SkipReason.NO_COMMITS)
                 return "ignored"
+            from mira.platforms.handlers import supersede_review
+
+            supersede_review("bitbucket", event, payload, head)
             if not cfg.review.review_on_synchronize:
                 logger.info(
                     "Bitbucket PR %s/%s#%s push skipped — review.review_on_synchronize is off",
