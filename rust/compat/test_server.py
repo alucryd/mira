@@ -13,11 +13,16 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+
+from mira.core.threads import _extract_sections
+from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
+from mira.models import UnresolvedThread
 
 HERE = Path(__file__).parent
 SECRET = "synthetic-webhook-secret"
@@ -60,6 +65,11 @@ class Services(BaseHTTPRequestHandler):
         sim.gets.append((self.path, self.headers.get("Authorization")))
         if self.path == "/app":
             return self.send(200, {"slug": "acme-reviewer"})
+        if "/contents/" in self.path:
+            path, _, ref = self.path.partition("/contents/")[2].partition("?ref=")
+            assert ref == sim.sha
+            content = sim.files.get(unquote(path))
+            return self.send(404 if content is None else 200, content or "")
         if self.path.endswith("/permission"):
             code, permission = sim.permissions.get(self.path.split("/")[-2], (404, ""))
             return self.send(code, {"permission": permission})
@@ -114,6 +124,12 @@ class Services(BaseHTTPRequestHandler):
         if self.path == "/graphql":
             args = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             sim.graphql.append(args)
+            if "resolveReviewThread" in args["query"]:
+                sim.resolved.append(args["variables"]["id"])
+                ok = args["variables"]["id"] not in sim.unresolvable
+                return self.send(
+                    200, {"data": {"resolveReviewThread": {"thread": {"isResolved": ok}}}}
+                )
             return self.send(200, sim.history)
         if self.path.startswith("/repos/"):
             return self.github_write()
@@ -144,6 +160,9 @@ class Simulation:
         self.gets = []
         self.writes = []
         self.graphql = []
+        self.files = {}
+        self.resolved = []
+        self.unresolvable = set()
         self.threads = []
         self.history = {
             "data": {
@@ -755,7 +774,7 @@ def test_excluded_diff_skips_gate_and_model(serve):
         result = sim.result()["result"]
         assert result["confidence"] == {"score": None, "gate_failed": False}
         assert result["status"] == "skipped"
-        assert sim.calls.empty() and not sim.graphql
+        assert sim.calls.empty()
         assert len(sim.writes) == 2 and sim.writes[-1][1]["conclusion"] == "success"
 
 
@@ -897,3 +916,129 @@ def test_read_only_server_only_accepts_review_commands(serve):
         for verb in ("help", "pause", "resume"):
             assert sim.comment(1, f"@miracodeai {verb}") == "ignored"
         assert sim.gets == [] and sim.writes == []
+
+
+WARNING = "**Bug**  \n⚠️ Warning\n\n**{title}**\n\nThe total is **wrong**.\n\n```suggestion\nx\n```"
+
+
+def add_thread(sim, name, path="src/cart.rs", *, line=2, body=None, outdated=False, **author):
+    sim.threads.append(
+        {
+            "id": name,
+            "isResolved": False,
+            "isOutdated": outdated,
+            "comments": {
+                "nodes": [
+                    {
+                        "author": {"login": author.get("login", "mira[bot]")},
+                        "body": body or WARNING.format(title=name),
+                        "path": path,
+                        "line": None if outdated else line,
+                        "originalLine": line,
+                    }
+                ]
+            },
+        }
+    )
+
+
+def verdicts(**results):
+    return json.dumps({"results": [{"id": k, "fixed": v} for k, v in results.items()]})
+
+
+def test_resolves_only_confirmed_threads_before_the_review(serve):
+    long = "".join(f"line {i}\n" for i in range(1, 701))
+    with serve(publish=True, review={"walkthrough": False}) as sim:
+        sim.files = {"src/cart.rs": "one\ntwo\n", "a dir/long#1.rs": long}
+        add_thread(sim, "fixed")
+        add_thread(sim, "open", line=1)
+        add_thread(sim, "stuck", "a dir/long#1.rs", line=300, outdated=True)
+        add_thread(sim, "gone", "deleted.rs")
+        add_thread(sim, "human", login="dev")
+        add_thread(sim, "unbadged", body="I wrote this myself")
+        sim.unresolvable = {"stuck"}
+        sim.expected_error = "could not resolve 1 of 2 fixed threads"
+        sim.webhook(1)
+        call = sim.call()
+        assert sim.calls.empty() and sim.resolved == []
+
+        def thread(name, line, outdated=False):
+            return UnresolvedThread(name, "", line, WARNING.format(title=name), outdated)
+
+        lines = long.splitlines()
+        windows = [thread("stuck", 300, True)]
+        python = build_verify_fixes_prompt(
+            [
+                ("src/cart.rs", "1| one\n2| two", [thread("fixed", 2), thread("open", 1)]),
+                ("a dir/long#1.rs", _extract_sections(lines, windows, 50), windows),
+            ]
+        )
+        sent = call.body["messages"]
+        assert sent[0] == python[0]
+        assert sent[1]["content"].startswith(python[1]["content"])
+        assert call.body["temperature"] == 0
+
+        call.reply(verdicts(fixed=True, open=False, stuck=True, gone=True, human=True, other=True))
+        sim.call().reply()
+        result = sim.result()["result"]
+        assert result["status"] == "completed"
+        assert result["thread_resolution"] == {
+            "checked": 4,
+            "fixed": 2,
+            "resolved": 1,
+            "failed_requests": 0,
+        }
+        assert sorted(sim.resolved) == ["fixed", "stuck"]
+        assert result["token_usage"]["attempts"] == 2
+
+
+@pytest.mark.parametrize("reply", ["not json", "{}", None])
+def test_failed_verification_keeps_threads_and_reviews(serve, reply):
+    with serve(publish=True, review={"walkthrough": False}) as sim:
+        sim.files = {"src/cart.rs": "one\ntwo\n"}
+        add_thread(sim, "t")
+        sim.webhook(1)
+        if reply is None:
+            sim.call().reply("private-canary", status=400)
+        else:
+            sim.call().reply(reply)
+        sim.call().reply()
+        result = sim.result()["result"]
+        assert result["status"] == "completed" and sim.resolved == []
+        assert result["thread_resolution"]["failed_requests"] == 1
+
+
+def test_read_only_reports_but_never_resolves(serve):
+    with serve() as sim:
+        sim.files = {"src/cart.rs": "one\ntwo\n"}
+        add_thread(sim, "t")
+        sim.webhook(1)
+        sim.call().reply(verdicts(t=True))
+        sim.call().reply()
+        resolution = sim.result()["result"]["thread_resolution"]
+        assert (resolution["fixed"], resolution["resolved"]) == (1, 0)
+        assert sim.resolved == [] and sim.writes == []
+
+
+def test_push_during_verification_resolves_nothing(serve):
+    with serve(publish=True) as sim:
+        sim.files = {"src/cart.rs": "one\ntwo\n"}
+        add_thread(sim, "t")
+        sim.webhook(1)
+        call = sim.call()
+        sim.sha = "d" * 40  # The webhook for this push never arrives.
+        call.reply(verdicts(t=True))
+        sim.call().reply()
+        walkthrough(sim)
+        assert sim.result()["result"]["status"] == "stale"
+        assert sim.resolved == []
+
+
+def test_auto_resolve_can_be_disabled(serve):
+    with serve(review={"auto_resolve_conversations": False}) as sim:
+        sim.files = {"src/cart.rs": "one\ntwo\n"}
+        add_thread(sim, "t")
+        sim.webhook(1)
+        sim.call().reply()
+        assert sim.result()["result"]["thread_resolution"] is None
+        assert sim.graphql == []

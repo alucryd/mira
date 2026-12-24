@@ -3,7 +3,7 @@
 use crate::{Result, base_url, limited_body};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use mira_core::scheduler::PullRequest;
-use reqwest::Client;
+use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -341,56 +341,98 @@ impl Target<'_> {
         }
     }
 
+    async fn graphql(
+        &self,
+        query: &str,
+        variables: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let base = &self.github.base;
+        let url = match base.strip_suffix("/api/v3") {
+            Some(host) => format!("{host}/api/graphql"),
+            None => format!("{base}/graphql"),
+        };
+        let response = self
+            .github
+            .client
+            .post(url)
+            .bearer_auth(self.token)
+            .json(&json!({"query":query,"variables":variables}))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| "GraphQL request failed")?;
+        let data: serde_json::Value =
+            serde_json::from_slice(&limited_body(response, 8 * 1024 * 1024).await?)
+                .map_err(|_| "invalid GraphQL response")?;
+        if data["errors"].is_null() {
+            Ok(data)
+        } else {
+            Err("GraphQL request incomplete")
+        }
+    }
+
+    pub async fn resolve(&self, thread: &str) -> Result<()> {
+        const MUTATION: &str =
+            "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}";
+        let data = self.graphql(MUTATION, json!({"id":thread})).await?;
+        if data["data"]["resolveReviewThread"]["thread"]["isResolved"] == true {
+            Ok(())
+        } else {
+            Err("thread not resolved")
+        }
+    }
+
+    /// A text file at the reviewed commit.
+    pub async fn file(&self, path: &str) -> Result<String> {
+        let mut url = Url::parse(&format!(
+            "{}/repos/{}/contents",
+            self.github.base, self.pr.repo
+        ))
+        .map_err(|_| "invalid file URL")?;
+        url.path_segments_mut()
+            .map_err(|_| "invalid file URL")?
+            .extend(path.split('/'));
+        url.query_pairs_mut().append_pair("ref", self.sha);
+        let response = self
+            .github
+            .client
+            .get(url)
+            .bearer_auth(self.token)
+            .header("Accept", "application/vnd.github.raw+json")
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| "file request failed")?;
+        String::from_utf8(limited_body(response, 4 * 1024 * 1024).await?)
+            .map_err(|_| "file is not text")
+    }
+
+    /// Unresolved threads the bot opened, including outdated ones.
     pub async fn threads(&self) -> Result<Vec<Thread>> {
         const QUERY: &str = r#"query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
             viewer { login }
             repository(owner:$owner,name:$repo){ pullRequest(number:$number){
                 reviewThreads(first:100,after:$cursor){
                     pageInfo{hasNextPage endCursor}
-                    nodes{isResolved isOutdated comments(first:1){nodes{author{login} path line originalLine body}}}
+                    nodes{id isResolved isOutdated comments(first:1){nodes{author{login} path line originalLine body}}}
                 }
             }}
         }"#;
         let (owner, repo) = self.pr.repo.split_once('/').ok_or("invalid repository")?;
-        let base = self
-            .github
-            .base
-            .strip_suffix("/api/v3")
-            .unwrap_or(&self.github.base);
-        let url = if base != self.github.base {
-            format!("{base}/api/graphql")
-        } else {
-            format!("{base}/graphql")
-        };
         let mut threads = vec![];
         let mut cursor = None::<String>;
         let mut seen = std::collections::HashSet::new();
         loop {
             let variables =
                 json!({"owner":owner,"repo":repo,"number":self.pr.number,"cursor":cursor});
-            let response = self
-                .github
-                .client
-                .post(&url)
-                .bearer_auth(self.token)
-                .json(&json!({"query":QUERY,"variables":variables}))
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|_| "thread lookup failed")?;
-            let data: serde_json::Value =
-                serde_json::from_slice(&limited_body(response, 8 * 1024 * 1024).await?)
-                    .map_err(|_| "invalid thread response")?;
-            if !data["errors"].is_null() {
-                return Err("thread lookup incomplete");
-            }
+            let data = self.graphql(QUERY, variables).await?;
             let viewer = data["data"]["viewer"]["login"]
                 .as_str()
                 .ok_or("missing viewer")?
                 .trim_end_matches("[bot]");
             let page = &data["data"]["repository"]["pullRequest"]["reviewThreads"];
             for thread in page["nodes"].as_array().ok_or("missing review threads")? {
-                if thread["isResolved"] != false || thread["isOutdated"] != false {
+                if thread["isResolved"] != false {
                     continue;
                 }
                 let first = &thread["comments"]["nodes"][0];
@@ -404,6 +446,8 @@ impl Target<'_> {
                     continue;
                 }
                 threads.push(Thread {
+                    id: thread["id"].as_str().unwrap_or_default().into(),
+                    outdated: thread["isOutdated"] != false,
                     path: first["path"].as_str().unwrap_or_default().into(),
                     line: first["line"]
                         .as_u64()
@@ -431,6 +475,8 @@ impl Target<'_> {
 }
 
 pub(crate) struct Thread {
+    pub id: String,
+    pub outdated: bool,
     pub path: String,
     pub line: u64,
     pub body: String,

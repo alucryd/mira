@@ -4,6 +4,7 @@ mod delivery;
 mod dispatch;
 mod github;
 mod model;
+mod resolve;
 mod store;
 mod webhook;
 
@@ -54,6 +55,7 @@ struct Scheduling {
     review_on_synchronize: Option<bool>,
     min_merge_confidence: u8,
     walkthrough: Option<bool>,
+    auto_resolve_conversations: Option<bool>,
 }
 
 struct Shared {
@@ -70,6 +72,7 @@ struct Shared {
     publish: bool,
     minimum: Option<Score>,
     walkthrough: bool,
+    auto_resolve: bool,
 }
 
 impl Shared {
@@ -151,6 +154,7 @@ async fn listen(options: Options) -> Result<()> {
             .review
             .walkthrough
             .unwrap_or(options.publish || minimum.is_some()),
+        auto_resolve: deployment.review.auto_resolve_conversations.unwrap_or(true),
         limit: deployment.review.max_concurrent_reviews,
         on_sync: deployment.review.review_on_synchronize.unwrap_or(true),
         model: model::Model::new(deployment.llm, http.clone())?,

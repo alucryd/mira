@@ -140,8 +140,12 @@ one at a time.
   `Any` driver has no `TIMESTAMPTZ`, and SQLite splits the tables across
   `_app.db` and one file per repository. Separate Cargo features would
   require choosing a database at build time.
-- Add automatic thread resolution, then `reject` with stored feedback and
-  free-form questions with a conversation prompt.
+- Done. [Thread resolution](README.md#resolve-fixed-threads) uses Python's prompt.
+  Intentional differences: it runs before the review instead of alongside it,
+  splits large batches, ignores thread IDs it did not ask about, rechecks the
+  head commit, and skips an unreadable file instead of giving up on all of them.
+- Add `reject` with stored feedback and free-form questions with a
+  conversation prompt.
 - Complete [configuration](../src/mira/config.py) precedence tests for deployment
   YAML, repository `.mira.yaml` and legacy `.mira.yml`, CLI overrides and
   environment fallbacks. Keep commands, model execution, author metadata,

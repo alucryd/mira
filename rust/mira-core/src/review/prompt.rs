@@ -91,7 +91,7 @@ fn file_context(file: &File) -> String {
 
 // Defense in depth for recognizable credentials. Keep diff markers and line
 // breaks intact. This is not a general-purpose secret scanner.
-fn redact(text: &str) -> String {
+pub(super) fn redact(text: &str) -> String {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})\b"

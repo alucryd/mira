@@ -4,6 +4,7 @@ mod diff;
 mod findings;
 mod prompt;
 mod select;
+pub mod verify;
 
 use crate::confidence::Severity;
 pub use findings::{Comment, review_object};
@@ -124,7 +125,7 @@ impl Default for Config {
     }
 }
 
-#[derive(Serialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct Message {
     pub role: &'static str,
     pub content: String,

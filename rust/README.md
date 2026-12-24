@@ -23,7 +23,7 @@ file as trusted. The preview has no dashboard. It can
 2. Set `MIRA_WEBHOOK_SECRET` to match GitHub. For a GitHub App, set
    `MIRA_GITHUB_APP_ID` and `MIRA_GITHUB_PRIVATE_KEY` (PEM or `@/path/to/key.pem`).
    For a repository webhook, set `MIRA_GIT_TOKEN` to a read token instead.
-   The integration needs read access to pull requests.
+   The integration needs read access to pull requests and contents.
 3. From the repository root, start the preview on a separate port.
 
 ```sh
@@ -96,8 +96,28 @@ without a check. The local `conclusion` describes the intended result.
   close the check. GitHub may have accepted a write before cancellation.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
-  anchor, severity and title. It does not resolve threads automatically.
+  anchor, severity and title.
   Security and verification passes are still pending.
+
+## Resolve fixed threads
+
+Before each review, Mira asks the model whether its own unresolved findings are
+fixed in the current files, then resolves the confirmed ones. Resolved blockers no
+longer lower the merge confidence. Set `review.auto_resolve_conversations: false`
+to disable it.
+
+- This adds at least one model request per review when open findings exist.
+  Requests run before the review chunks, never alongside them, and are split to
+  fit `llm.max_context_tokens`.
+- `thread_resolution` in the JSON output counts checked, fixed and resolved
+  threads and failed requests. Without `--publish` nothing is resolved, so use
+  `fixed` to judge the model first.
+- Threads stay open if the file is deleted, renamed, unreadable or too large, if
+  the model's answer is unusable, or if the head commit changed meanwhile.
+- Only comments by the bot account with Mira's severity badge are considered.
+
+The verdict comes from a model reading untrusted code. Require human review for
+changes where a wrongly resolved finding would matter.
 
 ## Use pull request commands
 

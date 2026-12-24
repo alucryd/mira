@@ -4,6 +4,8 @@ use crate::{
     Result, Shared, command,
     delivery::{Check, Delivery, Receipt, Review},
     github::{State, Target},
+    model::Usage,
+    resolve,
     store::Record,
     webhook::Trigger,
 };
@@ -359,7 +361,18 @@ async fn analyze(
     cfg.description = state.body.clone().unwrap_or_default();
     cfg.only_paths = only;
     let plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
-    let report = shared.model.review(plan, shared.walkthrough).await?;
+    let usage = Usage::default();
+    // A failure here leaves threads open and must not stop the review.
+    let resolution = if shared.auto_resolve {
+        Some(
+            resolve::run(shared, target, &usage)
+                .await
+                .unwrap_or_else(|reason| json!({"error":reason})),
+        )
+    } else {
+        None
+    };
+    let report = shared.model.review(plan, shared.walkthrough, usage).await?;
     let outcome = &report.outcome;
     let skipped = outcome.skip_reason.is_some();
     let all_failed = outcome.failed_chunks > 0 && outcome.failed_chunks == outcome.total_chunks;
@@ -428,6 +441,7 @@ async fn analyze(
         "skipped_files":outcome.skipped_paths.len(),"token_usage":report.usage,"model_errors":report.errors,
         "findings":outcome.comments.len(),"has_blocker":outcome.has_blocker(),
         "delivery":delivery,"confidence":review.verdict,"threads_available":threads.is_some(),
+        "thread_resolution":resolution,
     });
     if shared.show_findings {
         result["comments"] = json!(outcome.comments);

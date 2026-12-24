@@ -74,7 +74,7 @@ fn inline(c: &Comment) -> Value {
     args
 }
 
-fn severity(t: &Thread) -> Option<Severity> {
+pub(crate) fn severity(t: &Thread) -> Option<Severity> {
     let line = t.body.lines().nth(1)?.trim();
     [
         Severity::Blocker,
@@ -100,7 +100,12 @@ impl<'a> Review<'a> {
         let outcome = &report.outcome;
         let skipped = outcome.skip_reason.is_some();
         let history_missing = threads.is_none();
-        let threads = threads.unwrap_or_default();
+        // GitHub marks a thread outdated when the code under it changed.
+        let threads: Vec<_> = threads
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| !t.outdated)
+            .collect();
         let comments: Vec<_> = outcome
             .comments
             .iter()
@@ -117,7 +122,7 @@ impl<'a> Review<'a> {
         let verdict = Findings {
             initial: if history_missing { None } else { report.score },
             comments: comments.iter().map(|c| c.severity).collect(),
-            open: threads.iter().filter_map(severity).collect(),
+            open: threads.iter().filter_map(|t| severity(t)).collect(),
             failed_chunk: outcome.failed_chunks > 0,
             skipped,
             ..Default::default()

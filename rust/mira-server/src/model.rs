@@ -118,13 +118,12 @@ impl Model {
         &self.settings.model
     }
 
-    pub async fn review(&self, plan: Plan, walkthrough: bool) -> Result<Report> {
+    pub async fn review(&self, plan: Plan, walkthrough: bool, usage: Usage) -> Result<Report> {
         let prompt = if walkthrough && plan.requests().len() > 0 {
             Some(plan.walkthrough_messages()?)
         } else {
             None
         };
-        let usage = Usage::default();
         let chunk_paths = plan.chunk_paths();
         let failures: Vec<OnceLock<String>> = (0..plan.requests().len())
             .map(|_| OnceLock::new())
@@ -163,7 +162,10 @@ impl Model {
         if let Some(messages) = prompt
             && outcome.failed_chunks < outcome.total_chunks
         {
-            match self.complete(messages, &usage).await {
+            match self
+                .complete(messages, &usage, self.settings.temperature)
+                .await
+            {
                 Ok(content) => {
                     let data = review_object(&content).unwrap_or_default();
                     summary = data["summary"]
@@ -191,6 +193,15 @@ impl Model {
         })
     }
 
+    /// A deterministic yes or no question about earlier findings.
+    pub async fn verify(
+        &self,
+        messages: &[Message],
+        usage: &Usage,
+    ) -> std::result::Result<String, String> {
+        self.complete(messages.to_vec(), usage, 0.0).await
+    }
+
     async fn chunk(
         &self,
         mut messages: Vec<Message>,
@@ -201,7 +212,9 @@ impl Model {
                 "Use the `submit_review` tool to submit your findings. The tool schema defines the required structure.",
                 "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion.",1);
         }
-        let content = self.complete(messages, usage).await?;
+        let content = self
+            .complete(messages, usage, self.settings.temperature)
+            .await?;
         let parsed = review_object(&content).ok_or("invalid structured output")?;
         if !parsed["comments"].is_array() {
             return Err("missing comments array".into());
@@ -214,6 +227,7 @@ impl Model {
         &self,
         mut messages: Vec<Message>,
         usage: &Usage,
+        temperature: f64,
     ) -> std::result::Result<String, String> {
         let settings = &self.settings;
         if let Some(last) = messages.last_mut()
@@ -223,7 +237,7 @@ impl Model {
                 .push_str("\n\nRespond with a JSON object only. No markdown fences, no prose.");
         }
         let body = json!({"model":settings.model,"messages":messages,
-            "temperature":settings.temperature,"max_tokens":settings.max_tokens,
+            "temperature":temperature,"max_tokens":settings.max_tokens,
             "response_format":{"type":"json_object"}});
         let mut wait = settings.retry_min_wait.min(settings.retry_max_wait);
         for attempt in 0..settings.max_retries {
