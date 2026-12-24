@@ -49,39 +49,39 @@ shipping them.
 confidence gate with Python. The replay projects four review settings and
 takes normalized events. It has no provider, model, persistence or HTTP runtime.
 
-### 1 · Local reviews from stdin — next
+### 1 · Shared first review pass — offline corpus passing
 
-1. Capture small synthetic diffs and recorded model replies with the Python
-   [CLI](../src/mira/cli.py) and [engine](../src/mira/core/engine.py). Start
-   with empty input, a single actionable finding, renames, deleted lines,
-   binary files, overlapping chunks, malformed responses and a failed chunk.
-2. Port diff parsing, path exclusions, line mapping, redaction, chunk ordering,
-   template rendering, response parsing, filtering and deduplication. Reuse
-   prompts and compare rendered requests before trying a live model.
-3. Implement `mira review --stdin --output json` using a fixture transport in
-   tests. Compare output to Python's `_format_json`, stdout, stderr and exit
-   codes. Preserve skipped reviews and partial coverage. Keep the per-comment
-   `filter.confidence_threshold` separate from `review.min_merge_confidence`.
+The [Rust engine](mira-core/src/review/mod.rs) turns a unified diff into
+bounded asynchronous requests and maps replies to findings and file coverage.
+The [offline driver](README.md#replay-a-single-review) exercises that engine
+through `mira review --stdin --output json --recording FILE`. Call the same
+engine directly from the server. Keep per-comment filtering separate from
+the final PR confidence gate.
 
-**Done when** identical recorded replies produce matching JSON fields, finding
-locations, scores and exit codes for the corpus with no outside requests.
-Normalize only explicitly variable fields such as elapsed time.
+The [corpus](compat/test_review.py) checks chunk prompts, JSON, stderr and
+exit codes. Its scope is one pass with optional stages disabled. Summary
+regeneration uses a recorded value. If findings survive and the summary is
+missing or says "No issues found", Rust points readers to the comments.
+Common credential patterns are masked
+before transport, which can intentionally change a prompt. Test additional
+provider JSON repairs, unusual Git path quoting and secret scanning before
+enabling production traffic.
 
-### 2 · Real local model and CLI
+### 2 · Local model transport for the server — next
 
 - Complete [configuration](../src/mira/config.py) and its precedence tests.
   Cover deployment settings, dashboard overrides, discovered `.mira.yaml`
   and legacy `.mira.yml`, CLI overrides and environment fallbacks. Keep commands,
   model execution, author metadata, trusted instructions, global review
   capacity and merge threshold under operator control.
-- Connect the OpenAI-compatible endpoint first. Add timeouts, retries,
-  structured output, token accounting and model profiles. Finish walkthrough,
-  verification and security passes. Add text output, dry runs and `--base`
-  using the committed snapshot. Preserve `--trust-execution-settings` safeguards.
-- Test Responses, Bedrock Converse and Codex CLI adapters separately against
-  recorded requests, including missing credentials and child process cleanup.
+- Connect an OpenAI-compatible endpoint to `Plan::execute`. Start with a
+  delayed mock server and verify request cancellation, deadlines, retries,
+  structured output and token accounting. Wire the scheduler's cancellation
+  action to the review future. Keep the slot occupied through cleanup.
+- Finish grounded summary regeneration, walkthrough, verification and security
+  passes. Use the resulting engine to start the first forge integration.
 
-**Done when** the CLI corpus passes through a local mock HTTP server, both
+**Done when** the corpus passes through a local mock HTTP server, both
 concurrency settings hold under delays, and a real local endpoint completes
 a smoke review without leaking secrets to output or logs.
 
@@ -135,6 +135,11 @@ its expected permissions. The old service must reopen a Rust-written test copy
 or the upgrade must include a tested restore procedure.
 
 ### 5 · Repository intelligence and integrations
+
+Round out CLI compatibility after the server path works. Add text output,
+dry runs and `--base` using the committed snapshot. Preserve the safeguards
+on `--trust-execution-settings`. Test Responses, Bedrock Converse and Codex CLI
+against recorded requests, including missing credentials and process cleanup.
 
 Port indexing, symbol search, cross-repository relationships, vulnerability
 scanning, rules, contributor backfill and the learning loop. Match learning

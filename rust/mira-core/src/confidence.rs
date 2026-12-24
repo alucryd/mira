@@ -18,13 +18,13 @@ impl TryFrom<u8> for Score {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, Ord, PartialOrd)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
-    Blocker,
-    Warning,
-    Suggestion,
     Nitpick,
+    Suggestion,
+    Warning,
+    Blocker,
 }
 
 /// `open` contains only unresolved, non-outdated threads with known severity.

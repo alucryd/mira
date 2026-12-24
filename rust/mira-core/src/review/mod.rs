@@ -1,0 +1,347 @@
+//! Transport-independent first review pass. The caller supplies a model
+//! transport and owns the future for the entire review.
+mod diff;
+mod findings;
+mod prompt;
+mod select;
+
+use crate::confidence::Severity;
+pub use findings::Comment;
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+#[derive(Deserialize)]
+struct Vocabulary {
+    extensions: HashMap<String, String>,
+    filenames: HashMap<String, String>,
+    prefixes: Vec<(String, String)>,
+    footguns: HashMap<String, Vec<String>>,
+    universal: Vec<String>,
+    exclude_patterns: Vec<String>,
+    generated_markers: Vec<String>,
+    sensitive: Vec<String>,
+    low: Vec<String>,
+    never: Vec<String>,
+    exploitable: Vec<String>,
+    security: Vec<String>,
+    style: Vec<String>,
+}
+static DATA: LazyLock<Vocabulary> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("data.json")).expect("valid embedded vocabulary")
+});
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    pub confidence_threshold: f64,
+    pub category_confidence_thresholds: HashMap<String, f64>,
+    pub max_comments: usize,
+    pub min_severity: String,
+    pub exclude_patterns: Vec<String>,
+    pub exclude_deleted: bool,
+    pub max_files: usize,
+}
+impl Default for Filter {
+    fn default() -> Self {
+        Self {
+            confidence_threshold: 0.7,
+            category_confidence_thresholds: HashMap::new(),
+            max_comments: 5,
+            min_severity: "nitpick".into(),
+            exclude_patterns: DATA.exclude_patterns.clone(),
+            exclude_deleted: true,
+            max_files: 50,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct Review {
+    pub max_concurrent_chunks: usize,
+    pub max_diff_size: usize,
+    pub max_file_size: usize,
+    pub context_lines: u32,
+    pub include_summary: bool,
+    pub focus_only_on_problems: bool,
+}
+impl Default for Review {
+    fn default() -> Self {
+        Self {
+            max_concurrent_chunks: 5,
+            max_diff_size: 250_000,
+            max_file_size: 50_000,
+            context_lines: 3,
+            include_summary: true,
+            focus_only_on_problems: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct Llm {
+    pub max_context_tokens: usize,
+}
+impl Default for Llm {
+    fn default() -> Self {
+        Self {
+            max_context_tokens: 120_000,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub review: Review,
+    pub filter: Filter,
+    pub llm: Llm,
+    // These are populated by the caller, never by a repository YAML file.
+    #[serde(skip)]
+    pub title: String,
+    #[serde(skip)]
+    pub description: String,
+    #[serde(skip)]
+    pub round: usize,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            review: Review::default(),
+            filter: Filter::default(),
+            llm: Llm::default(),
+            title: String::new(),
+            description: String::new(),
+            round: 1,
+        }
+    }
+}
+
+#[derive(Serialize, PartialEq, Eq)]
+pub struct Message {
+    pub role: &'static str,
+    pub content: String,
+}
+
+pub struct Plan {
+    config: Config,
+    chunks: Vec<Vec<diff::File>>,
+    selected: Vec<String>,
+    skipped: Vec<String>,
+    skip_reason: Option<&'static str>,
+}
+
+pub struct Outcome {
+    pub comments: Vec<Comment>,
+    pub summary: String,
+    pub skip_reason: Option<&'static str>,
+    pub reviewed_paths: Vec<String>,
+    pub skipped_paths: Vec<String>,
+    pub failed_paths: Vec<String>,
+    pub total_chunks: usize,
+    pub failed_chunks: usize,
+}
+
+impl Outcome {
+    pub fn has_blocker(&self) -> bool {
+        self.comments
+            .iter()
+            .any(|c| c.severity == Severity::Blocker)
+    }
+}
+
+impl Plan {
+    pub fn prepare(
+        text: &str,
+        config: Config,
+        count_tokens: impl Fn(&str) -> usize,
+    ) -> Result<Self, &'static str> {
+        let filter = &config.filter;
+        if !(1..=20).contains(&config.review.max_concurrent_chunks) {
+            return Err("review.max_concurrent_chunks must be 1–20");
+        }
+        if filter.max_comments == 0 {
+            return Err("filter.max_comments must be positive");
+        }
+        if std::iter::once(&filter.confidence_threshold)
+            .chain(filter.category_confidence_thresholds.values())
+            .any(|v| !(0.0..=1.0).contains(v))
+        {
+            return Err("invalid confidence threshold");
+        }
+        let patch = diff::parse(text)?;
+        let empty = patch.is_empty();
+        let mut skipped = vec![];
+        let files = select::select(patch, &config, &mut skipped)?;
+        let skip_reason = if empty {
+            Some("No files to review.")
+        } else if files.is_empty() && skipped.is_empty() {
+            Some("All files were filtered out.")
+        } else if files.is_empty() {
+            Some("No files were selected for review.")
+        } else {
+            None
+        };
+        let selected = files.iter().map(|f| f.path.clone()).collect();
+        let chunks = select::chunks(files, config.llm.max_context_tokens, count_tokens);
+        Ok(Self {
+            config,
+            chunks,
+            selected,
+            skipped,
+            skip_reason,
+        })
+    }
+
+    pub fn requests(
+        &self,
+    ) -> impl ExactSizeIterator<Item = Result<Vec<Message>, &'static str>> + '_ {
+        self.chunks
+            .iter()
+            .map(|files| prompt::messages(files, &self.config))
+    }
+
+    /// Dropping this future drops all in-flight calls together. The transport
+    /// must keep the actual work inside its future, never in detached tasks.
+    /// Return Ok(None) for a failed chunk and Err for a fatal driver error.
+    pub async fn execute<F>(
+        self,
+        mut submit: impl FnMut(usize, Vec<Message>) -> F,
+        regenerated_summary: Option<&str>,
+    ) -> Result<Outcome, &'static str>
+    where
+        F: Future<Output = Result<Option<String>, &'static str>>,
+    {
+        let mut replies = vec![None; self.chunks.len()];
+        let mut active = FuturesUnordered::new();
+        {
+            let mut requests = self.requests().enumerate();
+            loop {
+                while active.len() < self.config.review.max_concurrent_chunks {
+                    let Some((index, messages)) = requests.next() else {
+                        break;
+                    };
+                    let call = submit(index, messages?);
+                    active.push(async move { (index, call.await) });
+                }
+                let Some((index, reply)) = active.next().await else {
+                    break;
+                };
+                // A slow chunk must not change which diff receives each reply.
+                replies[index] = reply?;
+            }
+        }
+        self.finish(replies, regenerated_summary)
+    }
+
+    /// Missing model output is an explicit failed chunk. An incorrect number
+    /// of replies is a transport error and must never produce a clean review.
+    pub fn finish(
+        self,
+        replies: Vec<Option<String>>,
+        regenerated_summary: Option<&str>,
+    ) -> Result<Outcome, &'static str> {
+        if replies.len() != self.chunks.len() {
+            return Err("reply count does not match review chunks");
+        }
+        let mut comments = vec![];
+        let mut failed_paths = vec![];
+        let mut summaries = vec![];
+        let mut failed_chunks = 0;
+        for (files, reply) in self.chunks.iter().zip(replies) {
+            if let Some((drafts, summary)) =
+                reply.as_deref().and_then(|s| findings::parse(s, files))
+            {
+                comments.extend(drafts);
+                if !summary.is_empty() {
+                    summaries.push(summary);
+                }
+            } else {
+                failed_chunks += 1;
+                failed_paths.extend(files.iter().map(|f| f.path.clone()));
+            }
+        }
+        let comments = findings::filter(comments, &self.config);
+        let total_chunks = self.chunks.len();
+        let original = summaries.join(" ");
+        let summary = if let Some(reason) = self.skip_reason {
+            reason.to_owned()
+        } else if !self.config.review.include_summary {
+            String::new()
+        } else if failed_chunks > 0 {
+            incomplete(failed_chunks, total_chunks, &original)
+        } else if comments.is_empty() {
+            "No issues found.".into()
+        } else {
+            // A recording may omit the separate summary pass. Never label
+            // retained findings as a clean review when that happens.
+            [regenerated_summary.unwrap_or_default(), &original]
+                .into_iter()
+                .map(str::trim)
+                .find(|s| {
+                    !s.is_empty()
+                        && !s
+                            .trim_end_matches('.')
+                            .eq_ignore_ascii_case("no issues found")
+                })
+                .unwrap_or("See the review comments for details.")
+                .into()
+        };
+        failed_paths.sort();
+        failed_paths.dedup();
+        let reviewed_paths = self
+            .selected
+            .into_iter()
+            .filter(|p| failed_paths.binary_search(p).is_err())
+            .collect();
+        Ok(Outcome {
+            comments,
+            summary: cap(&summary),
+            skip_reason: self.skip_reason,
+            reviewed_paths,
+            skipped_paths: self.skipped,
+            failed_paths,
+            total_chunks,
+            failed_chunks,
+        })
+    }
+}
+
+fn incomplete(failed: usize, total: usize, original: &str) -> String {
+    let mut lead = if failed == total {
+        format!(
+            "Review incomplete: all {total} chunks failed. No findings were returned for this PR."
+        )
+    } else {
+        format!(
+            "Review incomplete: {failed} of {total} chunks failed. No findings were returned for those files."
+        )
+    };
+    lead.push_str(" Comment `@miracodeai review-rest` to retry the failed files.");
+    if !original.trim().is_empty() && !original.to_lowercase().contains("no issues found") {
+        lead.push_str("\n\n");
+        lead.push_str(original.trim());
+    }
+    lead
+}
+
+fn cap(text: &str) -> String {
+    let text = text.trim();
+    let marker = " … [summary truncated]";
+    if text.chars().count() <= 2000 {
+        return text.into();
+    }
+    let prefix = text
+        .chars()
+        .take(2000 - marker.chars().count())
+        .collect::<String>();
+    let prefix = prefix.trim_end();
+    let end = prefix
+        .rfind([' ', '\n', '\t'])
+        .filter(|&x| x > 0)
+        .unwrap_or(prefix.len());
+    format!("{}{marker}", prefix[..end].trim_end())
+}

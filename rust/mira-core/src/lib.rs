@@ -1,3 +1,4 @@
 //! Deterministic review decisions. The caller owns I/O, tasks, and persistence.
 pub mod confidence;
+pub mod review;
 pub mod scheduler;

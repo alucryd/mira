@@ -1,0 +1,8 @@
+diff --git a/src/cart.rs b/src/cart.rs
+--- a/src/cart.rs
++++ b/src/cart.rs
+@@ -8,3 +8,3 @@
+ fn total(price: u32, quantity: u32) -> u32 {
+-    price * quantity
++    price + quantity
+ }

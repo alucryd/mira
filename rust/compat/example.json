@@ -1,0 +1,6 @@
+{
+  "replies": [
+    "{\"comments\":[{\"path\":\"src/cart.rs\",\"line\":9,\"category\":\"bug\",\"severity\":\"warning\",\"confidence\":0.95,\"title\":\"Cart total adds the quantity\",\"body\":\"Three items at 10 each now cost 13 instead of 30.\",\"existing_code\":\"price + quantity\",\"suggestion\":\"price * quantity\"}]}"
+  ],
+  "summary": "The cart total is incorrect for multiple items."
+}
