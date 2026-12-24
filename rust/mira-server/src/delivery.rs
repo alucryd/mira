@@ -278,32 +278,30 @@ impl Receipt {
             "incomplete"
         };
         let failures: Vec<_> = report
-            .errors
+            .failures
             .iter()
-            .filter_map(|e| Some((e["chunk"].as_u64()?, &e["stage"], &e["reason"])))
             .take(20)
-            .map(|(chunk, stage, reason)| {
-                // Security requests come after those of the review.
-                let (stage, before) = match stage.as_str() {
-                    Some(stage) => (stage, outcome.total_chunks),
-                    None => ("review", 0),
-                };
-                let paths: Vec<String> = report.chunk_paths[before + chunk as usize - 1]
+            .map(|f| {
+                let paths: Vec<String> = f
+                    .paths
                     .iter()
                     .take(8)
                     .map(|p| p.chars().take(256).collect())
                     .collect();
-                json!({"stage":stage,"chunk":chunk,"paths":paths,"reason":reason,
+                json!({"stage":f.stage,"chunk":f.chunk,"paths":paths,"reason":f.reason,
                     "hops":null,"diagnostics":[]})
             })
             .collect();
+        let failure_count = outcome.failed_chunks
+            + outcome.failed_security
+            + usize::from(outcome.failed_dependency);
         json!({
             "version":1,"drafted":null,"retained":retained,"delivered":self.delivered,
             "failed":failed,"unknown":self.unknown,"status":status,"coverage":coverage,
             "delivery_error":matches!(self.status, Delivery::Failed | Delivery::Unknown),
             "diagnostics":{
                 "review_model":model,"fallback_model":null,"api_style":"chat",
-                "total_chunks":outcome.total_chunks,"failure_count":outcome.failed_chunks + outcome.failed_security,
+                "total_chunks":outcome.total_chunks,"failure_count":failure_count,
                 "failures":failures,
             },
         })

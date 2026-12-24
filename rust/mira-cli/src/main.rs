@@ -130,6 +130,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
         Config::default()
     };
     settings.review.security_pass = false;
+    settings.review.dependency_overlap = false;
     if let Some(max) = max_comments {
         settings.filter.max_comments = max
     }

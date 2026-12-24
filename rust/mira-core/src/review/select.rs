@@ -46,11 +46,27 @@ fn priority(file: &File) -> i32 {
     risk * 250 + change + file.changes().min(250) as i32
 }
 
+fn manifest(file: &File) -> bool {
+    static MANIFEST: LazyLock<RegexSet> = LazyLock::new(|| RegexSet::new(&DATA.manifests).unwrap());
+    static LOCKFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&DATA.lockfile).unwrap());
+    matches!(file.change, Change::Added | Change::Modified)
+        && MANIFEST.is_match(&file.path)
+        && !LOCKFILE.is_match(&file.path)
+}
+
+pub(super) struct Selection {
+    pub files: Vec<File>,
+    /// Every reviewable path, including those left out.
+    pub all: Vec<String>,
+    /// Changed dependency files, even if they are too large for the review.
+    pub manifests: Vec<File>,
+}
+
 pub(super) fn select(
     mut files: Vec<File>,
     config: &Config,
     skipped: &mut Vec<String>,
-) -> Result<(Vec<File>, Vec<String>), &'static str> {
+) -> Result<Selection, &'static str> {
     let filter = &config.filter;
     let mut builder = GlobSetBuilder::new();
     for pattern in &filter.exclude_patterns {
@@ -76,6 +92,11 @@ pub(super) fn select(
     if let Some(only) = &config.only_paths {
         files.retain(|f| only.contains(&f.path));
     }
+    let manifests = if config.review.dependency_overlap {
+        files.iter().filter(|f| manifest(f)).cloned().collect()
+    } else {
+        vec![]
+    };
     files.sort_by_cached_key(|f| (Reverse(priority(f)), f.path.clone()));
     let mut remaining = config.review.max_diff_size;
     files.retain(|f| {
@@ -87,7 +108,11 @@ pub(super) fn select(
         remaining -= size;
         true
     });
-    Ok((files, all))
+    Ok(Selection {
+        files,
+        all,
+        manifests,
+    })
 }
 
 /// Requests for the security pass. Leaves out tests, docs, styles and lockfiles

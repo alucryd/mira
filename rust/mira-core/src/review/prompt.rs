@@ -22,6 +22,11 @@ pub(super) static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
     )
     .expect("valid embedded security template");
     env.add_template(
+        "dependency",
+        include_str!("../../../../src/mira/llm/prompts/templates/dependency_review.jinja2"),
+    )
+    .expect("valid embedded dependency template");
+    env.add_template(
         "walkthrough",
         include_str!("../../../../src/mira/llm/prompts/templates/walkthrough.jinja2"),
     )
@@ -156,6 +161,20 @@ pub(super) fn security(files: &[File], config: &Config) -> Result<Vec<Message>, 
         .unwrap()
         .render(context!(file_paths=>paths, pr_title=>config.title))
         .map_err(|_| "could not render security prompt")?;
+    Ok(assemble(&rendered, files, config))
+}
+
+pub(super) fn dependency(
+    files: &[File],
+    packages: &[String],
+    config: &Config,
+) -> Result<Vec<Message>, &'static str> {
+    let paths: Vec<_> = files.iter().map(|f| &f.path).collect();
+    let rendered = REVIEW
+        .get_template("dependency")
+        .unwrap()
+        .render(context!(file_paths=>paths, existing_packages=>packages, pr_title=>config.title))
+        .map_err(|_| "could not render dependency prompt")?;
     Ok(assemble(&rendered, files, config))
 }
 

@@ -180,7 +180,10 @@ one at a time.
   selection and fallback, in one request per chunk without repository tools.
 - Done. [The secrets scan](README.md#secrets-scan) uses Python's patterns and runs
   before the model calls.
-- Port the dependency review and OSV lookup.
+- Done. [The dependency review](README.md#dependency-review) also covers
+  `Cargo.toml`, now that Python's inventory reads Cargo files.
+- Port the OSV lookup. Only check exact versions, as `"1"` in `Cargo.toml` is a
+  range and not an installed version.
 - Finish grounded summary regeneration and full walkthrough rendering.
   Verify cancellation of every additional model call.
 

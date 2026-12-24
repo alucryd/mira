@@ -1,4 +1,4 @@
-use super::{Config, DATA, critique, diff::File};
+use super::{Config, DATA, Pass, critique, diff::File};
 use crate::confidence::Severity;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -160,7 +160,7 @@ fn cited(file: &File, quote: &str) -> bool {
 }
 
 impl Draft {
-    fn locate(self, files: &[File], security: bool) -> Option<Comment> {
+    fn locate(self, files: &[File], pass: Pass) -> Option<Comment> {
         let file = files.iter().find(|f| f.path == self.path)?;
         if self.line < 1
             || self
@@ -198,10 +198,10 @@ impl Draft {
         });
         let title = self.title.chars().take(80).collect::<String>();
         let text = format!("{} {}", title, self.body);
-        let category = if security && is_security(&self.category, &text) {
-            "security".into()
-        } else {
-            self.category
+        let category = match pass {
+            Pass::Security if is_security(&self.category, &text) => "security".into(),
+            Pass::Dependency => "dependency".into(),
+            _ => self.category,
         };
         let severity = classify(severity(&self.severity), &category, &text);
         Some(Comment {
@@ -246,7 +246,7 @@ pub fn review_object(text: &str) -> Option<serde_json::Value> {
     Some(value)
 }
 
-pub(super) fn parse(text: &str, files: &[File], security: bool) -> Option<(Vec<Comment>, String)> {
+pub(super) fn parse(text: &str, files: &[File], pass: Pass) -> Option<(Vec<Comment>, String)> {
     #[derive(Deserialize)]
     struct Response {
         #[serde(default)]
@@ -266,7 +266,7 @@ pub(super) fn parse(text: &str, files: &[File], security: bool) -> Option<(Vec<C
         result
             .comments
             .into_iter()
-            .filter_map(|draft| draft.locate(files, security))
+            .filter_map(|draft| draft.locate(files, pass))
             .collect(),
         result.summary,
     ))

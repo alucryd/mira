@@ -97,8 +97,7 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title.
-- Python's dependency review and vulnerability lookup are not ported yet.
-  Neither is reading other files of the repository during a review.
+- Python's vulnerability lookup is not ported yet. Neither is reading other files of the repository during a review.
 
 ## Guide reviews
 
@@ -274,6 +273,19 @@ passwords and tokens in quotes. No model is involved.
   are hidden from its prompt, so it could not confirm them.
 - Set `review.secrets_scan: false` in the YAML to skip it.
 
+### Dependency review
+
+As in Python, a pull request that changes a dependency file such as `Cargo.toml`
+or `package.json` gets one more model request. It flags added packages that
+duplicate one the repository already uses.
+
+- With a database, the request lists the packages Python's indexer found.
+  Otherwise the model only sees the changed files.
+- A failure is listed in `model_errors` and does not make the review incomplete.
+- Set `review.dependency_overlap: false` in the YAML, or turn it off in the
+  dashboard, to skip it.
+- Unlike Python, it uses the review model rather than the indexing model.
+
 ### Check findings before posting
 
 As in Python, a second model call grades each finding against the diff around
@@ -344,8 +356,8 @@ another diff. Do not install this preview over a working Python `mira`.
 - `--config` reads an explicit YAML file. Only first-pass file limits,
   filtering, chunk limits, context size and prompt options are used. CLI
   `--confidence` and `--max-comments` override the filter settings.
-  Walkthroughs, the security pass, the self-check, other review passes and dashboard settings are
-  disabled.
+  The secrets scan runs. Walkthroughs, the security pass, the dependency review,
+  the self-check and dashboard settings are disabled.
 - A blocker returns exit code 1 with a JSON result. An input error returns
   a nonzero code and a diagnostic on stderr. Inspect the summary for partial
   failures even on exit code 0, as in Python.

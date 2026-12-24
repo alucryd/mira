@@ -592,6 +592,7 @@
     "This file is generated",
     "@generated"
   ],
+  "lockfile": "(^|/)((uv|poetry|composer|Cargo)\\.lock|package-lock\\.json)$",
   "low": [
     "(^|/)(tests?|spec|fixtures?|__tests__|__mocks__)/",
     "(^|/)(docs?|examples?)/",
@@ -604,6 +605,20 @@
     "\\.generated\\.",
     "_generated\\.",
     "\\.pb\\.(go|py|js|ts)$"
+  ],
+  "manifests": [
+    "(^|/)uv\\.lock$",
+    "(^|/)poetry\\.lock$",
+    "(^|/)composer\\.lock$",
+    "(^|/)Cargo\\.lock$",
+    "(^|/)package-lock\\.json$",
+    "(^|/)package\\.json$",
+    "(^|/)requirements[^/]*\\.txt$",
+    "(^|/)pyproject\\.toml$",
+    "(^|/)go\\.mod$",
+    "(^|/)Cargo\\.toml$",
+    "(^|/)composer\\.json$",
+    "(^|/)(Dockerfile|[^/]+\\.Dockerfile)$"
   ],
   "never": [
     "\\.lock$|^Pipfile\\.lock$|package-lock\\.json$|yarn\\.lock$|pnpm-lock\\.yaml$",

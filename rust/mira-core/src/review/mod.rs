@@ -31,6 +31,8 @@ struct Vocabulary {
     universal: Vec<String>,
     exclude_patterns: Vec<String>,
     generated_markers: Vec<String>,
+    manifests: Vec<String>,
+    lockfile: String,
     sensitive: Vec<String>,
     low: Vec<String>,
     never: Vec<String>,
@@ -87,6 +89,8 @@ pub struct Review {
     pub security_pass: bool,
     /// Look for hardcoded credentials, without a model.
     pub secrets_scan: bool,
+    /// Look for added dependencies that duplicate one already in use.
+    pub dependency_overlap: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -102,6 +106,7 @@ impl Default for Review {
             self_critique: true,
             security_pass: true,
             secrets_scan: true,
+            dependency_overlap: true,
             custom_instructions: None,
         }
     }
@@ -184,10 +189,21 @@ pub struct Message {
     pub content: String,
 }
 
+/// What a model request is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    Review,
+    Security,
+    Dependency,
+}
+
 pub struct Plan {
     config: Config,
     chunks: Vec<Vec<diff::File>>,
     security: Vec<Vec<diff::File>>,
+    manifests: Vec<diff::File>,
+    /// Names the repository already depends on.
+    packages: Vec<String>,
     secrets: Vec<Comment>,
     all: Vec<String>,
     selected: Vec<String>,
@@ -208,6 +224,7 @@ pub struct Outcome {
     pub failed_chunks: usize,
     /// Security requests without a usable reply. Not part of the chunk counts.
     pub failed_security: usize,
+    pub failed_dependency: bool,
 }
 
 impl Outcome {
@@ -243,7 +260,11 @@ impl Plan {
         let patch = diff::parse(text)?;
         let empty = patch.is_empty();
         let mut skipped = vec![];
-        let (mut files, all) = select::select(patch, &config, &mut skipped)?;
+        let select::Selection {
+            mut files,
+            all,
+            mut manifests,
+        } = select::select(patch, &config, &mut skipped)?;
         let skip_reason = if empty {
             Some("No files to review.")
         } else if files.is_empty() && skipped.is_empty() {
@@ -253,6 +274,9 @@ impl Plan {
         } else {
             None
         };
+        if skip_reason.is_some() {
+            manifests.clear();
+        }
         let selected = files.iter().map(|f| f.path.clone()).collect();
         let limit = config.llm.max_context_tokens;
         let security = if config.review.security_pass {
@@ -273,6 +297,8 @@ impl Plan {
             config,
             chunks,
             security,
+            manifests,
+            packages: vec![],
             secrets,
             all,
             selected,
@@ -281,27 +307,41 @@ impl Plan {
         })
     }
 
-    /// The review requests, then those of the security pass.
+    /// Whether a request will ask about added dependencies.
+    pub fn has_manifests(&self) -> bool {
+        !self.manifests.is_empty()
+    }
+
+    /// Tell that request what the repository already depends on.
+    pub fn set_packages(&mut self, names: Vec<String>) {
+        self.packages = names;
+    }
+
+    /// The files of each request, in request order.
+    fn batches(&self) -> impl Iterator<Item = (Pass, &[diff::File])> {
+        let review = self.chunks.iter().map(|f| (Pass::Review, f.as_slice()));
+        let security = self.security.iter().map(|f| (Pass::Security, f.as_slice()));
+        let dependency = self
+            .has_manifests()
+            .then_some((Pass::Dependency, self.manifests.as_slice()));
+        review.chain(security).chain(dependency)
+    }
+
     pub fn requests(
         &self,
     ) -> impl ExactSizeIterator<Item = Result<Vec<Message>, &'static str>> + '_ {
-        (0..self.chunks.len() + self.security.len()).map(|i| match self.chunks.get(i) {
-            Some(files) => prompt::messages(files, &self.config),
-            None => prompt::security(&self.security[i - self.chunks.len()], &self.config),
+        let batches: Vec<_> = self.batches().collect();
+        batches.into_iter().map(|(pass, files)| match pass {
+            Pass::Review => prompt::messages(files, &self.config),
+            Pass::Security => prompt::security(files, &self.config),
+            Pass::Dependency => prompt::dependency(files, &self.packages, &self.config),
         })
     }
 
-    /// How many of the requests belong to the review itself.
-    pub fn review_requests(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// The files in each request, in request order.
-    pub fn chunk_paths(&self) -> Vec<Vec<String>> {
-        self.chunks
-            .iter()
-            .chain(&self.security)
-            .map(|files| files.iter().map(|f| f.path.clone()).collect())
+    /// The purpose and files of each request, in request order.
+    pub fn passes(&self) -> Vec<(Pass, Vec<String>)> {
+        self.batches()
+            .map(|(pass, files)| (pass, files.iter().map(|f| f.path.clone()).collect()))
             .collect()
     }
 
@@ -355,36 +395,32 @@ impl Plan {
     /// of replies is a transport error and must never produce a clean review.
     pub fn finish(
         self,
-        mut replies: Vec<Option<String>>,
+        replies: Vec<Option<String>>,
         regenerated_summary: Option<&str>,
     ) -> Result<Outcome, &'static str> {
         if replies.len() != self.requests().len() {
             return Err("reply count does not match review chunks");
         }
-        let security = replies.split_off(self.chunks.len());
         let mut comments = vec![];
         let mut failed_paths = vec![];
         let mut summaries = vec![];
         let mut failed_chunks = 0;
-        for (files, reply) in self.chunks.iter().zip(replies) {
-            if let Some((drafts, summary)) = reply
-                .as_deref()
-                .and_then(|s| findings::parse(s, files, false))
-            {
-                comments.extend(drafts);
-                if !summary.is_empty() {
-                    summaries.push(summary);
-                }
-            } else {
-                failed_chunks += 1;
-                failed_paths.extend(files.iter().map(|f| f.path.clone()));
-            }
-        }
         let mut failed_security = 0;
-        for (files, reply) in self.security.iter().zip(security) {
-            match reply.and_then(|s| findings::parse(&s, files, true)) {
-                Some((drafts, _)) => comments.extend(drafts),
-                None => failed_security += 1,
+        let mut failed_dependency = false;
+        for ((pass, files), reply) in self.batches().zip(replies) {
+            match (pass, reply.and_then(|s| findings::parse(&s, files, pass))) {
+                (_, Some((drafts, summary))) => {
+                    comments.extend(drafts);
+                    if pass == Pass::Review && !summary.is_empty() {
+                        summaries.push(summary);
+                    }
+                }
+                (Pass::Review, None) => {
+                    failed_chunks += 1;
+                    failed_paths.extend(files.iter().map(|f| f.path.clone()));
+                }
+                (Pass::Security, None) => failed_security += 1,
+                (Pass::Dependency, None) => failed_dependency = true,
             }
         }
         comments.extend(self.secrets);
@@ -432,6 +468,7 @@ impl Plan {
             total_chunks,
             failed_chunks,
             failed_security,
+            failed_dependency,
         })
     }
 }

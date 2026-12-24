@@ -1,7 +1,7 @@
 //! OpenAI-compatible Chat Completions. No implicit network endpoint.
 use crate::{Result, base_url, limited_body};
 use mira_core::confidence::Score;
-use mira_core::review::{Message, Outcome, Plan, review_object};
+use mira_core::review::{Message, Outcome, Pass, Plan, review_object};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -78,11 +78,20 @@ pub(crate) struct Usage {
     attempts: AtomicU64,
 }
 
+/// A model request of the review without a usable reply.
+pub(crate) struct Failure {
+    pub stage: &'static str,
+    /// Counted from one within the stage.
+    pub chunk: usize,
+    pub paths: Vec<String>,
+    pub reason: String,
+}
+
 pub(crate) struct Report {
     pub outcome: Outcome,
     pub usage: Usage,
     pub errors: Vec<Value>,
-    pub chunk_paths: Vec<Vec<String>>,
+    pub failures: Vec<Failure>,
     pub summary: Option<String>,
     pub score: Option<Score>,
 }
@@ -216,27 +225,26 @@ impl Model {
             None
         };
         let critic = plan.critic();
-        let chunk_paths = plan.chunk_paths();
-        let chunks = plan.review_requests();
+        let passes = plan.passes();
         let (security, fallback) = self.security();
-        let failures: Vec<OnceLock<String>> = (0..plan.requests().len())
-            .map(|_| OnceLock::new())
-            .collect();
+        let reasons: Vec<OnceLock<String>> = passes.iter().map(|_| OnceLock::new()).collect();
         let mut outcome = plan
             .execute(
                 |index, messages| {
-                    let (failure, usage) = (&failures[index], &usage);
+                    let (failure, usage) = (&reasons[index], &usage);
+                    let pass = passes[index].0;
                     let (security, fallback) = (&security, &fallback);
                     async move {
-                        let reply = if index < chunks {
-                            self.chunk(messages, usage).await
-                        } else if let Some(fallback) = fallback {
-                            match security.chunk(messages.clone(), usage).await {
-                                Err(_) => fallback.chunk(messages, usage).await,
-                                reply => reply,
+                        let reply = match (pass, fallback) {
+                            (Pass::Review, _) => self.chunk(messages, usage, None).await,
+                            (Pass::Dependency, _) => self.chunk(messages, usage, Some(0.0)).await,
+                            (Pass::Security, None) => security.chunk(messages, usage, None).await,
+                            (Pass::Security, Some(fallback)) => {
+                                match security.chunk(messages.clone(), usage, None).await {
+                                    Err(_) => fallback.chunk(messages, usage, None).await,
+                                    reply => reply,
+                                }
                             }
-                        } else {
-                            security.chunk(messages, usage).await
                         };
                         match reply {
                             Ok(content) => Ok(Some(content)),
@@ -250,17 +258,28 @@ impl Model {
                 None,
             )
             .await?;
+        let mut failures = vec![];
+        let mut previous = None;
+        let mut chunk = 0;
+        for ((pass, paths), reason) in passes.into_iter().zip(reasons) {
+            chunk = if previous == Some(pass) { chunk + 1 } else { 1 };
+            previous = Some(pass);
+            if let Some(reason) = reason.into_inner() {
+                failures.push(Failure {
+                    stage: match pass {
+                        Pass::Review => "review",
+                        Pass::Security => "security",
+                        Pass::Dependency => "dependency",
+                    },
+                    chunk,
+                    paths,
+                    reason,
+                });
+            }
+        }
         let mut errors: Vec<Value> = failures
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, failure)| {
-                failure
-                    .into_inner()
-                    .map(|reason| match i.checked_sub(chunks) {
-                        None => json!({"chunk":i+1, "reason":reason}),
-                        Some(i) => json!({"stage":"security","chunk":i+1,"reason":reason}),
-                    })
-            })
+            .iter()
+            .map(|f| json!({"stage":f.stage,"chunk":f.chunk,"reason":f.reason}))
             .collect();
         // Do not exceed the per-review chunk limit by running an extra request
         // alongside the chunk pass.
@@ -305,7 +324,7 @@ impl Model {
             outcome,
             usage,
             errors,
-            chunk_paths,
+            failures,
             summary,
             score,
         })
@@ -315,6 +334,7 @@ impl Model {
         &self,
         mut messages: Vec<Message>,
         usage: &Usage,
+        temperature: Option<f64>,
     ) -> std::result::Result<String, String> {
         if let Some(first) = messages.first_mut() {
             const OUTPUT: &str = "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion.";
@@ -326,7 +346,7 @@ impl Model {
                 first.content = first.content.replacen(tool, OUTPUT, 1);
             }
         }
-        let content = self.complete(messages, usage, None, true).await?;
+        let content = self.complete(messages, usage, temperature, true).await?;
         let parsed = review_object(&content).ok_or("invalid structured output")?;
         if !parsed["comments"].is_array() {
             return Err("missing comments array".into());

@@ -1,5 +1,5 @@
 use mira_core::confidence::Severity;
-use mira_core::review::{Config, Plan};
+use mira_core::review::{Config, Pass, Plan};
 use std::cell::Cell;
 use std::future::{pending, poll_fn};
 use std::task::{Context, Poll, Waker};
@@ -259,11 +259,16 @@ fn security_pass_reads_relevant_files_after_the_review() {
         "web/dist/x.js",
         "api/login.py",
     ]);
-    assert_eq!(plan.review_requests(), 1);
-    assert_eq!(plan.chunk_paths()[1..], [["api/login.py"]]);
+    let security = |plan: &Plan| {
+        let mut passes = plan.passes();
+        assert_eq!(passes.remove(0).0, Pass::Review);
+        passes
+    };
+    let expected = |path: &str| vec![(Pass::Security, vec![path.to_owned()])];
+    assert_eq!(security(&plan), expected("api/login.py"));
     // Nothing but documentation is still checked.
     let plan = paths(&["README.md"]);
-    assert_eq!(plan.chunk_paths()[1..], [["README.md"]]);
+    assert_eq!(security(&plan), expected("README.md"));
     assert_eq!(
         Plan::prepare("", Config::default(), |_| 1)
             .unwrap()
@@ -317,4 +322,26 @@ fn security_findings_join_the_review() {
         .unwrap();
     assert_eq!((outcome.failed_chunks, outcome.failed_security), (0, 1));
     assert!(outcome.failed_paths.is_empty());
+}
+
+#[test]
+fn dependency_pass_reads_changed_manifests_only() {
+    let manifests = |diff: &str| {
+        let mut config = single_pass();
+        // Small limits leave manifests out of the review, not out of this pass.
+        config.review.max_file_size = 60;
+        let plan = Plan::prepare(diff, config, |_| 1).unwrap();
+        let passes = plan.passes().into_iter();
+        passes
+            .filter(|(pass, _)| *pass == Pass::Dependency)
+            .flat_map(|(_, paths)| paths)
+            .collect::<Vec<_>>()
+    };
+    let large = patch("web/package.json").replace("after", &"x".repeat(80));
+    let gone = "--- a/go.mod\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+    let diff = patch("a.rs") + &large + &patch("Cargo.toml") + &patch("composer.lock") + gone;
+    let mut found = manifests(&diff);
+    found.sort();
+    assert_eq!(found, ["Cargo.toml", "web/package.json"]);
+    assert!(manifests(&large).is_empty());
 }

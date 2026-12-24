@@ -25,7 +25,11 @@ from jinja2 import Environment, PackageLoader
 from mira.core.diff_parser import parse_diff
 from mira.core.passes import self_critique
 from mira.core.threads import _extract_sections
-from mira.llm.prompts.review import build_conversation_prompt, build_security_review_prompt
+from mira.llm.prompts.review import (
+    build_conversation_prompt,
+    build_dependency_review_prompt,
+    build_security_review_prompt,
+)
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
 from mira.models import ReviewComment, Severity, UnresolvedThread
 
@@ -500,7 +504,9 @@ def test_stale_head_and_nonretryable_model_error(serve):
         result = sim.result()["result"]
         assert result["status"] == "incomplete" and result["failed_chunks"] == 1
         assert result["token_usage"]["attempts"] == 1
-        assert result["model_errors"] == [{"chunk": 1, "reason": "model HTTP 401"}]
+        assert result["model_errors"] == [
+            {"stage": "review", "chunk": 1, "reason": "model HTTP 401"}
+        ]
 
 
 def test_chunk_capacity_timeout_and_shutdown(serve):
@@ -517,7 +523,9 @@ def test_chunk_capacity_timeout_and_shutdown(serve):
         result = sim.result()["result"]
         assert result["total_chunks"] == 2 and result["failed_chunks"] == 1
         assert result["reviewed_files"] == 1
-        assert result["model_errors"] == [{"chunk": 1, "reason": "model timeout"}]
+        assert result["model_errors"] == [
+            {"stage": "review", "chunk": 1, "reason": "model timeout"}
+        ]
         sim.webhook(3)
         sim.call()  # held open during SIGTERM
 
@@ -1504,3 +1512,57 @@ def test_push_interrupts_the_security_pass(serve):
         sim.sha = "b" * 40
         sim.webhook(1, "synchronize")
         assert all(call.disconnected.wait(3) for call in calls)
+
+
+MANIFEST = """--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,2 +1,3 @@
+ [dependencies]
+ chrono = "0.4"
++jiff = "0.2"
+"""
+OVERLAP = json.dumps(
+    {
+        "comments": [
+            {
+                "path": "Cargo.toml",
+                "line": 3,
+                "severity": "suggestion",
+                "category": "maintainability",
+                "confidence": 0.9,
+                "title": "jiff overlaps with chrono",
+                "body": "Both handle dates.",
+            }
+        ]
+    }
+)
+
+
+def assert_dependency_request(call, packages):
+    python = build_dependency_review_prompt(parse_diff(MANIFEST).files, packages, "Test PR")
+    system, user = call.body["messages"]
+    head, tail = python[0]["content"].split("Use the `submit_review` tool.")
+    assert system["content"].startswith(head) and system["content"].endswith(tail.strip())
+    assert user["content"].startswith(python[1]["content"])
+    assert call.body["temperature"] == 0 and "reasoning_effort" not in call.body
+
+
+def test_dependency_pass_like_python(serve):
+    review = {"walkthrough": False, "max_concurrent_chunks": 1}
+    with serve(review=review, show=True) as sim:
+        sim.diff = MANIFEST
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        call = sim.call()
+        assert_dependency_request(call, [])
+        call.reply(OVERLAP)
+        result = sim.result()["result"]
+        assert [c["category"] for c in result["comments"]] == ["dependency"]
+
+        # As in Python, this pass is optional and does not hold back the verdict.
+        sim.webhook(2)
+        sim.call().reply('{"comments":[]}')
+        sim.call().reply("private-canary", 400)
+        result = sim.result()["result"]
+        assert result["status"] == "completed" and result["findings"] == 0
+        assert [e["stage"] for e in result["model_errors"]] == ["dependency"]

@@ -7,6 +7,7 @@ from pathlib import Path
 from mira.analysis import severity
 from mira.config import FilterConfig
 from mira.core import engine, file_filter, file_types, priority
+from mira.index import manifests
 from mira.llm.prompts import footguns
 from mira.security import secrets_scan
 
@@ -21,6 +22,8 @@ def vocabulary():
         "footguns": footguns._FOOTGUNS,
         "universal": footguns._UNIVERSAL,
         "exclude_patterns": FilterConfig().exclude_patterns,
+        "manifests": [pattern.pattern for pattern, _ in manifests._PARSERS],
+        "lockfile": manifests._LOCKFILE.pattern,
         "generated_markers": file_filter._GENERATED_MARKERS,
         "sensitive": [pattern.pattern for pattern in priority._SENSITIVE_PATTERNS],
         "low": [pattern.pattern for pattern in priority._LOW_PRIORITY_PATTERNS],

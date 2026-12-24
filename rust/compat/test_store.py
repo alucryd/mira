@@ -8,10 +8,12 @@ import time
 import pytest
 from test_server import (  # noqa: F401
     DIFF,
+    MANIFEST,
     MARKER,
     REPLY,
     WARNING,
     add_thread,
+    assert_dependency_request,
     python_check,
     serve,
     verdicts,
@@ -21,6 +23,7 @@ from test_server import (  # noqa: F401
 from mira.analysis.feedback import synthesize_from_human_reviews, synthesize_rules
 from mira.config import MiraConfig
 from mira.dashboard.db import PRReviewProgress
+from mira.index.indexer import _store_manifest_file
 from mira.llm.prompts.operator import render_operator_instructions
 from mira.llm.prompts.review import build_review_prompt
 from mira.models import ReviewComment, Severity
@@ -435,6 +438,29 @@ def test_failed_security_pass_from_the_dashboard_model(serve, database, dashboar
     assert (diagnostics.total_chunks, diagnostics.failure_count) == (1, 1)
     assert ReviewOutcome.from_json(event.outcome_json).coverage == "incomplete"
     assert app.get_last_reviewed_sha("demo", "repo", 63) == ""
+
+
+def test_dependency_pass_knows_indexed_packages(serve, database):  # noqa: F811
+    url, _, index = database
+    lock = '[[package]]\nname = "{}"\nversion = "1.0.0"\nsource = "registry+x"\n'
+    content = "".join(lock.format(name) for name in ("time", "Zed", "chrono"))
+    _store_manifest_file(index, "Cargo.lock", content)
+    review = {"walkthrough": False, "max_concurrent_chunks": 1}
+    try:
+        with serve(publish=True, database=url, review=review) as sim:
+            sim.diff = MANIFEST
+            sim.webhook(64)
+            sim.call().reply('{"comments":[]}')
+            call = sim.call()
+            assert_dependency_request(call, ["Zed", "chrono", "time"])
+            call.reply("private-canary", 400)
+            assert sim.result()["result"]["status"] == "completed"
+        (event,) = index.list_review_events_for_pr(64)
+        (failure,) = read_diagnostics(event.outcome_json).failures
+        assert (failure.stage, failure.paths) == ("dependency", ["Cargo.toml"])
+        assert ReviewOutcome.from_json(event.outcome_json).coverage == "complete"
+    finally:
+        index.replace_manifest_packages("Cargo.lock", [])
 
 
 def test_dashboard_limit_admits_waiting_reviews(serve, database, dashboard):  # noqa: F811

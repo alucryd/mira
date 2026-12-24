@@ -139,6 +139,7 @@ impl Store {
             "SELECT owner, repo, title, content, updated_at FROM review_context LIMIT 0",
             "SELECT title, content, enabled, updated_at FROM global_rules LIMIT 0",
             "SELECT key, value FROM settings LIMIT 0",
+            "SELECT owner, repo, name FROM package_manifests LIMIT 0",
             "SELECT platform, owner, repo, base_branch_policy FROM repos LIMIT 0",
             "SELECT owner, repo, pr_number, comment_category, signal, actor, pr_author FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
@@ -189,6 +190,24 @@ impl Store {
             thinking,
             branches,
         })
+    }
+
+    /// Names of the packages the Python indexer found in the repository.
+    pub async fn packages(&self, pr: &PullRequest) -> Result<Vec<String>> {
+        let (owner, repo, _) = coordinates(pr)?;
+        let query = sqlx::query_scalar(
+            "SELECT DISTINCT name FROM package_manifests WHERE owner=$1 AND repo=$2",
+        )
+        .bind(owner)
+        .bind(repo)
+        .fetch_all(&self.pool);
+        let mut names: Vec<String> = tokio::time::timeout(Duration::from_secs(20), query)
+            .await
+            .map_err(|_| "database timed out")?
+            .map_err(failed)?;
+        // Not in SQL, where the order depends on the database's locale.
+        names.sort();
+        Ok(names)
     }
 
     /// Learned rules and the rules admins wrote, in the order Python uses.

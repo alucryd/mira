@@ -413,7 +413,20 @@ async fn analyze(
     cfg.title = state.title.clone();
     cfg.description = state.body.clone().unwrap_or_default();
     cfg.only_paths = only;
-    let plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
+    let mut plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
+    if plan.has_manifests()
+        && let Some(store) = &shared.store
+    {
+        match store.packages(pr).await {
+            Ok(names) => plan.set_packages(names),
+            Err(reason) => {
+                eprintln!(
+                    "Mira packages not loaded for {}#{}: {reason}",
+                    pr.repo, pr.number
+                )
+            }
+        }
+    }
     let usage = Usage::default();
     // A failure here leaves threads open and must not stop the review.
     let resolution = if settings.auto_resolve {
