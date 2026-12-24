@@ -1,4 +1,4 @@
-use super::{Config, DATA, diff::File};
+use super::{Config, DATA, critique, diff::File};
 use crate::confidence::Severity;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,9 @@ pub struct Comment {
     pub body: String,
     pub confidence: f64,
     pub suggestion: Option<String>,
+    /// Quote and diff for the self-check. Never published.
+    #[serde(skip)]
+    pub(super) evidence: String,
 }
 
 fn cited(file: &File, quote: &str) -> bool {
@@ -154,6 +157,7 @@ impl Draft {
             &format!("{} {}", title, self.body),
         );
         Some(Comment {
+            evidence: critique::evidence(file, &self.existing_code, line, end_line),
             path: self.path,
             line,
             end_line,
@@ -167,7 +171,6 @@ impl Draft {
     }
 }
 
-/// Decode common local-model wrappers before checking the response schema.
 /// Drop a leading reasoning block. None if it never ends.
 pub fn without_thoughts(text: &str) -> Option<&str> {
     let text = text.trim();
@@ -178,6 +181,7 @@ pub fn without_thoughts(text: &str) -> Option<&str> {
     }
 }
 
+/// Decode common local-model wrappers before checking the response schema.
 pub fn review_object(text: &str) -> Option<serde_json::Value> {
     let mut text = without_thoughts(text)?;
     if text.starts_with("```") {

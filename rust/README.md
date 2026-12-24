@@ -97,7 +97,7 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title.
-  Security and verification passes are still pending.
+  The security pass is still pending.
 
 ## Guide reviews
 
@@ -245,12 +245,28 @@ Rust continues from Python's progress in the same way. Back up the database firs
 - `last_reviewed_sha` moves only after a complete, delivered review. Python then
   re-reads more code after a partial review, but never skips unreviewed changes.
 
+### Check findings before posting
+
+As in Python, a second model call grades each finding against the diff around
+it. It runs after the chunk reviews, only when there are findings. The team's
+rules are included, so findings that enforce them are not graded as style.
+
+- Proven findings are kept and unsupported ones are dropped. Plausible ones are
+  kept if they are warnings or blockers with a confidence of at least 0.75.
+- Dropped findings are not posted, saved or counted in the merge score.
+- If the call fails or returns no grades, Mira keeps every finding and adds
+  a `self_critique` entry to `model_errors`.
+- Set `review.self_critique: false` in the YAML, or turn it off in the dashboard,
+  to skip it.
+- Unlike Python, it uses the review model rather than the indexing model, and
+  also grades findings that are already open on GitHub.
+
 ### Thinking mode
 
 As in Python, reviews, walkthroughs and questions ask the model to think with
 `reasoning_effort: medium`. Set `llm.review_reasoning_effort` to `low`, `high`,
 `xhigh`, `max` or `off`, or choose a mode in the dashboard. Fix verification,
-thread replies and rule learning never ask for thinking.
+the self-check, thread replies and rule learning never ask for thinking.
 
 - `llm.temperature` is not sent while thinking, because some models refuse it.
 - If the endpoint answers 400 and mentions reasoning, Mira logs it and continues
@@ -299,7 +315,8 @@ another diff. Do not install this preview over a working Python `mira`.
 - `--config` reads an explicit YAML file. Only first-pass file limits,
   filtering, chunk limits, context size and prompt options are used. CLI
   `--confidence` and `--max-comments` override the filter settings.
-  Walkthroughs, other review passes and dashboard settings are disabled.
+  Walkthroughs, the self-check, other review passes and dashboard settings are
+  disabled.
 - A blocker returns exit code 1 with a JSON result. An input error returns
   a nonzero code and a diagnostic on stderr. Inspect the summary for partial
   failures even on exit code 0, as in Python.

@@ -1,5 +1,6 @@
 //! Transport-independent first review pass. The caller supplies a model
 //! transport and owns the future for the entire review.
+mod critique;
 mod diff;
 mod findings;
 pub mod learn;
@@ -10,12 +11,15 @@ pub mod talk;
 pub mod verify;
 
 use crate::confidence::Severity;
+pub use critique::Critic;
 pub use findings::{Comment, review_object, without_thoughts};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use operator::instruct;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
+
+const CLEAN: &str = "No issues found.";
 
 #[derive(Deserialize)]
 struct Vocabulary {
@@ -71,6 +75,8 @@ pub struct Review {
     pub context_lines: u32,
     pub include_summary: bool,
     pub focus_only_on_problems: bool,
+    /// Grade each finding in a second model call and drop unsupported ones.
+    pub self_critique: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -83,6 +89,7 @@ impl Default for Review {
             context_lines: 3,
             include_summary: true,
             focus_only_on_problems: false,
+            self_critique: true,
             custom_instructions: None,
         }
     }
@@ -258,6 +265,14 @@ impl Plan {
             .collect()
     }
 
+    /// The self-check, unless disabled. Create it before consuming the plan.
+    pub fn critic(&self) -> Option<Critic> {
+        self.config
+            .review
+            .self_critique
+            .then(|| Critic::new(&self.config))
+    }
+
     /// Compact metadata-only walkthrough. Render before consuming the plan.
     pub fn walkthrough_messages(&self) -> Result<Vec<Message>, &'static str> {
         prompt::walkthrough(self.chunks.iter().flatten(), &self.config)
@@ -333,7 +348,7 @@ impl Plan {
         } else if failed_chunks > 0 {
             incomplete(failed_chunks, total_chunks, &original)
         } else if comments.is_empty() {
-            "No issues found.".into()
+            CLEAN.into()
         } else {
             // A recording may omit the separate summary pass. Never label
             // retained findings as a clean review when that happens.

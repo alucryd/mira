@@ -12,6 +12,7 @@ from test_server import (  # noqa: F401
     REPLY,
     WARNING,
     add_thread,
+    python_check,
     serve,
     verdicts,
     walkthrough,
@@ -22,6 +23,7 @@ from mira.config import MiraConfig
 from mira.dashboard.db import PRReviewProgress
 from mira.llm.prompts.operator import render_operator_instructions
 from mira.llm.prompts.review import build_review_prompt
+from mira.models import ReviewComment, Severity
 from mira.review_logs import read_diagnostics
 from mira.review_outcome import ReviewOutcome
 
@@ -276,14 +278,16 @@ def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # no
     yaml = {"custom_instructions": "From the YAML."}
     block = render_operator_instructions("From the dashboard.")
     try:
-        with serve(publish=True, database=url, review=yaml) as sim:
+        with serve(publish=True, database=url, review={**yaml, "self_critique": True}) as sim:
             add_thread(sim, "open")
             sim.files = {"src/cart.rs": "one\ntwo\n"}
             sim.webhook(40)
             verify = sim.call()
             verify.reply(verdicts(open=False))
             review = sim.call()
-            review.reply(json.dumps({"summary": "", "comments": []}))
+            review.reply()
+            check = sim.call()
+            check.reply(json.dumps({"verdicts": [{"index": 0, "evidence": "unsupported"}]}))
             summary = sim.call()
             summary.reply("{}")
             sim.result()
@@ -315,6 +319,15 @@ def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # no
         assert section == rules_section(python)
         assert section.count("- learned") == 10 and "PENDING" not in section
         assert "PAUSED" not in section and "Global 1" not in section
+
+        finding = json.loads(REPLY)["comments"][0]
+        finding.pop("suggestion")
+        finding.update(end_line=None, severity=Severity.WARNING)
+        expected = python_check(
+            [ReviewComment(**finding)], DIFF, index.get_learned_rules_text(), custom
+        )
+        assert "## Team preferences" in expected
+        assert check.body["messages"][0]["content"].startswith(expected)
 
         # A database problem must not stop the review.
         with serve(database=url, review={**yaml, "walkthrough": False}) as sim:

@@ -165,6 +165,8 @@ one at a time.
   instead of falling back to the YAML.
 - Done. [Thinking mode](README.md#thinking-mode) matches Python, including each
   provider's own fields and the larger budget after a cut-off reply.
+- Done. [The self-check](README.md#check-findings-before-posting) uses Python's
+  prompt and keep rule. Local JSON mode replaces the tool call.
 - Port the rest of [the provider table](../src/mira/llm/providers.json) for hosted
   endpoints: model prefixes, extra headers, `max_completion_tokens` and prompt
   caching. Also `fallback_model` and lowering an output budget the endpoint refuses.
@@ -174,8 +176,8 @@ one at a time.
   request cannot change its own review, and keep commands, model execution,
   author metadata, trusted instructions, global review capacity and the merge
   threshold under operator control.
-- Finish grounded summary regeneration, full walkthrough rendering, verification
-  and security passes. Verify cancellation of every additional model call.
+- Finish grounded summary regeneration, full walkthrough rendering and the
+  security pass. Verify cancellation of every additional model call.
 
 **Done when** a failed review can be diagnosed and retried without duplicate
 findings, including after a restart. Repeat the burst tests with the added

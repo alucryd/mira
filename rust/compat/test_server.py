@@ -1,5 +1,6 @@
 """Black-box server tests with loopback-only fake GitHub and Chat Completions."""
 
+import asyncio
 import hmac
 import json
 import queue
@@ -21,10 +22,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jinja2 import Environment, PackageLoader
 
+from mira.core.diff_parser import parse_diff
+from mira.core.passes import self_critique
 from mira.core.threads import _extract_sections
 from mira.llm.prompts.review import build_conversation_prompt
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
-from mira.models import UnresolvedThread
+from mira.models import ReviewComment, Severity, UnresolvedThread
 
 HERE = Path(__file__).parent
 SECRET = "synthetic-webhook-secret"
@@ -339,7 +342,12 @@ def serve(mira, tmp_path):
                             "max_retries": 2,
                             **(llm or {}),
                         },
-                        "review": {"max_concurrent_reviews": 1, **(review or {})},
+                        # Most tests follow the calls around this extra one.
+                        "review": {
+                            "max_concurrent_reviews": 1,
+                            "self_critique": False,
+                            **(review or {}),
+                        },
                         "filter": filters or {},
                         "commands": commands or {},
                     }
@@ -1287,3 +1295,106 @@ def test_cut_off_reply_gets_one_larger_budget(serve, second):
         assert result["status"] == ("completed" if second == "stop" else "incomplete")
         assert result["token_usage"]["prompt_tokens"] == 66
         assert sim.calls.empty()
+
+
+CHECKED = {"self_critique": True}
+
+
+def python_check(comments, diff, rules=(), custom=()):
+    """The prompt Python grades these findings with."""
+    prompts = []
+
+    class Recorder:
+        async def complete_with_tools(self, messages, **_):
+            prompts.extend(messages)
+
+    asyncio.run(
+        self_critique(
+            Recorder(), comments, rules, custom, Recorder(), diff_files=parse_diff(diff).files
+        )
+    )
+    return prompts[0]["content"]
+
+
+def test_checks_findings_like_python(serve):
+    long = "".join(f"+    line_{n}();\n" for n in range(1, 91))
+    diff = f"{DIFF}--- /dev/null\n+++ b/long.rs\n@@ -0,0 +1,90 @@\n{long}"
+    drafts = [
+        {"path": "long.rs", "line": 60, "end_line": 62, "title": "Middle", "body": "x" * 600},
+        {"path": "src/cart.rs", "line": 9, "title": "Sum", "body": " Adds é. "},
+        {"path": "long.rs", "line": 2, "title": "Start", "body": "Early."},
+    ]
+    for i, draft in enumerate(drafts):
+        draft.update(severity="warning", category=f"kind{i}", confidence=0.95 - i / 100)
+    drafts[0]["existing_code"] = "line_60();" + " " * 500 + "line_61();"
+    drafts[1]["existing_code"] = "price + quantity"
+    with serve(publish=True, review=CHECKED) as sim:
+        sim.diff = diff
+        sim.webhook(1)
+        sim.call().reply(json.dumps({"comments": drafts}))
+        call = sim.call()
+        comments = [
+            ReviewComment(**{"end_line": None, **d, "severity": Severity.WARNING}) for d in drafts
+        ]
+        (message,) = call.body["messages"]
+        expected = python_check(comments, diff)
+        assert "earlier line(s)" in expected and "later line(s)" in expected
+        assert message["role"] == "user" and message["content"].startswith(expected)
+        assert "verdicts" in message["content"].removeprefix(expected)
+        assert call.body["temperature"] == 0 and "reasoning_effort" not in call.body
+        call.reply(
+            json.dumps(
+                {
+                    "verdicts": [
+                        {"index": 0, "evidence": "unsupported", "reason": "Wrong."},
+                        {"index": 1, "evidence": "proven", "reason": "Shown."},
+                        {"index": 2, "evidence": "plausible", "reason": "Maybe."},
+                    ]
+                }
+            )
+        )
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert result["findings"] == 2 and result["model_errors"] == []
+        (review,) = [w[1] for w in sim.writes if w[0].endswith("/reviews")]
+        assert [c["path"] for c in review["comments"]] == ["src/cart.rs", "long.rs"]
+
+
+def test_dropped_blocker_does_not_lower_the_score(serve):
+    with serve(publish=True, review={**CHECKED, "min_merge_confidence": 4}) as sim:
+        sim.webhook(1)
+        reply = json.loads(REPLY)
+        reply["comments"][0]["severity"] = "blocker"
+        sim.call().reply(json.dumps(reply))
+        sim.call().reply(json.dumps({"verdicts": [{"index": 0, "evidence": "unsupported"}]}))
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert result["findings"] == 0 and not result["has_blocker"]
+        assert result["confidence"] == {"score": 5, "gate_failed": False}
+        assert sim.writes[-1][1]["conclusion"] == "success"
+
+
+@pytest.mark.parametrize("answer", [("private-canary", 200), ("private-canary", 400)])
+def test_failed_check_keeps_the_findings(serve, answer):
+    with serve(review=CHECKED) as sim:
+        sim.webhook(1)
+        sim.call().reply()
+        sim.call().reply(*answer)
+        result = sim.result()["result"]
+        assert result["status"] == "completed" and result["findings"] == 1
+        assert [e["stage"] for e in result["model_errors"]] == ["self_critique"]
+        assert "private-canary" not in json.dumps(result)
+
+
+def test_push_interrupts_the_check_and_clean_reviews_skip_it(serve):
+    with serve(review=CHECKED) as sim:
+        sim.webhook(1)
+        sim.call().reply()
+        check = sim.call()
+        sim.sha = "b" * 40
+        sim.webhook(1, "synchronize")
+        assert check.disconnected.wait(3)
+        sim.call().reply('{"comments":[]}')
+        while (result := sim.result()["result"])["status"] != "completed":
+            pass
+        assert result["findings"] == 0 and sim.calls.empty()

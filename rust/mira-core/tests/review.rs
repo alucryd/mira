@@ -158,3 +158,53 @@ fn overlong_instructions_are_refused() {
     config.review.custom_instructions = Some("é".repeat(4001));
     assert!(Plan::prepare("", config, |_| 0).is_err());
 }
+
+fn graded(verdicts: &str) -> (Result<(), &'static str>, Vec<String>, String) {
+    let reply = r#"{"summary":"Three problems.","comments":[
+        {"path":"a.rs","line":1,"severity":"blocker","category":"a","confidence":0.9,"title":"one"},
+        {"path":"b.rs","line":1,"severity":"warning","category":"b","confidence":0.7,"title":"two"},
+        {"path":"c.rs","line":1,"severity":"suggestion","category":"c","confidence":0.9,"title":"three"}
+    ]}"#;
+    let diff = ["a.rs", "b.rs", "c.rs"].map(patch).concat();
+    let plan = Plan::prepare(&diff, Config::default(), |_| 1).unwrap();
+    let critic = plan.critic().expect("on by default");
+    let mut outcome = plan.finish(vec![Some(reply.into())], None).unwrap();
+    assert_eq!(outcome.comments.len(), 3);
+    let result = critic.apply(verdicts, &mut outcome);
+    let titles = outcome.comments.into_iter().map(|c| c.title).collect();
+    (result, titles, outcome.summary)
+}
+
+#[test]
+fn self_check_keeps_only_supported_findings() {
+    let all = ["one", "two", "three"];
+    for (verdicts, kept) in [
+        // Plausible needs a warning or worse and enough confidence.
+        (
+            r#"[{"index":0,"evidence":"plausible"},{"index":1,"evidence":"plausible"},{"index":2,"evidence":"plausible"}]"#,
+            &all[..1],
+        ),
+        // Any order, with a missing and an unknown finding.
+        (
+            r#"[{"index":"2","evidence":"proven"},{"index":1,"evidence":"proven"},{"index":9,"evidence":"proven"}]"#,
+            &all[1..],
+        ),
+        (
+            r#"[{"evidence":"proven"},{"keep":true},{"evidence":"unsupported","keep":true}]"#,
+            &all[..2],
+        ),
+        // Without an index, a missing verdict makes the order unreliable.
+        (r#"[{"evidence":"proven"},{"evidence":"proven"}]"#, &[]),
+    ] {
+        let (result, titles, summary) = graded(&format!(r#"{{"verdicts":{verdicts}}}"#));
+        assert!(result.is_ok());
+        assert_eq!(titles, kept, "{verdicts}");
+        assert_eq!(summary == "No issues found.", kept.is_empty());
+    }
+    for unusable in ["", "[]", "{}", r#"{"verdicts":[]}"#, r#"{"verdicts":"x"}"#] {
+        let (result, titles, summary) = graded(unusable);
+        assert!(result.is_err());
+        assert_eq!(titles, all);
+        assert_eq!(summary, "Three problems.");
+    }
+}

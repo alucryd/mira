@@ -196,11 +196,12 @@ impl Model {
         } else {
             None
         };
+        let critic = plan.critic();
         let chunk_paths = plan.chunk_paths();
         let failures: Vec<OnceLock<String>> = (0..plan.requests().len())
             .map(|_| OnceLock::new())
             .collect();
-        let outcome = plan
+        let mut outcome = plan
             .execute(
                 |index, messages| {
                     let call = self.chunk(messages, &usage);
@@ -228,7 +229,22 @@ impl Model {
             })
             .collect();
         // Do not exceed the per-review chunk limit by running an extra request
-        // alongside the chunk pass. A fully failed review needs no walkthrough.
+        // alongside the chunk pass.
+        // shortcut: also grades findings already open on GitHub, which are only
+        // dropped later. Load the threads first if repeat reviews cost too much.
+        if let Some(critic) = critic
+            && !outcome.comments.is_empty()
+        {
+            let messages = critic.messages(&outcome.comments);
+            let reply = self.complete(messages, &usage, Some(0.0), true).await;
+            // A failed check says nothing about the findings, so keep them all.
+            if let Err(reason) =
+                reply.and_then(|s| critic.apply(&s, &mut outcome).map_err(Into::into))
+            {
+                errors.push(json!({"stage":"self_critique","reason":reason}));
+            }
+        }
+        // A fully failed review needs no walkthrough.
         let mut summary = None;
         let mut score = None;
         if let Some(messages) = prompt
