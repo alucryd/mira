@@ -329,8 +329,8 @@ CREATE TABLE IF NOT EXISTS contributors (
     display_name TEXT NOT NULL DEFAULT '',
     avatar_url TEXT NOT NULL DEFAULT '',
     is_bot BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at REAL NOT NULL DEFAULT 0,
-    updated_at REAL NOT NULL DEFAULT 0,
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     UNIQUE (provider, external_login)
 );
 
@@ -347,9 +347,9 @@ CREATE TABLE IF NOT EXISTS contributions (
     deletions INTEGER NOT NULL DEFAULT 0,
     changed_files INTEGER NOT NULL DEFAULT 0,
     merged BOOLEAN NOT NULL DEFAULT FALSE,
-    event_at REAL NOT NULL DEFAULT 0,
+    event_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     event_day TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL DEFAULT 0,
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     UNIQUE (owner, repo, kind, external_key)
 );
 CREATE INDEX IF NOT EXISTS idx_contrib_contributor ON contributions(contributor_id, event_at);
@@ -376,11 +376,11 @@ CREATE TABLE IF NOT EXISTS pull_requests (
     url TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'open',
     draft INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL DEFAULT 0,
-    updated_at REAL NOT NULL DEFAULT 0,
-    first_review_at REAL NOT NULL DEFAULT 0,
-    merged_at REAL NOT NULL DEFAULT 0,
-    closed_at REAL NOT NULL DEFAULT 0,
+    created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    first_review_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    merged_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    closed_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     PRIMARY KEY (owner, repo, number)
 );
 CREATE INDEX IF NOT EXISTS idx_pr_state ON pull_requests(state);
@@ -390,8 +390,8 @@ CREATE TABLE IF NOT EXISTS pr_reviewers (
     repo TEXT NOT NULL,
     pr_number INTEGER NOT NULL,
     reviewer TEXT NOT NULL,
-    requested_at REAL NOT NULL DEFAULT 0,
-    responded_at REAL NOT NULL DEFAULT 0,
+    requested_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    responded_at DOUBLE PRECISION NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (owner, repo, pr_number, reviewer)
 );
@@ -752,6 +752,18 @@ class AppDatabase:
                 cur.execute(
                     "ALTER TABLE pr_reviewers ADD COLUMN IF NOT EXISTS "
                     "bare_approval INTEGER NOT NULL DEFAULT 0"
+                )
+                # REAL is 32-bit in PostgreSQL, which rounds epoch times to about
+                # two minutes. Rewrites each table once; old values stay rounded.
+                cur.execute(
+                    "DO $$ DECLARE t RECORD; BEGIN "
+                    "FOR t IN SELECT table_name, string_agg(format("
+                    "'ALTER COLUMN %I TYPE DOUBLE PRECISION', column_name), ', ') AS changes "
+                    "FROM information_schema.columns WHERE table_schema=current_schema() "
+                    "AND data_type='real' AND table_name IN ('contributors', 'contributions', "
+                    "'pull_requests', 'pr_reviewers') GROUP BY table_name LOOP "
+                    "EXECUTE format('ALTER TABLE %I ', t.table_name) || t.changes; "
+                    "END LOOP; END $$;"
                 )
                 # Add `platform` to the key on existing DBs. Postgres can swap
                 # the PK in place; guard so it only rebuilds when needed.

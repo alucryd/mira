@@ -54,11 +54,10 @@ struct Request {
     bare: bool,
 }
 
-// Python's tables hold these times as `real`, which is only exact to about two
-// minutes. Through text they round the same way as in Python.
+// Tables an older Python server created hold these times as `real`.
 async fn requests(store: &Store) -> Result<Vec<Request>> {
     let query = query_as::<_, (String, f64, f64, bool, bool, bool)>(
-        "SELECT r.reviewer, r.requested_at::text::float8, r.responded_at::text::float8, \
+        "SELECT r.reviewer, r.requested_at::float8, r.responded_at::float8, \
          p.state='open', r.state='approved', r.bare_approval<>0 FROM pr_reviewers r \
          JOIN pull_requests p ON p.owner=r.owner AND p.repo=r.repo AND p.number=r.pr_number",
     );
@@ -85,7 +84,7 @@ async fn summary(State(app): State<App>, Query(window): Query<Window>) -> Reply 
 
     // Creation, first review and merge.
     let query = query_as::<_, (f64, f64, f64)>(
-        "SELECT created_at::text::float8, first_review_at::text::float8, merged_at::text::float8 \
+        "SELECT created_at::float8, first_review_at::float8, merged_at::float8 \
          FROM pull_requests WHERE created_at > 0",
     );
     let times = read(query.fetch_all(&store.pool)).await?;
@@ -110,7 +109,7 @@ async fn summary(State(app): State<App>, Query(window): Query<Window>) -> Reply 
     let (_, previous) = throughput(2.0 * start - now, start);
 
     let query = query_as::<_, (i64, i64, i64)>(
-        "SELECT count(*), count(*) FILTER (WHERE $1 - updated_at::text::float8 > $2), \
+        "SELECT count(*), count(*) FILTER (WHERE $1 - updated_at::float8 > $2), \
          count(*) FILTER (WHERE first_review_at = 0) \
          FROM pull_requests WHERE state='open' AND draft=0",
     )

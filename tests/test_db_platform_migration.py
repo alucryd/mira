@@ -80,3 +80,26 @@ def test_migrates_old_db_preserving_rows(tmp_path):
         if r[5]  # pk flag
     }
     assert cols == {"platform", "owner", "repo"}
+
+
+def test_postgres_times_are_widened_and_then_exact(postgres_url):
+    db = AppDatabase(postgres_url, admin_password="synthetic")
+    db.upsert_pull_request("acme", "web", 1, created_at=1798231670.5, merged_at=1798231680.0)
+    for column in ("created_at", "merged_at"):
+        db._exec(f"ALTER TABLE pull_requests ALTER COLUMN {column} TYPE REAL")
+    db._exec("ALTER TABLE contributions ALTER COLUMN event_at TYPE REAL")
+    db.close()
+
+    db = AppDatabase(postgres_url)
+    try:
+        narrow = "SELECT table_name FROM information_schema.columns WHERE table_schema=current_schema() AND data_type='real'"
+        assert db._rows(narrow) == []
+        # The rounding of old rows cannot be undone, but they survive.
+        [(old,)] = db._rows("SELECT merged_at FROM pull_requests")
+        assert old == 1798231680.0
+        db.upsert_pull_request("acme", "web", 2, created_at=1798231670.5)
+        assert db._rows("SELECT created_at FROM pull_requests WHERE number=2") == [(1798231670.5,)]
+        # Starting again has nothing left to do.
+        AppDatabase(postgres_url).close()
+    finally:
+        db.close()

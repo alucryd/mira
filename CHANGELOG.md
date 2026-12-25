@@ -36,6 +36,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Exact review and contribution times on PostgreSQL.** Pull request, reviewer and contribution times were stored in 32-bit columns, which rounded them to about two minutes and made short response times meaningless. The columns are widened at the next start, which rewrites those tables once. Times already stored keep their rounding.
+
 - **A learning no longer inherits the decision taken on another.** Learnings drawn from review comments were stored by their rank in the answer of the model, so the next merge could put a new text under one an admin had approved, already in force, or drop it for good under a rejected one. Each is now stored by its own text. A run replaces only the learnings still pending, and the ones already decided on are named in the prompt so that they are not suggested again.
 
 ## [0.11.1] — 2026-11-09
