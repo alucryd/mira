@@ -86,6 +86,7 @@ rust/target/release/mira serve --config /path/to/preview.yaml --port 8800 --publ
 Mira starts a check named `Mira` on the fetched head SHA. It rechecks the head
 before posting a comment-only review with inline findings and suggestions.
 Low confidence fails the check without casting a changes-requested vote.
+A separate walkthrough comment describes the whole pull request.
 To enforce the result, require the `Mira` check in the target branch's rules.
 Verify `check_published` first. A missing permission can leave a review visible
 without a check. The local `conclusion` describes the intended result.
@@ -99,6 +100,24 @@ without a check. The local `conclusion` describes the intended result.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title.
 - Mira does not read other source files of the repository during a review yet.
+
+### Summary and walkthrough
+
+As in Python, the review starts with a summary of its findings, and a comment on
+the pull request holds the walkthrough. That has the model's description, the
+merge score with its reason, and any files that failed or were skipped.
+
+- Each review updates the same comment, including one Python posted with the same
+  account. Mira never edits a comment by someone else.
+- The summary takes one more model request and only covers findings that are about
+  to be posted. A review without new findings posts no summary, only the
+  walkthrough. If the request fails, Mira keeps the review's first summary.
+- Set `review.include_summary: false` or `review.walkthrough: false` in the YAML
+  to skip either.
+- `walkthrough_published` is `false` if GitHub did not accept the comment. The
+  reason is on stderr and the check is unaffected.
+- Unlike Python, the comment only appears once the review is done. Until then the
+  `Mira` check shows progress. If every chunk fails, the comment is not updated.
 
 ## Guide reviews
 

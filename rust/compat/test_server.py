@@ -24,7 +24,8 @@ from jinja2 import Environment, PackageLoader
 
 from mira.analysis.severity import classify_severity
 from mira.core.diff_parser import parse_diff
-from mira.core.passes import self_critique
+from mira.core.engine import _clamp_confidence_to_findings
+from mira.core.passes import regenerate_summary, self_critique
 from mira.core.threads import _extract_sections
 from mira.llm.prompts.review import (
     build_conversation_prompt,
@@ -32,7 +33,15 @@ from mira.llm.prompts.review import (
     build_security_review_prompt,
 )
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
-from mira.models import ReviewComment, Severity, UnresolvedThread
+from mira.models import (
+    ChunkFailure,
+    ReviewComment,
+    Severity,
+    UnresolvedThread,
+    WalkthroughConfidenceScore,
+    WalkthroughResult,
+    build_review_stats,
+)
 from mira.security import osv
 from mira.security.pr_scan import scan_manifest_changes
 
@@ -130,7 +139,9 @@ class Services(BaseHTTPRequestHandler):
             return self.send(sim.finish_status, {})
         if self.path.endswith("/reviews") and sim.new_head_after_batch:
             sim.sha = sim.new_head_after_batch
-        if self.path.endswith(("/reviews", "/comments", "/replies")):
+        if self.path.endswith(("/reviews", "/comments", "/replies")) or (
+            self.command == "PATCH" and "/issues/comments/" in self.path
+        ):
             return self.send(next(sim.delivery_codes, 200), {"id": 200})
         if "/labels" in self.path:
             return self.send(sim.label_status, {})
@@ -156,6 +167,19 @@ class Services(BaseHTTPRequestHandler):
                 ok = args["variables"]["id"] not in sim.unresolvable
                 return self.send(
                     200, {"data": {"resolveReviewThread": {"thread": {"isResolved": ok}}}}
+                )
+            if "viewerDidAuthor" in args["query"]:
+                after = int(args["variables"]["cursor"] or 0)
+                page = {
+                    "nodes": sim.comments[after:][:100],
+                    "pageInfo": {
+                        "hasNextPage": after + 100 < len(sim.comments),
+                        "endCursor": str(after + 100),
+                    },
+                }
+                return self.send(
+                    sim.comments_status,
+                    {"data": {"repository": {"pullRequest": {"comments": page}}}},
                 )
             return self.send(200, sim.history)
         if self.path.startswith("/repos/"):
@@ -203,6 +227,8 @@ class Simulation:
         self.unresolvable = set()
         self.threads = []
         self.review_comments = []
+        self.comments = []
+        self.comments_status = 200
         self.history = {
             "data": {
                 "viewer": {"login": "mira[bot]"},
@@ -369,6 +395,7 @@ def serve(mira, tmp_path):
                             "max_concurrent_reviews": 1,
                             "self_critique": False,
                             "security_pass": False,
+                            "include_summary": False,
                             **(review or {}),
                         },
                         "filter": filters or {},
@@ -617,14 +644,16 @@ def test_publish_review_and_confidence_check(serve):
         result = sim.result()["result"]
         assert result["confidence"] == {"score": 2, "gate_failed": True}
         assert result["delivery"] == "delivered" and result["check_published"]
-        start, review, finish = sim.writes
+        start, review, described, finish = sim.writes
         assert all(w[2] == "Bearer installation-key" for w in sim.writes)
         assert start[0] == "/repos/demo/repo/check-runs"
         assert start[1]["status"] == "in_progress" and start[1]["head_sha"] == sim.sha
         assert start[1]["name"] == "Mira"
         assert review[0] == "/repos/demo/repo/pulls/1/reviews"
         assert review[1]["commit_id"] == sim.sha and review[1]["event"] == "COMMENT"
-        assert "2/5" in review[1]["body"] and "Updates cart totals." in review[1]["body"]
+        assert described[0] == "/repos/demo/repo/issues/1/comments"
+        assert "Confidence: 2/5" in described[1]["body"]
+        assert "Updates cart totals." in described[1]["body"]
         inline = review[1]["comments"][0]
         assert inline["path"] == "src/cart.rs" and inline["line"] == 9 and inline["start_line"] == 8
         assert inline["side"] == inline["start_side"] == "RIGHT"
@@ -704,7 +733,7 @@ def test_repeat_finding_and_resolved_blocker(serve):
         walkthrough(sim, 4)
         result = sim.result()["result"]
         assert result["delivery"] == "skipped" and result["conclusion"] == "success"
-        assert len(sim.writes) == 5
+        assert len(sim.writes) == 7
 
 
 @pytest.mark.parametrize(
@@ -1513,7 +1542,8 @@ def test_failed_security_pass_is_visible(serve):
 
 
 def test_security_findings_survive_a_failed_review(serve):
-    with serve(publish=True, review={**SECURE, "max_concurrent_chunks": 1}) as sim:
+    review = {**SECURE, "max_concurrent_chunks": 1, "include_summary": True}
+    with serve(publish=True, review=review) as sim:
         sim.webhook(1)
         sim.call().reply(status=400)
         sim.call().reply(RISK)
@@ -1675,3 +1705,148 @@ def test_vulnerability_lookup_can_be_disabled(serve):
         sim.call().reply('{"comments":[]}')
         assert sim.result()["result"]["status"] == "completed"
         assert sim.lookups == [] and not any("/contents/" in path for path, _ in sim.gets)
+
+
+def test_summary_covers_the_posted_findings(serve):
+    review = {"walkthrough": False, "include_summary": True, "custom_instructions": "Be brief."}
+    with serve(publish=True, review=review) as sim:
+        sim.webhook(1)
+        sim.call().reply()
+        call = sim.call()
+
+        prompts = []
+
+        class Python:
+            async def complete(self, messages, **_):
+                prompts.append(messages)
+                return ""
+
+        found = json.loads(REPLY)["comments"][0]
+        comment = ReviewComment(
+            path=found["path"],
+            line=found["line"],
+            end_line=None,
+            severity=Severity.from_str(found["severity"]),
+            category=found["category"],
+            title=found["title"],
+            body="",
+            confidence=1,
+        )
+        llm = Python()
+        asyncio.run(
+            regenerate_summary(
+                llm, [comment], [], "Test PR", "Synthetic description", "", llm, "Be brief."
+            )
+        )
+        assert call.body["messages"] == prompts[0]
+        assert call.body["temperature"] == 0 and "response_format" not in call.body
+        call.reply("<think>private-canary</think>Totals are wrong.")
+        assert sim.result()["result"]["delivery"] == "delivered"
+        assert sim.writes[1][1]["body"] == "**Mira Review Summary**\n\nTotals are wrong."
+
+        # Without a new summary the review keeps its own.
+        sim.webhook(2)
+        sim.call().reply()
+        sim.call().reply("private-canary", 400)
+        result = sim.result()["result"]
+        assert result["model_errors"] == [{"stage": "summary", "reason": "model HTTP 400"}]
+        body = sim.writes[-2][1]["body"]
+        assert body.startswith("**Mira Review Summary**\n\n") and "canary" not in body
+
+        # Nothing is posted for a clean review, so there is nothing to summarize.
+        sim.webhook(3)
+        sim.call().reply('{"comments":[]}')
+        assert sim.result()["result"]["delivery"] == "skipped"
+        assert sim.calls.empty()
+
+
+def lines(markdown):
+    """Without spacing, and without the marker that hides it from commands."""
+    return [s for s in markdown.splitlines() if s.strip() and s != MARKER]
+
+
+@pytest.mark.parametrize("severity", ["blocker", "warning", None])
+def test_walkthrough_comment_like_python(serve, severity):
+    with serve(publish=True) as sim:
+        sim.webhook(1)
+        found = json.loads(REPLY) if severity else {"comments": []}
+        for comment in found["comments"]:
+            comment["severity"] = severity
+        sim.call().reply(json.dumps(found))
+        score = {"score": 4, "label": "Safe with\nfixes", "reason": "Small change."}
+        sim.call().reply(json.dumps({"summary": "Updates totals.", "confidence_score": score}))
+        assert sim.result()["result"]["walkthrough_published"]
+        path, body, _ = sim.writes[-2]
+        assert path == "/repos/demo/repo/issues/1/comments"
+
+        comments = [
+            ReviewComment("src/cart.rs", 9, None, Severity.from_str(severity), "bug", "t", "b", 0.9)
+            for _ in found["comments"]
+        ]
+        python = WalkthroughResult(
+            summary="Updates totals.",
+            confidence_score=WalkthroughConfidenceScore(4, "Safe with fixes", "Small change."),
+        )
+        _clamp_confidence_to_findings(python, comments)
+        expected = python.to_markdown(
+            review_stats=build_review_stats(comments),
+            reviewed_files=1,
+            total_comments=len(comments),
+        )
+        assert lines(body["body"]) == lines(expected)
+
+
+def test_partial_review_is_explained_like_python(serve):
+    review = {"max_concurrent_chunks": 1, "include_summary": True}
+    llm = {"max_context_tokens": 2027, "max_retries": 1}
+    with serve(publish=True, review=review, llm=llm) as sim:
+        sim.diff = DIFF + "--- a/b.go\n+++ b/b.go\n@@ -1 +1 @@\n-old\n+new\n"
+        sim.webhook(1)
+        sim.call().reply("private-canary", 400)
+        sim.call().reply('{"comments":[]}')
+        score = {"score": 5, "label": "Safe", "reason": "Small."}
+        sim.call().reply(json.dumps({"summary": "Updates totals.", "confidence_score": score}))
+        result = sim.result()["result"]
+        assert result["status"] == "incomplete"
+
+        python = WalkthroughResult(
+            summary="Updates totals.", confidence_score=WalkthroughConfidenceScore(5, "Safe", "x")
+        )
+        _clamp_confidence_to_findings(python, [], failed_chunks=1, total_chunks=2)
+        expected = python.to_markdown(
+            reviewed_files=1, failed_chunks=[ChunkFailure(0, ["src/cart.rs"])], total_chunks=2
+        )
+        ours = lines(sim.writes[-2][1]["body"])
+        assert ours == [
+            s.replace(" to retry the failed files.", " to retry.") for s in lines(expected)
+        ]
+
+
+def test_walkthrough_updates_only_our_own_comment(serve):
+    marked = "<!-- mira-walkthrough -->\nOld."
+    with serve(publish=True) as sim:
+        # Anyone can write the marker.
+        sim.comments = [{"databaseId": 1, "viewerDidAuthor": False, "body": marked}]
+        sim.comments += [{"databaseId": 2, "viewerDidAuthor": True, "body": "Other"}] * 100
+        sim.comments.append({"databaseId": 3, "viewerDidAuthor": True, "body": marked})
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        walkthrough(sim)
+        sim.result()
+        path, body, _ = sim.writes[-2]
+        assert path == "/repos/demo/repo/issues/comments/3"
+        assert "No issues to flag" in body["body"]
+        # With a personal token this arrives as a user's comment.
+        assert sim.comment(1, body["body"]) == "ignored"
+
+
+def test_unreadable_comments_do_not_cause_a_second_walkthrough(serve):
+    with serve(publish=True) as sim:
+        sim.comments_status = 500
+        sim.expected_error = "walkthrough not posted for demo/repo#1"
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        walkthrough(sim)
+        result = sim.result()["result"]
+        assert result["walkthrough_published"] is False and result["conclusion"] == "success"
+        assert all("check-runs" in path for path, _, _ in sim.writes)

@@ -203,6 +203,51 @@ fn assemble(rendered: &str, files: &[File], config: &Config) -> Vec<Message> {
     messages
 }
 
+/// Ask for a summary of these findings only. The review's own summary can
+/// mention some that were dropped. The text matches Python's `passes.py`.
+pub fn summarize(
+    comments: &[&super::Comment],
+    title: &str,
+    description: &str,
+    instructions: &str,
+) -> Vec<Message> {
+    let filed: Vec<_> = comments
+        .iter()
+        .map(|c| {
+            let severity = format!("{:?}", c.severity).to_uppercase();
+            format!(
+                "- {}:{} [{severity} / {}] {}",
+                c.path, c.line, c.category, c.title
+            )
+        })
+        .collect();
+    let mut about = String::new();
+    if !title.is_empty() {
+        about += &format!("PR title: {title}\n");
+    }
+    if !description.is_empty() {
+        let start: String = description.chars().take(400).collect();
+        about += &format!("PR description: {start}\n");
+    }
+    let content = format!(
+        "Write a 2-3 sentence summary of a PR review. The summary will \
+         appear at the top of the review on GitHub. It must describe \
+         ONLY the issues listed below — do NOT invent, speculate, or \
+         mention concerns that aren't in this list. If the list is \
+         empty, say the PR looks clean. Use plain prose, no markdown \
+         headers or bullets. Reference file paths inline where it \
+         helps.\n\n{about}\n## Filed issues\n\n{}\n\n\
+         Return just the summary text — no preamble, no quotes.",
+        filed.join("\n")
+    );
+    let mut messages = vec![Message {
+        role: "user",
+        content: redact(&content),
+    }];
+    instruct(&mut messages, instructions);
+    messages
+}
+
 pub(super) fn walkthrough<'a>(
     files: impl Iterator<Item = &'a File>,
     config: &Config,

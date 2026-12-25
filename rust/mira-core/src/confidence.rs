@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 #[serde(try_from = "u8")]
 pub struct Score(u8);
 
+impl Score {
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
 impl std::fmt::Display for Score {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -46,6 +52,27 @@ pub struct Findings {
     pub skipped: bool,
 }
 
+/// What settled the final score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Basis {
+    /// The model's score stands.
+    Model,
+    /// `open` counts those from earlier reviews.
+    Blockers {
+        total: usize,
+        open: usize,
+    },
+    Incomplete,
+    Warnings {
+        total: usize,
+        open: usize,
+    },
+    /// Nothing new, but these earlier warnings remain.
+    StillOpen(usize),
+    Unverified,
+    Clean,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Verdict {
     pub score: Option<Score>,
@@ -61,27 +88,45 @@ impl Findings {
     }
 
     fn adjust(&self, initial: Score) -> Score {
-        use Severity::{Blocker, Warning};
-        let all = || self.comments.iter().chain(&self.open);
-        if initial.0 <= 2 {
-            return initial;
+        match self.basis() {
+            Basis::Model => initial,
+            Basis::Blockers { .. } => Score(2),
+            Basis::Incomplete | Basis::Warnings { .. } => Score(3),
+            Basis::StillOpen(_) => Score(initial.0.min(4)),
+            Basis::Unverified => Score(4),
+            Basis::Clean => Score(5),
         }
-        if all().any(|s| *s == Blocker) {
-            return Score(2);
+    }
+
+    pub fn basis(&self) -> Basis {
+        let count = |list: &[Severity], severity| list.iter().filter(|s| **s == severity).count();
+        let open = |severity| count(&self.open, severity);
+        let total = |severity| count(&self.comments, severity) + open(severity);
+        let (blockers, warnings) = (total(Severity::Blocker), total(Severity::Warning));
+        let initial = self.initial.map_or(0, |score| score.0);
+        if initial <= 2 {
+            Basis::Model
+        } else if blockers > 0 {
+            Basis::Blockers {
+                total: blockers,
+                open: open(Severity::Blocker),
+            }
+        } else if self.failed_chunk || self.security_failed {
+            Basis::Incomplete
+        } else if warnings >= 3 && initial > 3 {
+            Basis::Warnings {
+                total: warnings,
+                open: open(Severity::Warning),
+            }
+        } else if !self.comments.is_empty() {
+            Basis::Model
+        } else if open(Severity::Warning) > 0 {
+            Basis::StillOpen(open(Severity::Warning))
+        } else if self.unverified {
+            Basis::Unverified
+        } else {
+            Basis::Clean
         }
-        if self.failed_chunk
-            || self.security_failed
-            || all().filter(|s| **s == Warning).count() >= 3
-        {
-            return Score(3);
-        }
-        if !self.comments.is_empty() {
-            return initial;
-        }
-        if self.open.contains(&Warning) {
-            return Score(initial.0.min(4));
-        }
-        Score(if self.unverified { 4 } else { 5 })
     }
 }
 

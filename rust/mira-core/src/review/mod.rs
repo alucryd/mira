@@ -18,6 +18,7 @@ pub use findings::{Comment, review_object, without_thoughts};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use operator::instruct;
 pub use packages::Package;
+pub use prompt::summarize;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -144,6 +145,9 @@ pub struct Config {
     pub title: String,
     #[serde(skip)]
     pub description: String,
+    /// How to address the bot in a comment.
+    #[serde(skip)]
+    pub bot_name: String,
     #[serde(skip)]
     pub round: usize,
     /// Restrict the pass to files an earlier review left out.
@@ -171,6 +175,7 @@ impl Default for Config {
             llm: Llm::default(),
             title: String::new(),
             description: String::new(),
+            bot_name: "miracodeai".into(),
             round: 1,
             only_paths: None,
             learned_rules: vec![],
@@ -457,7 +462,12 @@ impl Plan {
         } else if !self.config.review.include_summary {
             String::new()
         } else if failed_chunks > 0 {
-            incomplete(failed_chunks, total_chunks, &original)
+            incomplete(
+                failed_chunks,
+                total_chunks,
+                &original,
+                &self.config.bot_name,
+            )
         } else if comments.is_empty() {
             CLEAN.into()
         } else {
@@ -498,7 +508,7 @@ impl Plan {
     }
 }
 
-fn incomplete(failed: usize, total: usize, original: &str) -> String {
+fn incomplete(failed: usize, total: usize, original: &str, bot: &str) -> String {
     let mut lead = if failed == total {
         format!(
             "Review incomplete: all {total} chunks failed. No findings were returned for this PR."
@@ -508,7 +518,9 @@ fn incomplete(failed: usize, total: usize, original: &str) -> String {
             "Review incomplete: {failed} of {total} chunks failed. No findings were returned for those files."
         )
     };
-    lead.push_str(" Comment `@miracodeai review-rest` to retry the failed files.");
+    lead.push_str(&format!(
+        " Comment `@{bot} review-rest` to retry the failed files."
+    ));
     if !original.trim().is_empty() && !original.to_lowercase().contains("no issues found") {
         lead.push_str("\n\n");
         lead.push_str(original.trim());
@@ -516,7 +528,8 @@ fn incomplete(failed: usize, total: usize, original: &str) -> String {
     lead
 }
 
-fn cap(text: &str) -> String {
+/// Shorten a summary to what fits on top of a review.
+pub fn cap(text: &str) -> String {
     let text = text.trim();
     let marker = " … [summary truncated]";
     if text.chars().count() <= 2000 {

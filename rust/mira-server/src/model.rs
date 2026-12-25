@@ -92,8 +92,11 @@ pub(crate) struct Report {
     pub usage: Usage,
     pub errors: Vec<Value>,
     pub failures: Vec<Failure>,
+    /// What the pull request does, and how safe the model thinks it is.
     pub summary: Option<String>,
     pub score: Option<Score>,
+    pub label: String,
+    pub reason: String,
 }
 
 fn extend(body: &mut Value, extra: &Value) {
@@ -299,6 +302,7 @@ impl Model {
         // A fully failed review needs no walkthrough.
         let mut summary = None;
         let mut score = None;
+        let (mut label, mut reason) = (String::new(), String::new());
         if let Some(messages) = prompt
             && outcome.failed_chunks < outcome.total_chunks
         {
@@ -311,6 +315,13 @@ impl Model {
                         .filter(|s| !s.is_empty())
                         .map(|s| s.chars().take(2000).collect());
                     score = serde_json::from_value(data["confidence_score"]["score"].clone()).ok();
+                    // One line each, to stay inside their markup.
+                    let text = |key: &str| {
+                        let text = data["confidence_score"][key].as_str().unwrap_or_default();
+                        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        text.chars().take(500).collect::<String>()
+                    };
+                    (label, reason) = (text("label"), text("reason"));
                     if score.is_none() {
                         errors.push(
                             json!({"stage":"walkthrough","reason":"missing or invalid score"}),
@@ -327,6 +338,8 @@ impl Model {
             failures,
             summary,
             score,
+            label,
+            reason,
         })
     }
 

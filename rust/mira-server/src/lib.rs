@@ -9,6 +9,7 @@ mod resolve;
 mod settings;
 mod store;
 mod vulnerabilities;
+mod walkthrough;
 mod webhook;
 
 use axum::{

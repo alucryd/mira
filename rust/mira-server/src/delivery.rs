@@ -4,7 +4,7 @@ use crate::{
     model::Report,
 };
 use mira_core::{
-    confidence::{Findings, Score, Severity, Verdict},
+    confidence::{Basis, Findings, Score, Severity, Verdict},
     review::Comment,
 };
 use serde::Serialize;
@@ -118,10 +118,13 @@ pub(crate) fn severity(body: &str) -> Option<Severity> {
 pub(crate) struct Review<'a> {
     /// Findings left after dropping those already open on GitHub.
     pub kept: Vec<&'a Comment>,
+    /// Threads from earlier reviews that nobody resolved.
+    pub open: usize,
     pub verdict: Verdict,
+    pub basis: Basis,
     pub confidence: String,
     pub comments: Vec<Value>,
-    pub body: String,
+    pub summary: String,
 }
 
 impl<'a> Review<'a> {
@@ -148,7 +151,7 @@ impl<'a> Review<'a> {
                 })
             })
             .collect();
-        let verdict = Findings {
+        let findings = Findings {
             initial: if history_missing { None } else { report.score },
             comments: comments.iter().map(|c| c.severity).collect(),
             open: threads.iter().filter_map(|t| severity(&t.body)).collect(),
@@ -156,8 +159,8 @@ impl<'a> Review<'a> {
             security_failed: outcome.failed_security > 0,
             skipped,
             ..Default::default()
-        }
-        .evaluate(minimum);
+        };
+        let verdict = findings.evaluate(minimum);
         let confidence = if skipped {
             String::new()
         } else {
@@ -170,36 +173,21 @@ impl<'a> Review<'a> {
                 _ => String::new(),
             }
         };
-        let mut paragraphs = vec![];
-        if let Some(summary) = &report.summary {
-            paragraphs.push(summary.as_str());
-        }
-        if !confidence.is_empty() {
-            paragraphs.push(&confidence);
-        }
-        if outcome.failed_chunks > 0 {
-            paragraphs.push("Review incomplete. Some files could not be reviewed.");
-        }
-        if outcome.failed_security > 0 {
-            paragraphs.push("Security review incomplete. Security findings may be missing.");
-        }
-        let body = if paragraphs.is_empty() {
-            "**Mira Review Summary**".into()
-        } else {
-            format!("**Mira Review Summary**\n\n{}", paragraphs.join("\n\n"))
-        };
         Self {
+            open: threads.len(),
+            basis: findings.basis(),
             verdict,
             confidence,
             comments: comments.iter().copied().map(inline).collect(),
             kept: comments,
-            body,
+            summary: outcome.summary.clone(),
         }
     }
 
     pub async fn post(&self, target: &Target<'_>) -> Receipt {
         let total = self.comments.len();
-        let body = json!({"commit_id":target.sha,"event":"COMMENT","body":self.body,"comments":self.comments});
+        let text = format!("**Mira Review Summary**\n\n{}", self.summary);
+        let body = json!({"commit_id":target.sha,"event":"COMMENT","body":text.trim_end(),"comments":self.comments});
         match target.post("reviews", &body).await {
             Some(200..=299) => return Receipt::new(Delivery::Delivered, total, 0),
             Some(422) if total > 0 => {}

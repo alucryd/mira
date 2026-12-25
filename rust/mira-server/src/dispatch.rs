@@ -9,11 +9,11 @@ use crate::{
     resolve,
     settings::Settings,
     store::Record,
-    vulnerabilities,
+    vulnerabilities, walkthrough,
     webhook::Trigger,
 };
 use mira_core::{
-    review::Plan,
+    review::{Plan, cap, summarize, without_thoughts},
     scheduler::{Action, Event, PullRequest, RunId, Scheduler},
 };
 use serde_json::{Value, json};
@@ -414,6 +414,7 @@ async fn analyze(
     cfg.title = state.title.clone();
     cfg.description = state.body.clone().unwrap_or_default();
     cfg.only_paths = only;
+    cfg.bot_name = shared.bot.clone();
     let mut plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
     vulnerabilities::check(shared, target, &mut plan).await;
     if plan.asks_about_dependencies()
@@ -455,24 +456,62 @@ async fn analyze(
     } else {
         Some(vec![])
     };
-    let review = Review::prepare(&report, threads.as_deref(), settings.minimum);
+    let mut review = Review::prepare(&report, threads.as_deref(), settings.minimum);
+    let mut errors = report.errors.clone();
+    // Without this, the summary can mention findings that were dropped.
+    if settings.config.review.include_summary
+        && outcome.failed_chunks == 0
+        && !review.kept.is_empty()
+        && (shared.publish || shared.show_findings)
+    {
+        let messages = summarize(
+            &review.kept,
+            &state.title,
+            state.body.as_deref().unwrap_or_default(),
+            settings.config.instructions(),
+        );
+        let usage = &report.usage;
+        match settings
+            .model
+            .complete(messages, usage, Some(0.0), false)
+            .await
+        {
+            Ok(reply) => {
+                let text = cap(without_thoughts(&reply).unwrap_or_default());
+                if !text.is_empty() {
+                    review.summary = text;
+                }
+            }
+            Err(reason) => errors.push(json!({"stage":"summary","reason":reason})),
+        }
+    }
     let latest = github.state(pr, target.token).await?;
     if latest.head.sha != target.sha || !eligible(shared, settings, pr, &latest, manual).await {
         return Ok((json!({"status":"stale"}), Check::cancelled(), None));
     }
     let receipt = if !shared.publish {
         Receipt::new(Delivery::Preview, 0, 0)
-    } else if skipped
-        || all_failed
-        || (review.comments.is_empty()
-            && (report.summary.is_none() || !outcome.comments.is_empty()))
-    {
+    } else if review.comments.is_empty() {
         Receipt::new(Delivery::Skipped, 0, 0)
     } else {
         review.post(target).await
     };
     let delivery = receipt.status;
     let interrupted = matches!(delivery, Delivery::Stale);
+    let mut described = None;
+    if shared.publish
+        && !interrupted
+        && let Some(text) = walkthrough::render(&report, &review, settings.minimum, &shared.bot)
+    {
+        let posted = target.upsert(walkthrough::MARKER, &text).await;
+        if let Err(reason) = posted {
+            eprintln!(
+                "Mira walkthrough not posted for {}#{}: {reason}",
+                pr.repo, pr.number
+            );
+        }
+        described = Some(posted.is_ok());
+    }
     // A read-only trial must not change the progress Python relies on.
     let record = (shared.store.is_some()
         && shared.publish
@@ -512,14 +551,14 @@ async fn analyze(
     let mut result = json!({
         "status":status,"sha":target.sha,"reviewed_files":outcome.reviewed_paths.len(),
         "total_chunks":outcome.total_chunks,"failed_chunks":outcome.failed_chunks,"security_failed":outcome.failed_security > 0,
-        "skipped_files":outcome.skipped_paths.len(),"token_usage":report.usage,"model_errors":report.errors,
+        "skipped_files":outcome.skipped_paths.len(),"token_usage":report.usage,"model_errors":errors,
         "findings":outcome.comments.len(),"has_blocker":outcome.has_blocker(),
         "delivery":delivery,"confidence":review.verdict,"threads_available":threads.is_some(),
-        "thread_resolution":resolution,
+        "thread_resolution":resolution,"walkthrough_published":described,
     });
     if shared.show_findings {
         result["comments"] = json!(outcome.comments);
-        result["summary"] = json!(outcome.summary);
+        result["summary"] = json!(review.summary);
         result["walkthrough"] = json!(report.summary);
     }
     Ok((result, check, record))

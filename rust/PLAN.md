@@ -98,7 +98,7 @@ The GitHub preview supports App and token auth, signed deliveries, automatic
 review triggers, queue management, `serve`, `/health`, `/webhook` and
 `/github/webhook`. [Opt-in publishing](README.md#publish-github-reviews-and-checks)
 adds a comment-only review, inline suggestions and the `Mira` check. The
-metadata walkthrough supplies the summary and initial merge score. Loopback
+metadata walkthrough supplies its own comment and the initial merge score. Loopback
 tests cover check creation and cancellation, delivery failures, existing bot
 threads and threshold enforcement.
 
@@ -185,8 +185,14 @@ one at a time.
 - Done. [The vulnerability lookup](README.md#vulnerability-lookup) queries OSV.dev
   like Python. Intentional difference: it does not read lockfiles yet. In
   `Cargo.toml` only exact versions are checked, as `"1"` is a range.
-- Finish grounded summary regeneration and full walkthrough rendering.
-  Verify cancellation of every additional model call.
+- Done. [The summary and the walkthrough comment](README.md#summary-and-walkthrough)
+  use Python's prompt and layout. Intentional differences: the summary covers
+  only findings about to be posted, the comment appears when the review is done,
+  and only Mira's own comment is updated. Python goes by the marker alone.
+- Add what the walkthrough still lacks: the diagram, key files, unconfirmed
+  findings, retries of an invalid reply, and `pr_summary` for the description.
+  Related pull requests and dependent repositories need the index (milestone 6).
+- Verify cancellation of every additional model call.
 
 **Done when** a failed review can be diagnosed and retried without duplicate
 findings, including after a restart. Repeat the burst tests with the added

@@ -352,6 +352,59 @@ impl Target<'_> {
             .map_err(|_| "invalid comment response")
     }
 
+    /// Update our comment with this marker, or add it. Never touch a comment
+    /// by someone else, whatever it contains.
+    pub async fn upsert(&self, marker: &str, text: &str) -> Result<()> {
+        const QUERY: &str = r#"query($owner:String!,$repo:String!,$number:Int!,$cursor:String){
+            repository(owner:$owner,name:$repo){ pullRequest(number:$number){
+                comments(first:100,after:$cursor){
+                    pageInfo{hasNextPage endCursor}
+                    nodes{databaseId viewerDidAuthor body}
+                }
+            }}
+        }"#;
+        let (owner, repo) = self.pr.repo.split_once('/').ok_or("invalid repository")?;
+        let mut cursor = serde_json::Value::Null;
+        let mut found = None;
+        for _ in 0..50 {
+            let variables =
+                json!({"owner":owner,"repo":repo,"number":self.pr.number,"cursor":cursor});
+            let data = self.graphql(QUERY, variables).await?;
+            let page = &data["data"]["repository"]["pullRequest"]["comments"];
+            let nodes = page["nodes"].as_array().ok_or("missing comments")?;
+            found = nodes
+                .iter()
+                .find(|c| {
+                    c["viewerDidAuthor"] == true
+                        && c["body"].as_str().is_some_and(|b| b.contains(marker))
+                })
+                .and_then(|c| c["databaseId"].as_u64());
+            if found.is_some() || page["pageInfo"]["hasNextPage"] != true {
+                break;
+            }
+            cursor = page["pageInfo"]["endCursor"].clone();
+        }
+        let (method, path) = match found {
+            Some(id) => (reqwest::Method::PATCH, format!("issues/comments/{id}")),
+            None => (
+                reqwest::Method::POST,
+                format!("issues/{}/comments", self.pr.number),
+            ),
+        };
+        let status = self
+            .request(method, &path)
+            .json(&json!({"body":text}))
+            .send()
+            .await
+            .map_err(|_| "GitHub write unconfirmed")?
+            .status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err("GitHub write rejected")
+        }
+    }
+
     async fn graphql(
         &self,
         query: &str,
