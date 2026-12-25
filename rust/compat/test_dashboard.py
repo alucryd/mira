@@ -381,16 +381,6 @@ def history(clean, monkeypatch, tmp_path):
         for severity in ("low", "critical", "odd"):
             found = [{"cve_id": f"CVE-{severity}", "summary": "S", "severity": severity}]
             store.replace_vulnerabilities_for_package(f"p-{severity}", "npm", "1", found)
-    # Reading a time back from JSON can change its last digit.
-    for column in (
-        "review_context.created_at",
-        "review_context.updated_at",
-        "review_comments.created_at",
-        "pr_replies.created_at",
-        "vulnerabilities.last_seen_at",
-    ):
-        table, name = column.split(".")
-        app._exec(f"UPDATE {table} SET {name} = floor({name})")
     app.record_webhook_skip(WebhookSkip(now, "github", "a/b", 3, "pull_request", "author", "bot"))
     app.record_webhook_skip(WebhookSkip(now - 5, "gitlab", "a/b", None, "push", "branch", "x"))
     server = FastAPI()
