@@ -11,6 +11,7 @@ Reference: https://google.github.io/osv.dev/post-v1-querybatch/
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -97,29 +98,44 @@ def _normalize_severity(adv: dict[str, Any]) -> str:
     return "unknown"
 
 
-_CVSS_SCORE_RE = re.compile(r"/AV:\w/.*?(?:^|/)CVSS:?")
+_CVSS3_WEIGHTS = {
+    "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2},
+    "AC": {"L": 0.77, "H": 0.44},
+    "UI": {"N": 0.85, "R": 0.62},
+    "C": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "I": {"H": 0.56, "L": 0.22, "N": 0.0},
+    "A": {"H": 0.56, "L": 0.22, "N": 0.0},
+}
 
 
 def _cvss_score(vector_or_score: str) -> float | None:
-    """Best-effort extract a numeric CVSS base score from a string. OSV may
-    give us either a vector ("CVSS:3.1/AV:N/...") or a numeric score."""
-    if not vector_or_score:
-        return None
+    """CVSS base score from a number or a version 3 vector. None if unknown.
+
+    https://www.first.org/cvss/v3.1/specification-document (section 7.1)
+    """
     try:
         return float(vector_or_score)
     except ValueError:
         pass
-    # Look for a 'baseScore' style number in vector strings — most don't include
-    # one, but some do; fall back to severity heuristics if missing.
-    m = re.search(r"(\d+(?:\.\d+)?)", vector_or_score)
-    if m:
-        try:
-            value = float(m.group(1))
-            if 0.0 <= value <= 10.0:
-                return value
-        except ValueError:
-            return None
-    return None
+    if not vector_or_score.startswith("CVSS:3"):
+        return None
+    metrics = dict(part.split(":", 1) for part in vector_or_score.split("/") if ":" in part)
+    try:
+        w = {name: values[metrics[name]] for name, values in _CVSS3_WEIGHTS.items()}
+        changed = {"U": False, "C": True}[metrics["S"]]
+        privileges = (
+            {"N": 0.85, "L": 0.68, "H": 0.5} if changed else {"N": 0.85, "L": 0.62, "H": 0.27}
+        )
+        exploitability = 8.22 * w["AV"] * w["AC"] * privileges[metrics["PR"]] * w["UI"]
+    except KeyError:
+        return None
+    base = 1 - (1 - w["C"]) * (1 - w["I"]) * (1 - w["A"])
+    impact = 7.52 * (base - 0.029) - 3.25 * (base - 0.02) ** 15 if changed else 6.42 * base
+    if impact <= 0:
+        return 0.0
+    total = min((impact + exploitability) * (1.08 if changed else 1), 10)
+    # Round up to one decimal, ignoring floating point noise.
+    return math.ceil(round(total * 100_000) / 10_000) / 10
 
 
 def _extract_fixed_versions(adv: dict[str, Any]) -> str:

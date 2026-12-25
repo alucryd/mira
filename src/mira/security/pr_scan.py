@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 
 _MAX_VULNS_PER_COMMENT = 3
 
+# Requirements that also accept other versions, such as ">=1.2", "^1.2" or "1.*".
+_RANGE = re.compile(r"^[\^~<>!]|[*,|]|\.x\b| - ")
+
 
 def _added_line_hits(file_diff: FileDiff, needle: str | re.Pattern | None) -> list[tuple[int, str]]:
     """(target line number, line text) of added lines matching `needle`.
@@ -96,8 +99,8 @@ async def scan_manifest_changes(
         return []
 
     queries: list[PackageQuery] = []
-    # (ecosystem, name, version) → (file_path, first_line_no, first_line_text)
-    hit_map: dict[tuple[str, str, str], tuple[str, int, str]] = {}
+    # (ecosystem, name, version) → (file_path, first_line_no, first_line_text, is_range)
+    hit_map: dict[tuple[str, str, str], tuple[str, int, str, bool]] = {}
 
     for f in manifest_files:
         try:
@@ -127,7 +130,7 @@ async def scan_manifest_changes(
             if key in hit_map:
                 continue
             queries.append(PackageQuery(ecosystem=pkg.kind, name=pkg.name, version=ver))
-            hit_map[key] = (f.path, line_no, line_text)
+            hit_map[key] = (f.path, line_no, line_text, bool(_RANGE.search(pkg.version)))
 
     if not queries:
         return []
@@ -147,12 +150,15 @@ async def scan_manifest_changes(
         vulns = results.get(key, [])
         if not vulns:
             continue
-        file_path, line_no, line_text = hit_map[key]
+        file_path, line_no, line_text, is_range = hit_map[key]
 
         severity = max(
             (_SEVERITY_MAP.get(v.severity, Severity.SUGGESTION) for v in vulns),
             key=lambda s: int(s),
         )
+        if is_range:
+            # A fixed release may be what actually gets installed.
+            severity = min(severity, Severity.WARNING)
 
         n = len(vulns)
         bullets: list[str] = []

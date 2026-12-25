@@ -54,6 +54,16 @@ class TestClassifySeverity:
         comment.source_pass = "secrets"
         assert classify_severity(comment).severity == Severity.BLOCKER
 
+    def test_advisory_rating_decides_the_severity(self):
+        for given, expected in [
+            (Severity.BLOCKER, Severity.BLOCKER),
+            (Severity.WARNING, Severity.WARNING),
+            (Severity.SUGGESTION, Severity.WARNING),
+        ]:
+            comment = self._make_comment(given, "security", body="XSS in a widget")
+            comment.source_pass = "osv"
+            assert classify_severity(comment).severity == expected
+
     def test_exploitable_upgrade_to_blocker(self):
         comment = self._make_comment(
             Severity.WARNING,

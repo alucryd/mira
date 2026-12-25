@@ -85,6 +85,21 @@ class TestParseAdvisory:
         assert entry.advisory_url == "https://github.com/advisories/GHSA-abcd-1234"
         assert entry.fixed_in == "4.17.21"
 
+    @pytest.mark.parametrize(
+        "vector,severity",
+        [
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "critical"),  # 9.8
+            ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", "high"),  # 7.5
+            ("CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", "moderate"),  # 6.1
+            ("CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N", "low"),  # 3.3
+            ("CVSS:3.1/AV:N", "unknown"),
+            ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N", "unknown"),
+        ],
+    )
+    def test_normalizes_severity_from_a_vector(self, vector, severity):
+        adv = {"id": "X", "severity": [{"type": "CVSS", "score": vector}]}
+        assert parse_advisory(adv).severity == severity
+
     def test_normalizes_severity_from_cvss(self):
         # No database_specific.severity; falls back to CVSS.
         adv = {

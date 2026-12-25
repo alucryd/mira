@@ -73,6 +73,9 @@ def classify_severity(comment: ReviewComment) -> ReviewComment:
     """
     if comment.source_pass == "secrets":
         return comment  # A leaked key is a fact, not a smell to cap at WARNING.
+    if comment.source_pass == "osv":
+        # The advisory's own rating decides what is a blocker.
+        return replace(comment, severity=max(comment.severity, Severity.WARNING))
 
     text = f"{comment.title} {comment.body}".lower()
     is_security = comment.category == "security"

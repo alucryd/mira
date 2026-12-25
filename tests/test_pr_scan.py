@@ -11,7 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from mira.config import FilterConfig
 from mira.core.diff_parser import parse_diff
+from mira.core.noise_filter import filter_noise
 from mira.models import FileChangeType, FileDiff, HunkInfo, Severity
 from mira.security.osv import VulnEntry
 from mira.security.pr_scan import (
@@ -998,3 +1000,33 @@ class TestManifestQueryDeduplication:
 
         assert await scan_manifest_changes([diff, diff], fetcher) == []
         assert osv_requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requirement,severity",
+    [
+        ("==1.0.0", Severity.BLOCKER),
+        (">=1.0.0", Severity.WARNING),
+        ("~=1.0.0", Severity.WARNING),
+        ("==1.*", Severity.WARNING),
+    ],
+)
+async def test_only_an_exact_version_can_block(osv_requests, requirement, severity):
+    line = f"demo-package{requirement}\n"
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(return_value=line)
+    diff = _file_diff("requirements.txt", [_hunk(1, f"@@ -0,0 +1 @@\n+{line}")])
+    (comment,) = await scan_manifest_changes([diff], fetcher)
+    assert comment.severity == severity
+
+
+@pytest.mark.asyncio
+async def test_every_vulnerable_package_survives_the_noise_filter(osv_requests):
+    lines = ["one==1.0.0", "two==2.0.0", "three==3.0.0"]
+    fetcher = MagicMock()
+    fetcher.fetch = AsyncMock(return_value="\n".join(lines))
+    hunk = _hunk(1, "@@ -0,0 +1,3 @@\n" + "".join(f"+{line}\n" for line in lines))
+    comments = await scan_manifest_changes([_file_diff("requirements.txt", [hunk])], fetcher)
+    kept = filter_noise(comments, FilterConfig())
+    assert [c.line for c in kept] == [1, 2, 3]

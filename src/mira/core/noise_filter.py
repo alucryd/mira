@@ -62,6 +62,11 @@ def _is_duplicate(
     if SOURCE_PASS in (a.source_pass, b.source_pass):
         return a.source_pass == b.source_pass and (a.path, a.line) == (b.path, b.line)
 
+    # Their wording is a template, so two packages or two keys look alike.
+    scans = ("secrets", "osv")
+    if a.source_pass in scans and b.source_pass in scans:
+        return (a.path, a.line) == (b.path, b.line)
+
     title_sim = _jaccard_similarity(a.title, b.title)
 
     # Cross-file: near-identical title + similar body → same conceptual issue
