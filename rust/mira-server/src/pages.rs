@@ -78,7 +78,7 @@ const TOTALS: &str = concat!(
      FROM e GROUP BY date ORDER BY date COLLATE \"C\""
 );
 
-async fn read<T>(query: impl Future<Output = sqlx::Result<T>>) -> Result<T> {
+pub(crate) async fn read<T>(query: impl Future<Output = sqlx::Result<T>>) -> Result<T> {
     let query = async {
         let _permit = READING.acquire().await;
         query.await
@@ -89,7 +89,12 @@ async fn read<T>(query: impl Future<Output = sqlx::Result<T>>) -> Result<T> {
         .map_err(failed)
 }
 
-fn not_found<T>(what: String) -> std::result::Result<T, Failure> {
+/// Rounds to this many decimals the way Python does.
+pub(crate) fn rounded(n: f64, decimals: usize) -> f64 {
+    format!("{n:.decimals$}").parse().unwrap_or_default()
+}
+
+pub(crate) fn not_found<T>(what: String) -> std::result::Result<T, Failure> {
     Err(Failure(StatusCode::NOT_FOUND, "detail", what))
 }
 
@@ -480,9 +485,22 @@ async fn skipped(State(app): State<App>) -> Reply {
 }
 
 #[derive(Deserialize)]
-struct Period {
+pub(crate) struct Period {
     #[serde(default)]
     period: String,
+}
+
+impl Period {
+    /// When the period began, or nothing for all time.
+    pub fn since(&self) -> Result<Option<f64>> {
+        let days = match &*self.period {
+            "day" => 1.0,
+            "week" => 7.0,
+            "month" => 30.0,
+            _ => return Ok(None),
+        };
+        Ok(Some(now()? - days * DAY))
+    }
 }
 
 async fn totals(store: &Store, format: &str, since: Option<f64>) -> Result<Vec<Value>> {
@@ -492,22 +510,11 @@ async fn totals(store: &Store, format: &str, since: Option<f64>) -> Result<Vec<V
 
 async fn stats(State(app): State<App>, Query(period): Query<Period>) -> Reply {
     let store = store(&app)?;
-    let days = match &*period.period {
-        "day" => Some(1.0),
-        "week" => Some(7.0),
-        "month" => Some(30.0),
-        _ => None,
-    };
-    let since = match days {
-        Some(days) => Some(now()? - days * DAY),
-        None => None,
-    };
     // A fixed text as the format puts everything in one period.
-    let all = totals(store, "\"all\"", since).await?.pop();
+    let all = totals(store, "\"all\"", period.since()?).await?.pop();
     let sum = |key: &str| all.as_ref().and_then(|t| t[key].as_u64()).unwrap_or(0);
     let reviews = sum("reviews");
     let average = sum("comments") as f64 / reviews.max(1) as f64;
-    let average: f64 = format!("{average:.1}").parse().unwrap_or_default();
     let categories = all.as_ref().map_or(json!({}), |t| t["categories"].clone());
     let query = query_as::<_, (i64, i64)>(concat!(
         "SELECT (SELECT count(*) FROM repos), (SELECT count(*) FROM files f JOIN (SELECT repo, ",
@@ -523,7 +530,7 @@ async fn stats(State(app): State<App>, Query(period): Query<Period>) -> Reply {
     "total_warnings":sum("warnings"),"total_suggestions":sum("suggestions"),
     "total_files_reviewed":sum("files_reviewed"),"total_lines_changed":sum("lines_changed"),
     "total_tokens":sum("tokens_used"),"avg_duration_ms":sum("duration_ms") / reviews.max(1),
-    "categories":categories,"avg_comments_per_pr":average}});
+    "categories":categories,"avg_comments_per_pr":rounded(average, 1)}});
     Ok(Json(body).into_response())
 }
 

@@ -279,7 +279,7 @@ requests**, **Pull request reviews** and **Pushes**.
 ## Try the dashboard
 
 The Rust server can serve the built dashboard, sign people in and show
-repositories, reviews, activity and statistics. **Settings, rules, contributors and
+repositories, reviews, activity, statistics and reviewers. **Settings, rules and
 other pages do not work yet.** Keep the Python server running for them. Set
 `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
 
@@ -296,6 +296,8 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   indexing and the blast radius still need Python.
 - The overview always shows 0 repository relationships, because Rust does not
   compute them yet. It does not show indexing in progress on the Python server.
+- The reviewers page and each contributor's details work for admins. Refreshing them
+  from GitHub still needs Python.
 - New and uninstalled repositories do not ask what to do. Python still does.
 - Webhooks that Rust skips are not listed under skipped webhooks. Python's are.
 - Everything else under `/api/` answers 501, and so does `/mcp`. The pages do not

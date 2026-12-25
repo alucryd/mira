@@ -224,7 +224,7 @@ def test_pages_and_unknown_paths(serve, clean, pages):  # noqa: F811
         assert form.status_code == 422 and "canary" not in form.text
 
         sign_in(client)
-        assert client.get("/api/contributors").status_code == 501
+        assert client.get("/api/settings/models").status_code == 501
         assert client.get("/api/setup/status").json() == {"setup_complete": False, "repo_count": 0}
         assert client.get("/api/version").json()["bot_name"] == "miracodeai"
         app.set_setting("bot_name", "acme")
@@ -464,3 +464,110 @@ def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F81
         assert rust.post("/api/repos/sync").status_code == 501
         # The page asks to keep or delete data, which only Python can do.
         assert rust.get("/api/uninstalls/pending").status_code == 501
+
+
+@pytest.fixture
+def people(history, clean):
+    """Pull requests in every state, their reviewers and who did what."""
+    app = clean[1]
+    tables = "contribution_days", "contributions", "contributors", "pull_requests", "pr_reviewers"
+
+    def clear():
+        for table in (*tables, "feedback_events"):
+            app._exec(f"DELETE FROM {table}")
+
+    clear()
+    now, day = time.time(), 86400
+    ages = [0.5, 2, 5, 9, 13, 40, 400]
+    for i in range(28):
+        opened = now - ages[i % 7] * day - i * 3600
+        reviewed = opened + (i % 5) * 20000 if i % 4 else 0
+        state = ("open", "merged", "closed", "open")[i // 7]
+        number = i + 1
+        app.upsert_pull_request(
+            "demo",
+            "repo",
+            number,
+            author="ann",
+            state=state,
+            draft=i % 6 == 0,
+            created_at=opened,
+            updated_at=opened + day,
+            merged_at=opened + 30000 if state == "merged" else 0,
+        )
+        app.set_pr_first_review("demo", "repo", number, reviewed)
+        for j, name in enumerate(("bob", "cy", "Zoé")):
+            app.upsert_pr_reviewer(
+                "demo",
+                "repo",
+                number,
+                name,
+                requested_at=opened if (i + j) % 3 else 0,
+                responded_at=reviewed + j if (i * j) % 4 != 1 and reviewed else 0,
+                state=("approved", "commented", "changes_requested")[(i + j) % 3],
+                bare_approval=int(i % 2),
+            )
+    app.upsert_contributor("gitlab", "bob", avatar_url="https://example.test/wrong.png")
+    app.upsert_contributor("github", "idle [bot]", is_bot=True)
+    for i, kind in enumerate(
+        ("commit", "pr_opened", "pr_merged", "review", "commit", "commit") * 3
+    ):
+        for login in ("ann", "bob"):
+            app.record_contribution_for_login(
+                "github",
+                login,
+                "demo",
+                f"repo{i % 3}",
+                kind,
+                f"{login}-{i}",
+                event_at=now - ages[i % 7] * day,
+                avatar_url=f"https://example.test/{login}.png",
+                additions=i,
+                deletions=2,
+            )
+    for owner in ("demo", "_gitlab/demo", "gone"):
+        store = PgIndexStore(owner, "repo", clean[0])
+        for signal in ("accepted", "accepted", "rejected", "human_review"):
+            store.record_feedback(1, "", "a.py", 1, "bug", "4", "T", signal, "bob", pr_author="ann")
+    yield app, clear
+    clear()
+
+
+def test_insights_answer_like_python(serve, history, people, pages):  # noqa: F811
+    url, connect = history
+    app, clear = people
+    everyone = [
+        *(f"/api/review-insights/summary{q}" for q in ("", "?days=1", "?days=30&stale_days=10")),
+        *(f"/api/review-insights/reviewers{q}" for q in ("", "?days=3", "?days=900")),
+        *(f"/api/contributors/ann{q}" for q in ("", "?period=day", "?period=month")),
+        "/api/contributors/bob",
+        "/api/contributors/idle%20%5Bbot%5D",
+        "/api/contributors/nobody",
+    ]
+    app.create_user("ann", "member")
+    with serve(database=url, pages=pages) as sim, rust_client(sim)() as rust, connect() as python:
+        sign_in(rust, "ann", "member")
+        assert {rust.get(path).status_code for path in everyone} == {403}
+        sign_in(rust)
+        sign_in(python)
+
+        def compare():
+            for path in everyone:
+                ours, theirs = rust.get(path), python.get(path)
+                assert ours.status_code == theirs.status_code, path
+                ours, theirs = ours.json(), theirs.json()
+                for row in ours + theirs if isinstance(ours, list) else []:
+                    # Python can show the picture of the same name on another platform.
+                    assert "wrong" not in row["avatar_url"] or row in theirs
+                    row.pop("avatar_url")
+                assert ours == theirs, path
+
+        compare()
+        summary = rust.get(everyone[0]).json()
+        assert len(summary["health"]) == 3 and summary["rubber_stamps"] and summary["stale_prs"]
+        reviewers = rust.get("/api/review-insights/reviewers").json()
+        assert {r["reviewer"] for r in reviewers} == {"bob", "cy", "Zoé"}
+        for method, path in [("GET", ""), ("GET", "/summary"), ("POST", "/refresh")]:
+            assert rust.request(method, f"/api/contributors{path}").status_code == 501
+        clear()
+        compare()

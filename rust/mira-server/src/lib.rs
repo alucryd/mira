@@ -4,6 +4,7 @@ mod dashboard;
 mod delivery;
 mod dispatch;
 mod github;
+mod insights;
 mod learn;
 mod model;
 mod pages;

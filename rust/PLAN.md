@@ -226,8 +226,10 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   `MIRA_UI_DIST`, and other API routes answer 501.
 - Done. The read-only pages show repositories, reviews, activity and statistics,
   compared with Python on the same rows. Relationship counts wait for milestone 6.
-  Next are contributors and review insights. Then settings, rules and learned
-  rules, then `/api/events`. Record the webhooks Rust skips as Python does.
+- Done. Reviewers, review health and contributor details, for admins. Not ported,
+  because no page asks for them: `/api/contributors`, its `/summary` and
+  `/backfill/status`, and `/api/review-insights/open-prs`. Next are settings, rules
+  and learned rules, then `/api/events`. Record the webhooks Rust skips as Python does.
 - Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
   Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
   streaming. Keep API errors out of the SPA fallback. Verify admin-only

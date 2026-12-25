@@ -1,6 +1,6 @@
 //! The dashboard's pages and its accounts, on the same rows as Python.
 use crate::{
-    Result, Shared, pages,
+    Result, Shared, insights, pages,
     store::{Store, User},
 };
 use axum::{
@@ -456,6 +456,7 @@ pub(crate) fn routes(app: App, dist: PathBuf) -> Router {
         .route("/api/auth/users", get(users).post(create_user))
         .route("/api/auth/users/{id}", delete(delete_user))
         .route("/api/auth/users/{id}/password", post(reset_password))
+        .merge(insights::routes())
         .route_layer(axum::middleware::from_fn(admins));
     let api = Router::new()
         .route("/api/auth/logout", post(logout))
