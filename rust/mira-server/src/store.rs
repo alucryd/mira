@@ -436,6 +436,24 @@ impl Store {
         Ok(row.map(Into::into))
     }
 
+    /// The current owner of an MCP key, and whether it may change anything.
+    pub async fn key_owner(&self, hash: &str) -> Result<Option<(User, bool)>> {
+        let row: Option<(i32, String, bool, String, String)> = sqlx::query_as(
+            "SELECT u.id, u.username, u.is_admin, u.theme, k.access FROM mcp_api_keys k \
+             JOIN users u ON u.id=k.user_id \
+             WHERE k.token_hash=$1 AND (k.expires_at IS NULL OR k.expires_at>$2)",
+        )
+        .bind(hash)
+        .bind(now()?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(row.map(|(id, name, admin, theme, access)| {
+            let writes = admin && access == "read-write";
+            ((id, name, admin, theme).into(), writes)
+        }))
+    }
+
     pub async fn sign_in(&self, user: i32, token: &str, seconds: u32) -> Result<()> {
         let now = now()?;
         sqlx::query(

@@ -7,6 +7,7 @@ mod dispatch;
 mod github;
 mod insights;
 mod learn;
+mod mcp;
 mod model;
 mod pages;
 mod resolve;
@@ -54,6 +55,8 @@ pub struct Options {
     pub database_url: Option<String>,
     /// The built dashboard. Without it only webhooks are served.
     pub ui_dist: Option<PathBuf>,
+    /// Serves tools at `/mcp`. True if they may also change things.
+    pub mcp: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +185,9 @@ async fn listen(options: Options) -> Result<()> {
         None | Some("") => None,
         Some(url) => Some(store::Store::open(url).await?),
     };
+    if options.mcp.is_some() && store.is_none() {
+        return Err("MCP needs DATABASE_URL");
+    }
     let pages = options.ui_dist.filter(|p| !p.as_os_str().is_empty());
     if let Some(pages) = &pages {
         if store.is_none() {
@@ -222,8 +228,12 @@ async fn listen(options: Options) -> Result<()> {
         .route("/github/webhook", post(webhook::receive))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(endpoint);
+    let api = dashboard::api(shared.clone());
+    if let Some(writes) = options.mcp {
+        app = app.merge(mcp::routes(shared.clone(), api.clone(), writes));
+    }
     if let Some(pages) = pages {
-        app = app.merge(dashboard::routes(shared.clone(), pages));
+        app = app.merge(dashboard::with_pages(api, pages, options.mcp.is_none()));
     }
     let listener = tokio::net::TcpListener::bind((options.host.as_str(), options.port))
         .await

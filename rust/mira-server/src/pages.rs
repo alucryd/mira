@@ -4,17 +4,17 @@ use crate::{
     Result,
     dashboard::{App, Failure, Reply, missing, store},
     rules,
-    store::{Store, failed, now},
+    store::{Store, User, failed, now},
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
 use mira_core::review::is_lockfile;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::{query_as, query_scalar};
 use std::{
@@ -195,8 +195,10 @@ pub(crate) async fn registered(
 }
 
 #[derive(Deserialize)]
-struct Limit {
+struct Page {
     limit: Option<i64>,
+    pr_number: Option<i32>,
+    failures_only: Option<bool>,
 }
 
 /// Owner, repository and view. GitLab owners can contain slashes, so this
@@ -211,6 +213,7 @@ fn split(path: &str) -> Option<(&str, &str, &str)> {
             | "context"
             | "rules"
             | "branch-policy"
+            | "review-logs"
             // Not ported yet.
             | "blast-radius"
             | "blast-radius.svg"
@@ -218,7 +221,6 @@ fn split(path: &str) -> Option<(&str, &str, &str)> {
             | "external-refs"
             | "files"
             | "learned-rules"
-            | "review-logs"
     );
     match rest.rsplit_once('/') {
         Some((owner, repo)) if view => Some((owner, repo, last)),
@@ -226,14 +228,91 @@ fn split(path: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
+/// Why parts of a review failed. Anything else that is stored stays private.
+#[derive(Deserialize, Serialize)]
+struct Diagnostics {
+    review_model: String,
+    fallback_model: Option<String>,
+    api_style: String,
+    total_chunks: i64,
+    failure_count: i64,
+    failures: Vec<FailedChunk>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FailedChunk {
+    stage: Stage,
+    chunk: i64,
+    paths: Vec<String>,
+    reason: String,
+    hops: Option<i64>,
+    diagnostics: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Stage {
+    Review,
+    Security,
+    Dependency,
+}
+
+/// Reviews for diagnosis, from the last 200 or from one pull request.
+async fn review_logs(
+    store: &Store,
+    key: &str,
+    repo: &str,
+    page: &Page,
+) -> std::result::Result<Vec<Value>, Failure> {
+    let limit = page.limit.unwrap_or(10);
+    if !(1..=50).contains(&limit) || page.pr_number.is_some_and(|n| n < 1) {
+        let status = StatusCode::UNPROCESSABLE_ENTITY;
+        return Err(Failure(status, "detail", "Invalid limit or number".into()));
+    }
+    let query = query_as::<_, (Value, String)>(
+        "SELECT jsonb_build_object('review_id', id, 'pr_number', pr_number, \
+         'created_at', created_at, 'duration_ms', duration_ms, 'tokens_used', tokens_used), \
+         outcome_json FROM review_events WHERE owner=$1 AND repo=$2 \
+         AND ($3::int IS NULL OR pr_number=$3) ORDER BY created_at DESC, id \
+         LIMIT CASE WHEN $3::int IS NULL THEN 200 END",
+    )
+    .bind(key)
+    .bind(repo)
+    .bind(page.pr_number);
+    let mut logs = vec![];
+    for (mut log, stored) in read(query.fetch_all(&store.pool)).await? {
+        let outcome = outcome(&stored);
+        let diagnostics = serde_json::from_value(parsed(&stored)["diagnostics"].clone());
+        let diagnostics: Option<Diagnostics> = diagnostics.ok();
+        let failed = diagnostics.as_ref().is_some_and(|d| d.failure_count != 0)
+            || outcome.as_ref().is_some_and(|o| {
+                matches!(o["coverage"].as_str(), Some("incomplete" | "failed"))
+                    || o["delivery_error"] == true
+                    || o["failed"] != 0
+                    || o["unknown"] != 0
+            });
+        if failed || page.failures_only == Some(false) {
+            log["outcome"] = outcome.into();
+            log["diagnostics"] = json!(diagnostics);
+            logs.push(log);
+        }
+    }
+    logs.truncate(usize::try_from(limit).unwrap_or_default());
+    Ok(logs)
+}
+
 async fn repo(
     State(app): State<App>,
+    Extension(user): Extension<User>,
     Path(path): Path<String>,
-    Query(page): Query<Limit>,
+    Query(page): Query<Page>,
 ) -> Reply {
     let Some((owner, repo, view)) = split(&path) else {
         return not_found(format!("Repo {path} not found"));
     };
+    if view == "review-logs" {
+        rules::admin(&user)?;
+    }
     let store = store(&app)?;
     let found = registered(store, owner, repo).await?;
     if view == "branch-policy" {
@@ -269,6 +348,7 @@ async fn repo(
             let rows = read(query.fetch_all(&store.pool)).await?;
             rows.iter().map(|row| review(row).into()).collect()
         }
+        "review-logs" => review_logs(store, &key, repo, &page).await?,
         "packages" => packages(store, &key, repo).await?,
         "vulnerabilities" => {
             let query = query_scalar(

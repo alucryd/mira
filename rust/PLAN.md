@@ -236,13 +236,16 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   `/api/repos/{owner}/{repo}/learned-rules`. Outgoing webhooks follow once Rust sends
   them.
 - Done. Skipped webhooks are recorded with Python's reasons.
+- Done. [`/mcp`](README.md#connect-coding-agents-over-mcp) serves all 11 tools through
+  the dashboard's routes. Python's own client checks each one against both servers.
+  The `mira mcp` command for stdio is not ported.
 - `/api/events` waits for indexing. It only announces new and removed repositories,
   and the dialogs it opens index or delete their data.
 - Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
   Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
   streaming. Keep API errors out of the SPA fallback. Verify admin-only
   diagnostics, session expiry, password checks and revocable API keys.
-- Exercise `mira mcp` and HTTP `/mcp` over real client sessions. Compare tool
+- Exercise `mira mcp` over real client sessions. Compare tool
   schemas and structured results, including authorization and write opt-in.
 
 **Done when** the unmodified dashboard passes login, settings, review history

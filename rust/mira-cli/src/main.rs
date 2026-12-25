@@ -14,6 +14,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Run live reviews from GitHub webhooks. Read-only unless --publish is set.
@@ -50,6 +52,10 @@ enum Command {
         /// Directory of the built dashboard. Serves it with its accounts.
         #[arg(long, env = "MIRA_UI_DIST")]
         ui_dist: Option<PathBuf>,
+        /// Serve tools for coding agents at /mcp. Needs DATABASE_URL.
+        #[arg(long, env = "MIRA_MCP", default_value = "off",
+            value_parser = ["off", "read-only", "read-write"])]
+        mcp: String,
     },
     /// Review a unified diff using recorded model responses. No network access.
     Review {
@@ -105,6 +111,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             publish,
             database_url,
             ui_dist,
+            mcp,
         } => {
             mira_server::serve(mira_server::Options {
                 host,
@@ -121,6 +128,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
                 publish,
                 database_url,
                 ui_dist,
+                mcp: (mcp != "off").then(|| mcp == "read-write"),
             })?;
             return Ok(ExitCode::SUCCESS);
         }

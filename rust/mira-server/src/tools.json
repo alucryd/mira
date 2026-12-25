@@ -1,0 +1,461 @@
+[
+  {
+    "name": "list_repositories",
+    "description": "List registered repositories with their owner, platform and indexing status.",
+    "inputSchema": {
+      "properties": {},
+      "title": "list_repositoriesArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Result",
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_repositoriesOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "list_reviews",
+    "description": "Show recent review outcomes, finding counts and token usage for a repository.",
+    "inputSchema": {
+      "properties": {
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "limit": {
+          "default": 10,
+          "maximum": 200,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ],
+      "title": "list_reviewsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Result",
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_reviewsOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "list_review_logs",
+    "description": "Diagnose failed or incomplete reviews and delivery issues (admin). Search the latest\n200 runs or one PR's history. Set failures_only=false to compare successes. Diagnostics\nshow each failed chunk's path, hops and ordered submit attempts. Null means unavailable.",
+    "inputSchema": {
+      "properties": {
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "pr_number": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pr Number"
+        },
+        "failures_only": {
+          "default": true,
+          "title": "Failures Only",
+          "type": "boolean"
+        },
+        "limit": {
+          "default": 10,
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "owner",
+        "repo"
+      ],
+      "title": "list_review_logsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Result",
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_review_logsOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "list_learnings",
+    "description": "List learnings across repositories, including text, owner, repo and rule ID.",
+    "inputSchema": {
+      "properties": {
+        "status": {
+          "default": "pending",
+          "enum": [
+            "pending",
+            "approved",
+            "rejected",
+            "all"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "limit": {
+          "default": 50,
+          "maximum": 2000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "title": "list_learningsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "properties": {
+        "result": {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Result",
+          "type": "array"
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "title": "list_learningsOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "get_learning",
+    "description": "Inspect one learning, including its scope, status and supporting sample count.",
+    "inputSchema": {
+      "properties": {
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "rule_id": {
+          "exclusiveMinimum": 0,
+          "title": "Rule Id",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "rule_id"
+      ],
+      "title": "get_learningArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "get_learningDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "get_settings",
+    "description": "Show effective global filter/review settings and explicit dashboard overrides (admin).",
+    "inputSchema": {
+      "properties": {},
+      "title": "get_settingsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "get_settingsDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "get_models",
+    "description": "Show model settings, sources and defaults. Set include_catalog for available model IDs.",
+    "inputSchema": {
+      "properties": {
+        "include_catalog": {
+          "default": false,
+          "title": "Include Catalog",
+          "type": "boolean"
+        }
+      },
+      "title": "get_modelsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "get_modelsDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "review_learning",
+    "description": "Approve or reject a learning, or toggle its active flag without changing approval (admin).",
+    "inputSchema": {
+      "properties": {
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "rule_id": {
+          "exclusiveMinimum": 0,
+          "title": "Rule Id",
+          "type": "integer"
+        },
+        "action": {
+          "enum": [
+            "approve",
+            "reject",
+            "enable",
+            "disable"
+          ],
+          "title": "Action",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "rule_id",
+        "action"
+      ],
+      "title": "review_learningArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "review_learningDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true
+    }
+  },
+  {
+    "name": "create_learning",
+    "description": "Add a learning written by hand to one repository. An admin's is approved at once and\nfeeds its next reviews. Anyone else's waits as pending. Check list_learnings with\nstatus=all first: duplicates are not detected.",
+    "inputSchema": {
+      "properties": {
+        "owner": {
+          "title": "Owner",
+          "type": "string"
+        },
+        "repo": {
+          "title": "Repo",
+          "type": "string"
+        },
+        "rule_text": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Rule Text",
+          "type": "string"
+        },
+        "category": {
+          "default": "other",
+          "title": "Category",
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "repo",
+        "rule_text"
+      ],
+      "title": "create_learningArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "create_learningDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true
+    }
+  },
+  {
+    "name": "update_settings",
+    "description": "Change global overrides (admin). Supply field names from get_settings. Null resets a\nfield to inherited settings. Lists and objects replace the whole field override.",
+    "inputSchema": {
+      "properties": {
+        "section": {
+          "enum": [
+            "filter",
+            "review"
+          ],
+          "title": "Section",
+          "type": "string"
+        },
+        "changes": {
+          "additionalProperties": true,
+          "title": "Changes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "section",
+        "changes"
+      ],
+      "title": "update_settingsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "update_settingsDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true
+    }
+  },
+  {
+    "name": "set_models",
+    "description": "Replace all global model settings and mark setup complete (admin). Inspect get_models\nfirst. Empty model IDs and null temperature inherit config. Use 'omit' for no temperature.",
+    "inputSchema": {
+      "properties": {
+        "indexing_model": {
+          "title": "Indexing Model",
+          "type": "string"
+        },
+        "review_model": {
+          "title": "Review Model",
+          "type": "string"
+        },
+        "security_model": {
+          "title": "Security Model",
+          "type": "string"
+        },
+        "indexing_temperature": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "const": "omit",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Indexing Temperature"
+        },
+        "review_thinking_mode": {
+          "title": "Review Thinking Mode",
+          "type": "string"
+        },
+        "api_style": {
+          "title": "Api Style",
+          "type": "string"
+        }
+      },
+      "required": [
+        "indexing_model",
+        "review_model",
+        "security_model",
+        "indexing_temperature",
+        "review_thinking_mode",
+        "api_style"
+      ],
+      "title": "set_modelsArguments",
+      "type": "object"
+    },
+    "outputSchema": {
+      "additionalProperties": true,
+      "title": "set_modelsDictOutput",
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true
+    }
+  }
+]

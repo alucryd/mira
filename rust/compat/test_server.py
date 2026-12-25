@@ -390,6 +390,7 @@ def serve(mira, tmp_path):
         publish=False,
         database=None,
         pages=None,
+        mcp=None,
     ):
         sim = Simulation()
         with ThreadingHTTPServer(("127.0.0.1", 0), Services) as http:
@@ -446,6 +447,8 @@ def serve(mira, tmp_path):
                 env["DATABASE_URL"] = database
             if pages:
                 env["MIRA_UI_DIST"] = str(pages)
+            if mcp:
+                env["MIRA_MCP"] = mcp
             args = [mira, "serve", "--port", "0", "--github-api-url", api, "--osv-api-url", api]
             if publish:
                 args.append("--publish")

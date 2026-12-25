@@ -1,15 +1,20 @@
 """The dashboard's accounts must answer like Python and share its rows."""
 
+import asyncio
 import hashlib
 import json
+import re
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from test_server import SECRET, serve  # noqa: F401
 
 from mira import config
@@ -18,6 +23,8 @@ from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import WebhookSkip
 from mira.index.pg_store import PgIndexStore
 from mira.index.store import ExternalRef, FileSummary, SymbolInfo
+from mira.mcp_server import create_server
+from mira.platforms.mcp import MCPHttp
 from mira.review_outcome import ReviewOutcome
 
 PASSWORD = "synthetic"
@@ -219,7 +226,7 @@ def test_pages_and_unknown_paths(serve, clean, pages):  # noqa: F811
         # A page must never answer for the API.
         for path in ("/api/version", "/api/stats", "/api/repos/demo/repo", "/api/nonsense"):
             assert client.get(path).status_code == 401
-        assert client.get("/mcp").status_code == 501
+        assert client.get("/mcp").status_code == client.post("/mcp").status_code == 404
         assert client.get("/health").json() == {"status": "ok"}
 
         # Another site's form cannot send JSON.
@@ -456,7 +463,7 @@ def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F81
         assert rust.get(f"{repo}/reviews").json()[0]["outcome"]["delivered"] == 2
         assert rust.get("/api/stats").json()["total_edges"] is None
         # Views that are not ported must not look like empty repositories.
-        for view in ("files", "blast-radius", "review-logs", "learned-rules"):
+        for view in ("files", "blast-radius", "learned-rules"):
             assert rust.get(f"{repo}/{view}").status_code == 501
         assert rust.post("/api/repos/sync").status_code == 501
         # The page asks to keep or delete data, which only Python can do.
@@ -828,3 +835,268 @@ def test_models_without_a_list(serve, history, pages, monkeypatch, tmp_path):  #
             ours, theirs = [c.get("/api/settings/models").json() for c in (rust, python)]
     assert ours == theirs
     assert ours["review_options"][0]["recommended"]
+
+
+FAILURE = {
+    "stage": "security",
+    "chunk": 1,
+    "paths": ["src/a.py"],
+    "reason": "timeout",
+    "hops": None,
+    "diagnostics": ["hop_cap"],
+}
+DIAGNOSTICS = {
+    "review_model": "big",
+    "fallback_model": None,
+    "api_style": "chat",
+    "total_chunks": 2,
+    "failure_count": 1,
+    "failures": [FAILURE],
+}
+LOGS = [
+    OUTCOME | {"diagnostics": DIAGNOSTICS | {"private": "private-canary"}},
+    {"diagnostics": DIAGNOSTICS},
+    OUTCOME | {"diagnostics": DIAGNOSTICS | {"failures": [FAILURE | {"stage": "odd"}]}},
+    OUTCOME | {"diagnostics": DIAGNOSTICS | {"failure_count": 0, "failures": []}},
+    {**OUTCOME, "retained": 2, "delivered": 2, "failed": 0, "unknown": 0, "status": "complete"},
+]
+
+
+async def agent(url, key, work, **options):
+    """Run `work` with Python's own MCP client."""
+    headers = {"Authorization": f"Bearer {key}"}
+    async with (
+        httpx.AsyncClient(base_url=url, headers=headers, timeout=20, **options) as http,
+        streamable_http_client(f"{url}/mcp", http_client=http) as (read, write, _),
+        ClientSession(read, write) as session,
+    ):
+        await session.initialize()
+        return await work(session)
+
+
+def tool_calls(rule):
+    """Every tool, with what it accepts and what it refuses."""
+    repo = {"owner": "demo", "repo": "repo"}
+    nested = {"owner": "group/sub", "repo": "app"}
+    models = {
+        "indexing_model": "tiny",
+        "review_model": "",
+        "security_model": "",
+        "indexing_temperature": None,
+        "review_thinking_mode": "high",
+        "api_style": "chat",
+    }
+    return [
+        ("list_repositories", {}),
+        ("list_reviews", repo),
+        ("list_reviews", {**nested, "limit": 2}),
+        ("list_reviews", {**repo, "limit": 0}),
+        ("list_reviews", {**repo, "limit": 201}),
+        ("list_reviews", {"owner": "demo"}),
+        ("list_reviews", {"owner": "..", "repo": "repo"}),
+        ("list_reviews", {"owner": "gone", "repo": "repo"}),
+        ("list_review_logs", repo),
+        ("list_review_logs", {**repo, "limit": 3}),
+        ("list_review_logs", {**repo, "limit": 51}),
+        ("list_review_logs", {**repo, "failures_only": False, "limit": 50}),
+        ("list_review_logs", {**repo, "failures_only": False, "pr_number": 90}),
+        ("list_review_logs", {**repo, "pr_number": 0}),
+        ("list_learnings", {}),
+        ("list_learnings", {"status": "all", "limit": 1}),
+        ("list_learnings", {"status": "odd"}),
+        ("get_learning", {**repo, "rule_id": rule}),
+        ("get_learning", {**repo, "rule_id": 999999}),
+        ("get_settings", {}),
+        ("get_models", {}),
+        ("get_models", {"include_catalog": True}),
+        ("nonsense", {}),
+        *(
+            ("review_learning", {**repo, "rule_id": rule, "action": action})
+            for action in ("disable", "enable", "reject", "approve", "odd")
+        ),
+        ("review_learning", {**repo, "rule_id": 999999, "action": "approve"}),
+        ("list_learnings", {"status": "approved"}),
+        ("create_learning", {**repo, "rule_text": " "}),
+        ("update_settings", {"section": "filter", "changes": {"max_comments": 3}}),
+        ("update_settings", {"section": "review", "changes": {"pr_summary": "append"}}),
+        ("update_settings", {"section": "filter", "changes": {"max_comments": 0}}),
+        ("update_settings", {"section": "filter", "changes": {"odd": 1}}),
+        ("update_settings", {"section": "filter", "changes": {}}),
+        ("update_settings", {"section": "llm", "changes": {"model": "x"}}),
+        ("get_settings", {}),
+        ("update_settings", {"section": "filter", "changes": {"max_comments": None}}),
+        ("get_settings", {}),
+        ("set_models", models),
+        ("set_models", {**models, "api_style": "soap"}),
+        ("set_models", {k: v for k, v in models.items() if k != "api_style"}),
+        ("get_models", {}),
+    ]
+
+
+def test_mcp_answers_like_python(serve, history, clean, pages, monkeypatch, tmp_path):  # noqa: F811
+    url, _ = history
+    app = clean[1]
+    index = PgIndexStore("demo", "repo", url)
+    for i, stored in enumerate(LOGS):
+        index.record_review(
+            90,
+            f"Log {i}",
+            "https://example.test/90",
+            0,
+            0,
+            0,
+            created_at=int(time.time()) + 100 + i,
+            outcome_json=json.dumps(stored),
+        )
+    ann = app.create_user("ann", PASSWORD)
+    keys = {
+        "admin": app.create_mcp_key(1, "a", "read-write", None),
+        "reader": app.create_mcp_key(1, "b", "read-only", None),
+        "member": app.create_mcp_key(ann.id, "c", "read-only", None),
+        "session": app.create_session(ann.id),
+    }
+
+    async def conversation(session):
+        def shown(result):
+            text = [json.loads(c.text) if not result.isError else c.text for c in result.content]
+            # Reasons for bad arguments are written differently.
+            if result.isError:
+                same = re.match(r".*?Mira HTTP (400: \w+\.\w+|400|.*)|[^:]*", text[0])
+                text = same.group()
+            return result.isError, text, result.structuredContent
+
+        listed = (await session.list_tools()).tools
+        await session.send_ping()
+        return [t.model_dump() for t in listed], [
+            (name, args, *shown(await session.call_tool(name, args)))
+            for name, args in tool_calls(rule)
+        ]
+
+    def reset():
+        app._exec("DELETE FROM settings")
+        app._exec("DELETE FROM learned_rules")
+        # A fixed ID and time, so both servers can show the same.
+        app._exec(
+            "INSERT INTO learned_rules (id, owner, repo, rule_text, source_signal, category, "
+            "path_pattern, sample_count, active, status, created_by, created_at, updated_at) "
+            "VALUES (?, 'demo', 'repo', 'Check é', 'manual', 'bug', '', 1, 1, 'pending', "
+            "'ann', 5, 5)",
+            (rule,),
+        )
+
+    def timeless(found):
+        tools, calls = found
+        for *_, texts, data in calls:
+            rows = data.get("result", [data]) if data else []
+            for row in [*rows, *(t for t in texts if isinstance(t, dict))]:
+                if row.get("rule_text"):
+                    row["updated_at"] = 0
+                if row.get("last_indexed"):
+                    row["last_indexed"] = row["last_indexed"][:26].ljust(26, "0")
+        return tools, calls
+
+    rule = 7000
+    with serve(database=url, pages=pages, mcp="read-write") as sim:
+        monkeypatch.setattr(config, "_global_defaults", {})
+        config.set_global_defaults(tmp_path / "deployment.yaml")
+        monkeypatch.setenv("TEST_MODEL_KEY", "model-key")
+        monkeypatch.chdir(pages)
+        from mira.dashboard import api
+
+        dashboard = FastAPI()
+        dashboard.add_middleware(AuthMiddleware, db=app)
+        dashboard.include_router(api.router)
+        python = MCPHttp(dashboard, allow_writes=True)
+
+        @asynccontextmanager
+        async def running():
+            async with python.run():
+                yield {"transport": httpx.ASGITransport(app=python)}
+
+        async def theirs(key):
+            async with running() as options:
+                return await agent("http://mira.test", key, conversation, **options)
+
+        for name, key in keys.items():
+            reset()
+            ours = timeless(asyncio.run(agent(f"http://{sim.host}", key, conversation)))
+            left = app.get_global_review_overrides(), app.get_setting("review_thinking_mode")
+            reset()
+            # One registry serves one event loop.
+            python = MCPHttp(dashboard, allow_writes=True)
+            expected = timeless(asyncio.run(theirs(key)))
+            assert ours[0] == expected[0], name
+            for mine, other in zip(ours[1], expected[1], strict=True):
+                assert mine == other, name
+            assert "canary" not in str(ours)
+            assert left == (
+                app.get_global_review_overrides(),
+                app.get_setting("review_thinking_mode"),
+            )
+            assert bool(left[0]) == (name == "admin")
+            assert len(ours[0]) == (11 if name in ("admin", "session") else 7)
+
+        # Others can suggest a learning. An admin's applies at once.
+        for name, status in (("session", "pending"), ("admin", "approved")):
+            args = {"owner": "group/sub", "repo": "app", "rule_text": " Tabs "}
+
+            async def create(session, args=args):
+                return await session.call_tool("create_learning", args)
+
+            made = asyncio.run(agent(f"http://{sim.host}", keys[name], create))
+            assert made.structuredContent["status"] == status
+            assert made.structuredContent["rule_text"] == "Tabs"
+
+        # Python's `mira mcp` works with this server too.
+        async def local():
+            cookies = {"mira_session": keys["session"]}
+            base = f"http://{sim.host}"
+            async with httpx.AsyncClient(base_url=base, cookies=cookies) as client:
+                return await create_server(client).call_tool("list_repositories", {})
+
+        assert asyncio.run(local())[1]["result"]
+
+
+def test_mcp_needs_a_valid_key(serve, history, clean, pages):  # noqa: F811
+    url, _ = history
+    app = clean[1]
+    key = app.create_mcp_key(1, "a", "read-write", None)
+    listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+
+    def post(sim, token=None, body=listing, **headers):
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return httpx.post(f"http://{sim.host}/mcp", json=body, headers=headers)
+
+    with serve(database=url, mcp="read-only") as sim:
+        tools = post(sim, key).json()["result"]["tools"]
+        assert tools and all(t["annotations"]["readOnlyHint"] for t in tools)
+        refused = post(sim)
+        assert refused.status_code == 401 and refused.headers["www-authenticate"] == "Bearer"
+        assert post(sim, key + "x").status_code == 401
+        session = app.create_session(1)
+        assert post(sim, Cookie=f"mira_session={session}").status_code == 401
+        assert post(sim, session).status_code == 200
+        assert post(sim, key, Origin="https://other.example").status_code == 403
+        assert post(sim, key, Origin=f"http://{sim.host}").status_code == 200
+        assert post(sim, key, **{"MCP-Protocol-Version": "1999-01-01"}).status_code == 400
+        assert post(sim, key, [listing]).status_code == 400
+        assert post(sim, key, {"jsonrpc": "2.0", "method": "x"}).status_code == 202
+        unknown = post(sim, key, {**listing, "method": "resources/list"}).json()
+        assert unknown["error"]["code"] == -32601
+        write = {"name": "set_models", "arguments": {}}
+        body = {**listing, "method": "tools/call", "params": write}
+        assert post(sim, key, body).json()["result"]["isError"]
+        assert httpx.get(f"http://{sim.host}/mcp").status_code == 405
+        # The dashboard itself stays off, and a key does not sign in to it.
+        assert httpx.get(f"http://{sim.host}/api/version").status_code == 404
+        app._exec("UPDATE mcp_api_keys SET expires_at=?", (time.time() - 1,))
+        assert post(sim, key).status_code == 401
+    with serve(database=url, pages=pages, mcp="read-write") as sim:
+        app._exec("UPDATE mcp_api_keys SET expires_at=NULL")
+        cookies = {"mira_session": key}
+        for headers in ({}, {"Authorization": f"Bearer {key}"}):
+            answer = httpx.get(f"http://{sim.host}/api/version", cookies=cookies, headers=headers)
+            assert answer.status_code == 401
+        app._exec("DELETE FROM mcp_api_keys")
+        assert post(sim, key).status_code == 401

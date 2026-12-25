@@ -158,6 +158,10 @@ fn token(headers: &HeaderMap) -> Option<&str> {
 
 /// Everything in the API but signing in needs a session.
 async fn signed_in(State(app): State<App>, mut request: Request, next: Next) -> Reply {
+    // Only `/mcp` sets this, after checking the key. HTTP cannot carry it.
+    if request.extensions().get::<User>().is_some() {
+        return Ok(next.run(request).await);
+    }
     let Some(token) = token(request.headers()) else {
         return refuse(StatusCode::UNAUTHORIZED, "Not authenticated");
     };
@@ -450,8 +454,7 @@ pub(crate) async fn missing() -> Failure {
     )
 }
 
-/// The API and the built pages in this directory.
-pub(crate) fn routes(app: App, dist: PathBuf) -> Router {
+pub(crate) fn api(app: App) -> Router {
     let admins_only = Router::new()
         .route("/api/auth/users", get(users).post(create_user))
         .route("/api/auth/users/{id}", delete(delete_user))
@@ -459,7 +462,7 @@ pub(crate) fn routes(app: App, dist: PathBuf) -> Router {
         .merge(insights::routes())
         .merge(admin::routes())
         .route_layer(axum::middleware::from_fn(admins));
-    let api = Router::new()
+    Router::new()
         .route("/api/auth/logout", post(logout))
         .route("/api/auth/me", get(me))
         .route("/api/auth/theme", put(theme))
@@ -475,9 +478,15 @@ pub(crate) fn routes(app: App, dist: PathBuf) -> Router {
         .merge(pages::routes())
         .route_layer(from_fn_with_state(app.clone(), signed_in))
         .route("/api/auth/login", post(login))
-        // Not ported yet. The pages must not answer in its place.
-        .route("/mcp", any(missing))
-        .with_state(app);
+        .with_state(app)
+}
+
+/// The API and the built pages in this directory.
+pub(crate) fn with_pages(mut api: Router, dist: PathBuf, without_mcp: bool) -> Router {
+    if without_mcp {
+        // The pages must not answer in its place.
+        api = api.route("/mcp", any(|| async { StatusCode::NOT_FOUND }));
+    }
     // Other paths are pages that the browser draws itself.
     let index = ServeFile::new(dist.join("index.html"));
     api.fallback_service(ServeDir::new(dist).fallback(index))

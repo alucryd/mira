@@ -312,7 +312,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - With `--publish`, webhooks that Rust skips are listed under skipped webhooks with
   the same reasons as in Python. Pushes to the default branch are not, because Rust
   does not index them.
-- Everything else under `/api/` answers 501, and so does `/mcp`. The pages do not
+- Everything else under `/api/` answers 501. The pages do not
   always show that as an error. **They can look empty**, as if there were no
   vulnerabilities.
 - Without `MIRA_UI_DIST` the server only takes webhooks, so an existing deployment
@@ -322,6 +322,23 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   even without `--publish`.
 - Python creates the first admin and its password.
 - Behind HTTPS, have the proxy set `X-Forwarded-Proto` so the cookie is `Secure`.
+
+## Connect coding agents over MCP
+
+`--mcp read-only` or `MIRA_MCP=read-only` serves the same tools as Python at `/mcp`.
+It needs `DATABASE_URL`, but not the dashboard pages.
+
+- Send `Authorization: Bearer <key>` with a key from either dashboard's **MCP API
+  keys** page. The [main README](../README.md#mcp-for-coding-agents) shows how to set
+  up a client.
+- `read-write` adds the tools that change learnings, settings and models. They need an
+  admin's read-write key, and write to the database even without `--publish`.
+- Behind HTTPS, have the proxy keep `Host` and set `X-Forwarded-Proto`. Only clients
+  that send an `Origin` header need this.
+- `list_review_logs` shows no hops for reviews made by Rust, because it does not
+  record them.
+- Rust has no `mira mcp` command for local stdio. Python's works with a Rust server
+  that serves the dashboard.
 
 ## Share review history with Python
 

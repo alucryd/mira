@@ -39,7 +39,7 @@ macro_rules! learned {
 
 type Checked<T> = std::result::Result<T, Failure>;
 
-fn admin(user: &User) -> Checked<()> {
+pub(crate) fn admin(user: &User) -> Checked<()> {
     if user.admin {
         return Ok(());
     }
