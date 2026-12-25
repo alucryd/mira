@@ -390,7 +390,8 @@ def review(
     default=None,
     help=(
         "Path to a deployment-wide config YAML (model defaults, filter, review). "
-        "Per-repo `.mira.yaml` files, when present, deep-merge over these defaults."
+        "Dashboard settings and a `.mira.yaml` in the working directory or its parents "
+        "deep-merge over it. Reviewed repositories cannot change it."
     ),
 )
 @click.option("--verbose", is_flag=True, help="Enable verbose logging")

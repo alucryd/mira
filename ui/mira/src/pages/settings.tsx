@@ -30,7 +30,7 @@ import { useDocumentTitle } from "@/lib/hooks"
 const CUSTOM_INSTRUCTIONS_MAX_LENGTH = 4000
 
 function OverridesConfigBadge({
-  title = "This dashboard value overrides the deployment config. A repository's own .mira.yaml still takes precedence.",
+  title = "This dashboard value overrides the deployment config. A .mira.yaml in the directory Mira runs from still takes precedence.",
 }: {
   title?: string
 }) {
@@ -828,10 +828,11 @@ export function SettingsPage() {
               server. These overrides deep-merge over{" "}
               <code className="text-xs">mira.yaml</code> and apply to every repo
               this Mira instance reviews. Minimum merge confidence applies
-              globally. For other settings, per-repo{" "}
-              <code className="text-xs">.mira.yml</code> files still take
-              precedence for individual repos, except for custom instructions
-              and the concurrent review limit.
+              globally. For other settings, a{" "}
+              <code className="text-xs">.mira.yaml</code> in the directory Mira
+              runs from still takes precedence, except for custom instructions
+              and the concurrent review limit. Mira does not read this file from
+              the repos it reviews.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-6">
@@ -950,7 +951,7 @@ export function SettingsPage() {
                   "Appended to every prompt whose output a person reads: reviews, security and dependency passes, the walkthrough and PR summary, review summaries, @mention answers, thread replies, overlap notes, and fix verification. Use it to set the language or tone of that text. Leave empty to use the configuration value.",
                   "Response language settings, etc.",
                   CUSTOM_INSTRUCTIONS_MAX_LENGTH,
-                  "This dashboard value overrides the deployment config. Repository .mira.yaml files cannot override this setting."
+                  "This dashboard value overrides the deployment config. A .mira.yaml file cannot override this setting."
                 )}
               </div>
             </div>
