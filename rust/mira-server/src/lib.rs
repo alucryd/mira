@@ -4,6 +4,7 @@ mod command;
 mod dashboard;
 mod delivery;
 mod dispatch;
+mod fetch;
 mod github;
 mod index;
 mod insights;
@@ -146,11 +147,13 @@ fn base_url(raw: &str) -> Result<String> {
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
+const TOO_LARGE: &str = "response too large";
+
 async fn limited_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "response read failed")? {
         if chunk.len() > limit - bytes.len() {
-            return Err("response too large");
+            return Err(TOO_LARGE);
         }
         bytes.extend_from_slice(&chunk);
     }

@@ -269,8 +269,8 @@ Port indexing in these steps:
 2. **Done.** Storage: replace the rows of a file or directory, and remember an unfinished
    run so that the next one repairs it. Only one server receives webhooks, so
    Python and Rust never index at the same time and need no shared claims.
-3. Read from GitHub: branch head, file tree, single files and the archive, within
-   size limits.
+3. **Done.** Read from GitHub: branch head, file tree, single files and the archive,
+   within size limits. `compat/test_fetch.py` compares this with Python.
 4. Update the index after a push, one run per repository at a time, with the repository's status and skip reasons.
 5. Index a whole repository, with the dashboard's index, cancel and estimate
    actions, the prompt for new repositories and `/api/events`.

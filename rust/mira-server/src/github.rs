@@ -11,7 +11,7 @@ use tokio::sync::OnceCell;
 
 pub(crate) struct Github {
     base: String,
-    client: Client,
+    pub client: Client,
     credentials: Credentials,
     slug: OnceCell<String>,
 }
@@ -92,6 +92,10 @@ impl Github {
             credentials,
             slug: OnceCell::new(),
         })
+    }
+
+    pub fn repo_url(&self, repo: &str) -> Result<Url> {
+        Url::parse(&format!("{}/repos/{repo}", self.base)).map_err(|_| "invalid repository URL")
     }
 
     pub fn needs_installation(&self) -> bool {
@@ -463,27 +467,10 @@ impl Target<'_> {
 
     /// A text file at the reviewed commit.
     pub async fn file(&self, path: &str) -> Result<String> {
-        let mut url = Url::parse(&format!(
-            "{}/repos/{}/contents",
-            self.github.base, self.pr.repo
-        ))
-        .map_err(|_| "invalid file URL")?;
-        url.path_segments_mut()
-            .map_err(|_| "invalid file URL")?
-            .extend(path.split('/'));
-        url.query_pairs_mut().append_pair("ref", self.sha);
-        let response = self
-            .github
-            .client
-            .get(url)
-            .bearer_auth(self.token)
-            .header("Accept", "application/vnd.github.raw+json")
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|_| "file request failed")?;
-        String::from_utf8(limited_body(response, 4 * 1024 * 1024).await?)
-            .map_err(|_| "file is not text")
+        self.github
+            .file(&self.pr.repo, self.sha, path, 4 * 1024 * 1024, self.token)
+            .await?
+            .ok_or("file is missing, too large or not text")
     }
 
     /// Every comment on a line of the diff, by anyone.
