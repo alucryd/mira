@@ -352,6 +352,21 @@ impl Target<'_> {
             .map_err(|_| "invalid comment response")
     }
 
+    pub async fn set_description(&self, text: &str) -> Result<()> {
+        let status = self
+            .request(reqwest::Method::PATCH, &format!("pulls/{}", self.pr.number))
+            .json(&json!({"body":text}))
+            .send()
+            .await
+            .map_err(|_| "GitHub write unconfirmed")?
+            .status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err("GitHub write rejected")
+        }
+    }
+
     /// Update our comment with this marker, or add it. Never touch a comment
     /// by someone else, whatever it contains.
     pub async fn upsert(&self, marker: &str, text: &str) -> Result<()> {

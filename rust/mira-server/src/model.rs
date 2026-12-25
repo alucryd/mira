@@ -1,7 +1,7 @@
 //! OpenAI-compatible Chat Completions. No implicit network endpoint.
 use crate::{Result, base_url, limited_body};
 use mira_core::confidence::Score;
-use mira_core::review::{Message, Outcome, Pass, Plan, review_object};
+use mira_core::review::{ChangedFile, Message, Outcome, Pass, Plan, diagram, review_object};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -143,18 +143,50 @@ pub(crate) struct Description {
     pub score: Option<Score>,
     pub label: String,
     pub reason: String,
+    /// Checked, so that GitHub can show it.
+    pub diagram: Option<String>,
+    pub changes: Vec<ChangedFile>,
+}
+
+/// One line, to stay inside the surrounding markup.
+fn line(value: &Value) -> String {
+    let text = value.as_str().unwrap_or_default();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.chars().take(500).collect()
+}
+
+fn changes(groups: &Value) -> Vec<ChangedFile> {
+    let mut changes = vec![];
+    for group in groups.as_array().into_iter().flatten() {
+        let label = line(&group["label"]);
+        for file in group["files"].as_array().into_iter().flatten() {
+            let path = line(&file["path"]);
+            if path.is_empty() {
+                continue;
+            }
+            let kind = line(&file["change_type"]).to_uppercase();
+            changes.push(ChangedFile {
+                group: if label.is_empty() {
+                    "General".into()
+                } else {
+                    label.clone()
+                },
+                path,
+                kind: match &*kind {
+                    "ADDED" | "DELETED" | "RENAMED" => kind,
+                    _ => "MODIFIED".into(),
+                },
+                description: line(&file["description"]),
+            });
+        }
+    }
+    changes
 }
 
 impl Description {
     fn parse(content: &str) -> Self {
         let data = review_object(content).unwrap_or_default();
         let score = &data["confidence_score"];
-        // One line each, to stay inside their markup.
-        let text = |key: &str| {
-            let text = score[key].as_str().unwrap_or_default();
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            text.chars().take(500).collect()
-        };
         Self {
             summary: data["summary"]
                 .as_str()
@@ -162,8 +194,10 @@ impl Description {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.chars().take(2000).collect()),
             score: serde_json::from_value(score["score"].clone()).ok(),
-            label: text("label"),
-            reason: text("reason"),
+            label: line(&score["label"]),
+            reason: line(&score["reason"]),
+            diagram: data["sequence_diagram"].as_str().and_then(diagram),
+            changes: changes(&data["change_groups"]),
         }
     }
 }
@@ -533,7 +567,7 @@ impl Model {
         temperature: Option<f64>,
     ) -> std::result::Result<String, String> {
         if let Some(first) = messages.first_mut() {
-            const OUTPUT: &str = "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion.";
+            const OUTPUT: &str = "Return a JSON object with summary and a comments array. Each comment needs path, line, severity, category, title, body, confidence (0 to 1), existing_code and optional end_line and suggestion. Add a key_issues array, empty if nothing is critical. Each key issue needs issue, path and line.";
             // The first system message is fixed text, with nothing from the PR.
             for tool in [
                 "Use the `submit_review` tool to submit your findings. The tool schema defines the required structure.",

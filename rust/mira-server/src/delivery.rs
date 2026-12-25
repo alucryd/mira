@@ -118,6 +118,9 @@ pub(crate) fn severity(body: &str) -> Option<Severity> {
 pub(crate) struct Review<'a> {
     /// Findings left after dropping those already open on GitHub.
     pub kept: Vec<&'a Comment>,
+    /// Path, line and problem of what a person should look at first: the
+    /// model's choice, then whatever is still open from earlier.
+    pub key_issues: Vec<(String, u64, String)>,
     /// Threads from earlier reviews that nobody resolved.
     pub open: usize,
     pub verdict: Verdict,
@@ -151,6 +154,27 @@ impl<'a> Review<'a> {
                 })
             })
             .collect();
+        let mut key_issues: Vec<(String, u64, String)> = vec![];
+        let chosen = outcome.key_issues.iter();
+        let chosen = chosen
+            .filter(|k| comments.iter().any(|c| k.concerns(c)))
+            .map(|k| (k.path.clone(), k.line, k.issue.clone()));
+        let still = threads.iter().map(|t| {
+            let title = metadata(t).2;
+            let title = if title.is_empty() {
+                "see the open thread".into()
+            } else {
+                title
+            };
+            let issue = format!("Still open from an earlier review: {title}");
+            (t.path.clone(), t.line, issue)
+        });
+        for (path, line, issue) in chosen.chain(still) {
+            if !key_issues.iter().any(|k| k.0 == path && k.1 == line) {
+                let issue = issue.split_whitespace().collect::<Vec<_>>().join(" ");
+                key_issues.push((path, line, issue.chars().take(300).collect()));
+            }
+        }
         let findings = Findings {
             initial: if history_missing {
                 None
@@ -178,6 +202,7 @@ impl<'a> Review<'a> {
             }
         };
         Self {
+            key_issues,
             open: threads.len(),
             basis: findings.basis(),
             verdict,

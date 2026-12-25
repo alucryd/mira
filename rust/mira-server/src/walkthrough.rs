@@ -1,6 +1,7 @@
 //! The comment that describes the whole pull request. Each review updates it.
 use crate::{command::MARKER as REPLY, delivery::Review, model::Report};
 use mira_core::confidence::{Basis, Score, Severity};
+use serde::Deserialize;
 
 /// Python looks for the same marker, so either server continues the comment.
 pub(crate) const MARKER: &str = "<!-- mira-walkthrough -->";
@@ -125,6 +126,7 @@ pub(crate) fn render(
     report: &Report,
     review: &Review,
     minimum: Option<Score>,
+    diagram: bool,
     bot: &str,
 ) -> Option<String> {
     let summary = report.described.summary.as_ref()?;
@@ -159,6 +161,9 @@ pub(crate) fn render(
             list(&paths, 6)
         ));
     }
+    if diagram && let Some(diagram) = &report.described.diagram {
+        parts.push(format!("```mermaid\n{diagram}\n```"));
+    }
     if let Some(score) = review.verdict.score {
         let (label, reason) = reason(report, review.basis, bot);
         let dots: String = (1..=5)
@@ -169,8 +174,15 @@ pub(crate) fn render(
         } else {
             format!("- {reason}\n")
         };
+        let mut files = String::new();
+        if !review.key_issues.is_empty() {
+            files = "\n**Key files to review:**\n".into();
+            for (path, line, issue) in &review.key_issues {
+                files += &format!("- `{path}:{line}` — {issue}\n");
+            }
+        }
         parts.push(format!(
-            "<details>\n<summary><b>Confidence: {score}/5</b> &nbsp; {dots} &nbsp; {label}</summary>\n\n{reason}\n</details>"
+            "<details>\n<summary><b>Confidence: {score}/5</b> &nbsp; {dots} &nbsp; {label}</summary>\n\n{reason}{files}\n</details>"
         ));
     }
     let unverified = &outcome.unverified;
@@ -212,4 +224,47 @@ pub(crate) fn render(
     // With a personal token, Mira's comments look like they came from a user.
     parts.push(REPLY.into());
     Some(parts.join("\n\n"))
+}
+
+/// How `review.pr_summary` changes the pull request's description.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Mode {
+    #[default]
+    Disable,
+    /// Keep what the author wrote and add a marked block, or update it.
+    Append,
+    Replace,
+}
+
+const START: &str = "<!-- mira-pr-summary-start -->";
+const END: &str = "<!-- mira-pr-summary-end -->";
+
+/// The text before and after our block.
+fn around(body: &str) -> Option<(&str, &str)> {
+    let (before, rest) = body.split_once(START)?;
+    Some((before.trim_end(), rest.split_once(END)?.1.trim()))
+}
+
+/// What the author wrote. Our own notes must not shape the next review.
+pub(crate) fn authored(body: &str) -> String {
+    match around(body) {
+        Some((before, after)) => format!("{before}\n\n{after}").trim().into(),
+        None => body.into(),
+    }
+}
+
+/// The new description with these release notes.
+pub(crate) fn describe(body: &str, notes: &str, mode: Mode) -> String {
+    let notes = notes.replace(START, "").replace(END, "");
+    let block = format!("{START}\n## Summary by Mira\n\n{}\n{END}", notes.trim());
+    if mode == Mode::Replace {
+        return block;
+    }
+    let (before, after) = around(body).unwrap_or((body.trim_end(), ""));
+    [before, &block, after]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }

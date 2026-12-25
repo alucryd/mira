@@ -9,11 +9,12 @@ use crate::{
     resolve,
     settings::Settings,
     store::Record,
-    vulnerabilities, walkthrough,
+    vulnerabilities,
+    walkthrough::{self, Mode},
     webhook::Trigger,
 };
 use mira_core::{
-    review::{Plan, cap, summarize, without_thoughts},
+    review::{Plan, cap, release_notes, summarize, without_thoughts},
     scheduler::{Action, Event, PullRequest, RunId, Scheduler},
 };
 use serde_json::{Value, json};
@@ -412,7 +413,8 @@ async fn analyze(
         }
     }
     cfg.title = state.title.clone();
-    cfg.description = state.body.clone().unwrap_or_default();
+    let description = walkthrough::authored(state.body.as_deref().unwrap_or_default());
+    cfg.description = description.clone();
     cfg.only_paths = only;
     cfg.bot_name = shared.bot.clone();
     let mut plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
@@ -472,7 +474,7 @@ async fn analyze(
         let messages = summarize(
             &review.kept,
             &state.title,
-            state.body.as_deref().unwrap_or_default(),
+            &description,
             settings.config.instructions(),
         );
         let usage = &report.usage;
@@ -488,6 +490,29 @@ async fn analyze(
                 }
             }
             Err(reason) => errors.push(json!({"stage":"summary","reason":reason})),
+        }
+    }
+    let mut notes = String::new();
+    // `review-rest` describes only the remaining files.
+    if settings.pr_summary != Mode::Disable
+        && shared.publish
+        && !rest
+        && let Some(summary) = &report.described.summary
+    {
+        let messages = release_notes(
+            summary,
+            &report.described.changes,
+            &state.title,
+            &description,
+            settings.config.instructions(),
+        );
+        match settings
+            .model
+            .complete(messages, &report.usage, Some(0.0), false)
+            .await
+        {
+            Ok(reply) => notes = cap(without_thoughts(&reply).unwrap_or_default()),
+            Err(reason) => errors.push(json!({"stage":"pr_summary","reason":reason})),
         }
     }
     let latest = github.state(pr, target.token).await?;
@@ -506,7 +531,13 @@ async fn analyze(
     let mut described = None;
     if shared.publish
         && !interrupted
-        && let Some(text) = walkthrough::render(&report, &review, settings.minimum, &shared.bot)
+        && let Some(text) = walkthrough::render(
+            &report,
+            &review,
+            settings.minimum,
+            settings.config.review.walkthrough_sequence_diagram,
+            &shared.bot,
+        )
     {
         let posted = target.upsert(walkthrough::MARKER, &text).await;
         if let Err(reason) = posted {
@@ -516,6 +547,24 @@ async fn analyze(
             );
         }
         described = Some(posted.is_ok());
+    }
+    if !interrupted && !notes.is_empty() {
+        // Read it again, as the author can edit it during the review.
+        let written = match github.state(pr, target.token).await {
+            Ok(now) if now.head.sha == target.sha => {
+                let body = now.body.unwrap_or_default();
+                let text = walkthrough::describe(&body, &notes, settings.pr_summary);
+                target.set_description(&text).await
+            }
+            Ok(_) => Ok(()), // The review of the new commit will do it.
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = written {
+            eprintln!(
+                "Mira summary not added to {}#{}: {reason}",
+                pr.repo, pr.number
+            );
+        }
     }
     // A read-only trial must not change the progress Python relies on.
     let record = (shared.store.is_some()

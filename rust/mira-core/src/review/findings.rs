@@ -246,11 +246,32 @@ pub fn review_object(text: &str) -> Option<serde_json::Value> {
     Some(value)
 }
 
-pub(super) fn parse(text: &str, files: &[File], pass: Pass) -> Option<(Vec<Comment>, String)> {
+/// A finding the model considers most critical.
+#[derive(Clone, Deserialize)]
+pub struct KeyIssue {
+    pub issue: String,
+    pub path: String,
+    pub line: u64,
+}
+
+impl KeyIssue {
+    /// Whether a finding is still there for it. The model sometimes gives the
+    /// line of the function instead.
+    pub fn concerns(&self, c: &Comment) -> bool {
+        let lines = c.line.saturating_sub(3)..=c.end_line.unwrap_or(c.line) + 3;
+        c.path == self.path && lines.contains(&self.line)
+    }
+}
+
+type Parsed = (Vec<Comment>, Vec<KeyIssue>, String);
+
+pub(super) fn parse(text: &str, files: &[File], pass: Pass) -> Option<Parsed> {
     #[derive(Deserialize)]
     struct Response {
         #[serde(default)]
         comments: Vec<Draft>,
+        #[serde(default)]
+        key_issues: serde_json::Value,
         #[serde(default)]
         summary: String,
     }
@@ -267,6 +288,14 @@ pub(super) fn parse(text: &str, files: &[File], pass: Pass) -> Option<(Vec<Comme
             .comments
             .into_iter()
             .filter_map(|draft| draft.locate(files, pass))
+            .collect(),
+        // These are optional, so a malformed one must not fail the review.
+        result
+            .key_issues
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|issue| KeyIssue::deserialize(issue).ok())
             .collect(),
         result.summary,
     ))

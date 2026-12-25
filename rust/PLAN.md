@@ -191,8 +191,10 @@ one at a time.
   use Python's prompt and layout. Intentional differences: the summary covers
   only findings about to be posted, the comment appears when the review is done,
   and only Mira's own comment is updated. Python goes by the marker alone.
-- Add what the walkthrough still lacks: the diagram, key files, and `pr_summary`
-  for the description.
+- Done. The walkthrough has the diagram, key files, and `pr_summary` for the
+  description. Intentional differences: sequence diagrams are dropped, since the
+  prompt forbids them, link labels are quoted because brackets break Mermaid, and
+  Mira's own block is not part of the description the model reads.
   Related pull requests and dependent repositories need the index (milestone 6).
 - Done. A push cancels every additional model call before it is answered, as
   [tested](compat/test_server.py) for each kind.

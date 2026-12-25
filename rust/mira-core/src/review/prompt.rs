@@ -203,6 +203,18 @@ fn assemble(rendered: &str, files: &[File], config: &Config) -> Vec<Message> {
     messages
 }
 
+fn about(title: &str, description: &str) -> String {
+    let mut about = String::new();
+    if !title.is_empty() {
+        about += &format!("PR title: {title}\n");
+    }
+    if !description.is_empty() {
+        let start: String = description.chars().take(400).collect();
+        about += &format!("PR description: {start}\n");
+    }
+    about
+}
+
 /// Ask for a summary of these findings only. The review's own summary can
 /// mention some that were dropped. The text matches Python's `passes.py`.
 pub fn summarize(
@@ -221,14 +233,7 @@ pub fn summarize(
             )
         })
         .collect();
-    let mut about = String::new();
-    if !title.is_empty() {
-        about += &format!("PR title: {title}\n");
-    }
-    if !description.is_empty() {
-        let start: String = description.chars().take(400).collect();
-        about += &format!("PR description: {start}\n");
-    }
+    let about = about(title, description);
     let content = format!(
         "Write a 2-3 sentence summary of a PR review. The summary will \
          appear at the top of the review on GitHub. It must describe \
@@ -239,6 +244,49 @@ pub fn summarize(
          helps.\n\n{about}\n## Filed issues\n\n{}\n\n\
          Return just the summary text — no preamble, no quotes.",
         filed.join("\n")
+    );
+    let mut messages = vec![Message {
+        role: "user",
+        content: redact(&content),
+    }];
+    instruct(&mut messages, instructions);
+    messages
+}
+
+/// One changed file, as the walkthrough describes it.
+pub struct ChangedFile {
+    pub group: String,
+    pub path: String,
+    pub kind: String,
+    pub description: String,
+}
+
+/// Ask for release notes based on the walkthrough. The text matches Python's
+/// `passes.py`.
+pub fn release_notes(
+    summary: &str,
+    changes: &[ChangedFile],
+    title: &str,
+    description: &str,
+    instructions: &str,
+) -> Vec<Message> {
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|c| format!("- [{}] {} ({}): {}", c.group, c.path, c.kind, c.description))
+        .collect();
+    let content = format!(
+        "Write release notes for this pull request, grouped by change type. \
+         Use ONLY the changes described below — do NOT invent, speculate, or mention \
+         anything not listed. Group bullets under bold headings chosen from: \
+         **New Features**, **Bug Fixes**, **Refactor**, **Performance**, **Tests**, \
+         **Documentation**, **Chores** — use only the headings that apply, omit empty \
+         groups. 1-4 concise bullets per group; each bullet is a single sentence \
+         describing one user-facing or code-level change (not a per-file list). Plain \
+         markdown bullets only, no HTML, no code fences.\n\n\
+         {}Walkthrough summary: {summary}\n\n## Changes\n\n{}\n\n\
+         Return just the grouped bullets — no preamble, no quotes.",
+        about(title, description),
+        changes.join("\n")
     );
     let mut messages = vec![Message {
         role: "user",
@@ -275,19 +323,27 @@ pub(super) fn walkthrough<'a>(
         .unwrap()
         .render(context!(
             files_metadata=>metadata, pr_title=>config.title,pr_description=>config.description,
-            include_sequence_diagram=>false,
+            include_sequence_diagram=>config.review.walkthrough_sequence_diagram,
         ))
         .map_err(|_| "could not render walkthrough prompt")?;
     // The local client uses JSON mode rather than tool calls.
     const OUTPUT: &str = concat!(
         "Return a JSON object with summary, change_groups, effort and confidence_score. ",
+        "change_groups is an array of objects with a label and a files array. Each file needs path, ",
+        "change_type (added, modified, deleted or renamed) and description. ",
         "confidence_score must be an object with an integer score from 1 through 5, label and reason."
     );
+    const DIAGRAM: &str = " Add sequence_diagram, a string with the diagram, or null.";
+    let output = if config.review.walkthrough_sequence_diagram {
+        format!("{OUTPUT}{DIAGRAM}")
+    } else {
+        OUTPUT.into()
+    };
     let tool_line = rendered
         .lines()
         .find(|line| line.starts_with("Use the `submit_walkthrough` tool"))
         .ok_or("missing walkthrough output instruction")?;
-    let content = rendered.replacen(tool_line, OUTPUT, 1);
+    let content = rendered.replacen(tool_line, &output, 1);
     let mut messages = vec![
         Message {
             role: "system",

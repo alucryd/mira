@@ -119,6 +119,16 @@ merge score with its reason, and any files that failed or were skipped.
   could not confirm. They keep the score below 5 if nothing else is found.
 - If the reply has no description, Mira asks up to twice more. With a minimum
   score, it does the same for a missing score.
+- A small diagram shows how the changed files relate, unless
+  `review.walkthrough_sequence_diagram` is `false`. Mira only posts flowcharts it
+  can rewrite in a form GitHub displays, and drops anything else.
+- **Key files to review** lists the model's most critical findings, if they were
+  kept, and threads still open from earlier reviews. Unlike Python, Rust does not
+  repeat them in the review's own summary.
+- `review.pr_summary` adds release notes to the pull request's description, with
+  one more model request. It is `disable` by default. `append` keeps the author's
+  text and updates Mira's own block. `replace` **overwrites the whole description**.
+  `review-rest` leaves the description alone.
 - `walkthrough_published` is `false` if GitHub did not accept the comment. The
   reason is on stderr and the check is unaffected.
 - Unlike Python, the comment only appears once the review is done. Until then the

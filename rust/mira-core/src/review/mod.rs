@@ -1,6 +1,7 @@
 //! Transport-independent first review pass. The caller supplies a model
 //! transport and owns the future for the entire review.
 mod critique;
+mod diagram;
 mod diff;
 mod findings;
 pub mod learn;
@@ -14,11 +15,12 @@ pub mod verify;
 
 use crate::confidence::Severity;
 pub use critique::Critic;
-pub use findings::{Comment, review_object, without_thoughts};
+pub use diagram::diagram;
+pub use findings::{Comment, KeyIssue, review_object, without_thoughts};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use operator::instruct;
 pub use packages::Package;
-pub use prompt::summarize;
+pub use prompt::{ChangedFile, release_notes, summarize};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -98,6 +100,8 @@ pub struct Review {
     pub osv_scan: bool,
     /// List plausible findings the self-check held back in the walkthrough.
     pub show_unverified_findings: bool,
+    /// Ask for a diagram of the changed files in the walkthrough.
+    pub walkthrough_sequence_diagram: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -116,6 +120,7 @@ impl Default for Review {
             dependency_overlap: true,
             osv_scan: true,
             show_unverified_findings: false,
+            walkthrough_sequence_diagram: true,
             custom_instructions: None,
         }
     }
@@ -229,6 +234,9 @@ pub struct Outcome {
     pub comments: Vec<Comment>,
     /// Findings the self-check could not confirm. Never posted as comments.
     pub unverified: Vec<Comment>,
+    /// What the model wants a person to look at. It may point at a dropped
+    /// finding.
+    pub key_issues: Vec<KeyIssue>,
     pub summary: String,
     pub skip_reason: Option<&'static str>,
     /// Every reviewable file in the diff, including those left out.
@@ -437,6 +445,7 @@ impl Plan {
             return Err("reply count does not match review chunks");
         }
         let mut comments = vec![];
+        let mut key_issues = vec![];
         let mut failed_paths = vec![];
         let mut summaries = vec![];
         let mut failed_chunks = 0;
@@ -444,8 +453,9 @@ impl Plan {
         let mut failed_dependency = false;
         for ((pass, files), reply) in self.batches().zip(replies) {
             match (pass, reply.and_then(|s| findings::parse(&s, files, pass))) {
-                (_, Some((drafts, summary))) => {
+                (_, Some((drafts, issues, summary))) => {
                     comments.extend(drafts);
+                    key_issues.extend(issues);
                     if pass == Pass::Review && !summary.is_empty() {
                         summaries.push(summary);
                     }
@@ -500,6 +510,7 @@ impl Plan {
         Ok(Outcome {
             comments,
             unverified: vec![],
+            key_issues,
             summary: cap(&summary),
             skip_reason: self.skip_reason,
             total_paths: self.all,

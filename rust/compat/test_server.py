@@ -24,8 +24,13 @@ from jinja2 import Environment, PackageLoader
 
 from mira.analysis.severity import classify_severity
 from mira.core.diff_parser import parse_diff
-from mira.core.engine import _clamp_confidence_to_findings
-from mira.core.passes import regenerate_summary, self_critique
+from mira.core.engine import (
+    _clamp_confidence_to_findings,
+    _drop_orphan_key_issues,
+    _with_open_thread_issues,
+    compose_pr_description,
+)
+from mira.core.passes import generate_pr_summary, regenerate_summary, self_critique
 from mira.core.threads import _extract_sections
 from mira.llm.prompts.review import (
     build_conversation_prompt,
@@ -34,11 +39,17 @@ from mira.llm.prompts.review import (
 )
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
 from mira.models import (
+    PR_SUMMARY_END,
+    PR_SUMMARY_START,
+    BotThreadRecord,
     ChunkFailure,
+    FileChangeType,
+    KeyIssue,
     ReviewComment,
     Severity,
     UnresolvedThread,
     WalkthroughConfidenceScore,
+    WalkthroughFileEntry,
     WalkthroughResult,
     build_review_stats,
 )
@@ -120,7 +131,7 @@ class Services(BaseHTTPRequestHandler):
                 "title": "Test PR",
                 "html_url": f"https://github.com{self.path.removeprefix('/repos')}",
                 "user": {"login": "author", "avatar_url": "https://example.com/a.png"},
-                "body": "Synthetic description",
+                "body": sim.description,
                 "labels": [{"name": name} for name in sim.labels],
             },
         )
@@ -145,6 +156,9 @@ class Services(BaseHTTPRequestHandler):
             return self.send(next(sim.delivery_codes, 200), {"id": 200})
         if "/labels" in self.path:
             return self.send(sim.label_status, {})
+        if self.command == "PATCH" and self.path.startswith("/repos/demo/repo/pulls/"):
+            sim.description = body["body"]
+            return self.send(200, {})
         sim.unexpected.append(self.path)
         return self.send(400, {})
 
@@ -227,6 +241,7 @@ class Simulation:
         self.unresolvable = set()
         self.threads = []
         self.review_comments = []
+        self.description = "Synthetic description"
         self.comments = []
         self.comments_status = 200
         self.history = {
@@ -1799,6 +1814,120 @@ def test_walkthrough_comment_like_python(serve, severity):
         assert lines(body["body"]) == lines(expected)
 
 
+@pytest.mark.parametrize("shown", [True, False])
+def test_diagram_and_key_files_like_python(serve, shown):
+    diagram = 'graph LR\\n  cart["src/"cart.rs""]-->total'
+    issues = [
+        {"issue": "Totals\nare wrong", "path": "src/cart.rs", "line": 7},
+        {"issue": "Nothing was filed here", "path": "src/cart.rs", "line": 90},
+    ]
+    thread = "**Bug**  \n⚠️ Warning\n\n**Old problem**\n\nText"
+    with serve(publish=True, review={"walkthrough_sequence_diagram": shown}) as sim:
+        for line, outdated in [(3, False), (4, True)]:
+            node = {"author": {"login": "mira[bot]"}, "body": thread, "line": line, "path": "b.rs"}
+            sim.threads.append(
+                {"isResolved": False, "isOutdated": outdated, "comments": {"nodes": [node]}}
+            )
+        sim.webhook(1)
+        found = json.loads(REPLY)
+        # A malformed entry must not cost the review.
+        found["key_issues"] = [*issues, {"issue": "No place"}, "text"]
+        sim.call().reply(json.dumps(found))
+        call = sim.call()
+        assert ("graph LR" in str(call.body["messages"])) == shown
+        assert ("sequence_diagram" in str(call.body["messages"])) == shown
+        score = {"score": 4, "label": "Safe", "reason": "Small."}
+        reply = {"summary": "Updates.", "confidence_score": score, "sequence_diagram": diagram}
+        call.reply(json.dumps(reply))
+        assert sim.result()["result"]["walkthrough_published"]
+        text = next(w[1]["body"] for w in sim.writes if w[0].endswith("/issues/1/comments"))
+
+        first = found["comments"][0]
+        severity = Severity.from_str(first["severity"])
+        comment = ReviewComment("src/cart.rs", first["line"], None, severity, "bug", "t", "b", 0.9)
+        threads = [
+            BotThreadRecord("x", "b.rs", line, thread, False, is_outdated=outdated)
+            for line, outdated in [(3, False), (4, True)]
+        ]
+        keys = [KeyIssue(" ".join(i["issue"].split()), i["path"], i["line"]) for i in issues]
+        keys = _with_open_thread_issues(_drop_orphan_key_issues(keys, [comment]), threads)
+        assert len(keys) == 2
+        python = WalkthroughResult(
+            summary="Updates.",
+            confidence_score=WalkthroughConfidenceScore(4, "Safe", "Small."),
+            sequence_diagram=diagram if shown else None,
+        ).to_markdown(key_issues=keys)
+
+        def part(markdown, start, end):
+            _, found, rest = markdown.partition(start)
+            return lines(rest.partition(end)[0]) if found else None
+
+        assert part(text, "```mermaid", "```") == part(python, "```mermaid", "```")
+        assert part(text, "**Key files", "</details>") == part(python, "**Key files", "</details>")
+        assert ("```mermaid" in text) == shown
+
+
+@pytest.mark.parametrize("mode", ["append", "replace"])
+def test_release_notes_in_the_description_like_python(serve, mode):
+    files = [
+        {"path": "src/cart.rs", "change_type": "added", "description": "Computes totals."},
+        {"path": "b.rs", "change_type": "odd"},
+        {"description": "No path."},
+    ]
+    groups = [{"label": "Cart", "files": files}, "text"]
+
+    def block(notes):
+        return f"{PR_SUMMARY_START}\n## Summary by Mira\n\n{notes}\n{PR_SUMMARY_END}"
+
+    old = f"Mine.\n\n{block('- Old notes')}\n\nAfter."
+    review = {"pr_summary": mode, "custom_instructions": "Be brief."}
+    with serve(publish=True, review=review) as sim:
+        sim.description = old
+        sim.webhook(1)
+        first = sim.call()
+        # Mira's own notes must not shape the next review.
+        assert "Mine." in str(first.body) and "Old notes" not in str(first.body)
+        first.reply('{"comments":[]}')
+        score = {"score": 5}
+        described = {"summary": "Updates.", "confidence_score": score, "change_groups": groups}
+        sim.call().reply(json.dumps(described))
+        call = sim.call()
+
+        prompts = []
+
+        class Python:
+            async def complete(self, messages, **_):
+                prompts.append(messages)
+                return ""
+
+        entries = [
+            WalkthroughFileEntry("src/cart.rs", FileChangeType.ADDED, "Computes totals.", "Cart"),
+            WalkthroughFileEntry("b.rs", FileChangeType.MODIFIED, "", "Cart"),
+        ]
+        python = WalkthroughResult(summary="Updates.", file_changes=entries)
+        llm = Python()
+        title, author = "Test PR", "Mine.\n\nAfter."
+        asyncio.run(generate_pr_summary(llm, python, title, author, llm, "Be brief."))
+        assert call.body["messages"] == prompts[0]
+
+        # The author edits the description while the review runs.
+        sim.description = old = old.replace("Mine.", "Edited.")
+        call.reply("**New Features**\n- Totals")
+        assert sim.result()["result"]["status"] == "completed"
+        expected = compose_pr_description(old, block("**New Features**\n- Totals"), mode)
+        assert sim.description == expected
+        assert ("Edited." in expected) == (mode == "append")
+
+        # A failed request changes nothing.
+        sim.webhook(2)
+        sim.call().reply('{"comments":[]}')
+        sim.call().reply(json.dumps(described))
+        sim.call().reply("private-canary", 400)
+        result = sim.result()["result"]
+        assert result["model_errors"] == [{"stage": "pr_summary", "reason": "model HTTP 400"}]
+        assert sim.description == expected
+
+
 def test_partial_review_is_explained_like_python(serve):
     review = {"max_concurrent_chunks": 1, "include_summary": True}
     llm = {"max_context_tokens": 2027, "max_retries": 1}
@@ -1908,13 +2037,14 @@ def test_unconfirmed_findings_are_listed_like_python(serve, show):
         assert lines(sim.writes[-2][1]["body"]) == lines(expected)
 
 
-@pytest.mark.parametrize("stage", ["dependency", "check", "walkthrough", "summary"])
+@pytest.mark.parametrize("stage", ["dependency", "check", "walkthrough", "summary", "pr_summary"])
 def test_push_interrupts_every_extra_request(serve, stage):
     review = {
         "max_concurrent_chunks": 1,
         "dependency_overlap": stage == "dependency",
         "self_critique": stage == "check",
         "include_summary": stage == "summary",
+        "pr_summary": "append" if stage == "pr_summary" else "disable",
     }
     with serve(publish=True, review=review) as sim:
         if stage == "dependency":
@@ -1922,7 +2052,7 @@ def test_push_interrupts_every_extra_request(serve, stage):
             sim.files["Cargo.toml"] = '[dependencies]\nchrono = "0.4"\njiff = "0.2"\n'
         sim.webhook(1)
         sim.call().reply('{"comments":[]}' if stage == "dependency" else REPLY)
-        if stage == "summary":
+        if stage in ("summary", "pr_summary"):
             walkthrough(sim)
         extra = sim.call()
         sim.sha = "b" * 40

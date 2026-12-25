@@ -1,6 +1,6 @@
 //! Settings an admin can change while the server runs. The dashboard's values
 //! replace the deployment YAML's, as in Python.
-use crate::{Result, model::Model, webhook::Policy};
+use crate::{Result, model::Model, walkthrough::Mode, webhook::Policy};
 use mira_core::{
     confidence::Score,
     review::{Config, Plan},
@@ -26,6 +26,7 @@ struct Review {
     review_on_synchronize: Option<bool>,
     min_merge_confidence: u8,
     walkthrough: Option<bool>,
+    pr_summary: Mode,
     auto_resolve_conversations: Option<bool>,
 }
 
@@ -39,6 +40,7 @@ pub(crate) struct Settings {
     pub on_sync: bool,
     pub minimum: Option<Score>,
     pub walkthrough: bool,
+    pub pr_summary: Mode,
     pub auto_resolve: bool,
 }
 
@@ -77,6 +79,7 @@ impl Settings {
             on_sync: review.review_on_synchronize.unwrap_or(true),
             minimum,
             walkthrough: review.walkthrough.unwrap_or(publish || minimum.is_some()),
+            pr_summary: review.pr_summary,
             auto_resolve: review.auto_resolve_conversations.unwrap_or(true),
         })
     }
