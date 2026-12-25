@@ -157,8 +157,9 @@ one at a time.
   line, old comments are cut to the context, and a merge whose threads cannot be
   read is not half recorded. It uses the review model, not `indexing_model`, and
   the undocumented `MIRA_FEEDBACK_*` and `MIRA_HUMAN_SYNTH_*` variables are ignored.
-- Record merge contributions, pull request lifecycle and human review events for
-  the dashboard's statistics. Only Python does this today.
+- Done. [Statistics](README.md#record-statistics) cover contributions, the pull
+  request lifecycle and human reviews, in the same rows as Python. The backfill
+  of older activity is part of milestone 6.
 - Done. [Dashboard settings](README.md#change-settings-in-the-dashboard) replace
   the YAML's at runtime, including the review model and each repository's branch
   policy. Intentional difference: a failed read keeps the last usable settings

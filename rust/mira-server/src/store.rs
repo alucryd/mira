@@ -59,6 +59,19 @@ pub(crate) struct Event {
     pub actor: String,
 }
 
+/// Something a person did, counted once per key.
+pub(crate) struct Contribution<'a> {
+    pub kind: &'static str,
+    pub key: String,
+    pub at: f64,
+    pub number: u64,
+    pub title: &'a str,
+    /// Added lines, removed lines and changed files.
+    pub size: [u64; 3],
+    pub merged: bool,
+    pub bot: bool,
+}
+
 /// Everything to persist about one finished review.
 pub(crate) struct Record {
     pub title: String,
@@ -144,6 +157,11 @@ impl Store {
             "SELECT owner, repo, pr_number, comment_category, signal, actor, pr_author FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
+            "SELECT id, provider, external_login, external_id, avatar_url, is_bot FROM contributors LIMIT 0",
+            "SELECT contributor_id, owner, repo, kind, external_key, event_at, event_day FROM contributions LIMIT 0",
+            "SELECT contributor_id, day, commits, prs_opened, prs_merged, reviews, total FROM contribution_days LIMIT 0",
+            "SELECT owner, repo, number, state, draft, first_review_at, merged_at, closed_at FROM pull_requests LIMIT 0",
+            "SELECT owner, repo, pr_number, reviewer, requested_at, responded_at, state, bare_approval FROM pr_reviewers LIMIT 0",
             "SELECT owner, repo, review_id, severity, github_comment_id FROM review_comments LIMIT 0",
             "SELECT platform, owner, repo, pr_number, total_paths, reviewed_paths, skipped_paths, chunk_index, last_reviewed_sha FROM pr_review_progress LIMIT 0",
         ] {
@@ -310,6 +328,240 @@ impl Store {
         .await
         .map(|_| ())
         .map_err(failed)
+    }
+
+    /// Where a pull request stands, from any GitHub event about it.
+    pub async fn lifecycle(
+        &self,
+        pr: &PullRequest,
+        details: &Value,
+        moment: impl Fn(&Value) -> Option<f64>,
+        now: f64,
+    ) -> Result<()> {
+        let (owner, repo, number) = coordinates(pr)?;
+        let string = |value: &Value| text(value.as_str().unwrap_or_default());
+        let state = if details["merged"] == true {
+            "merged"
+        } else if details["state"] == "closed" {
+            "closed"
+        } else {
+            "open"
+        };
+        sqlx::query(
+            "INSERT INTO pull_requests (owner, repo, number, author, title, url, state, draft, \
+             created_at, updated_at, merged_at, closed_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+             ON CONFLICT (owner, repo, number) DO UPDATE SET \
+             author=COALESCE(NULLIF(excluded.author,''), pull_requests.author), \
+             title=COALESCE(NULLIF(excluded.title,''), pull_requests.title), \
+             url=COALESCE(NULLIF(excluded.url,''), pull_requests.url), \
+             state=excluded.state, draft=excluded.draft, updated_at=excluded.updated_at, \
+             created_at=COALESCE(NULLIF(pull_requests.created_at,0), excluded.created_at), \
+             merged_at=COALESCE(NULLIF(excluded.merged_at,0), pull_requests.merged_at), \
+             closed_at=COALESCE(NULLIF(excluded.closed_at,0), pull_requests.closed_at)",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(string(&details["user"]["login"]))
+        .bind(string(&details["title"]))
+        .bind(string(&details["html_url"]))
+        .bind(state)
+        .bind(i32::from(details["draft"] == true))
+        .bind(moment(&details["created_at"]).unwrap_or(now))
+        .bind(moment(&details["updated_at"]).unwrap_or(now))
+        .bind(moment(&details["merged_at"]).unwrap_or_default())
+        .bind(moment(&details["closed_at"]).unwrap_or_default())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
+    /// Someone was asked for a review. The first time counts.
+    pub async fn requested(&self, pr: &PullRequest, reviewer: &str, at: f64) -> Result<()> {
+        let (owner, repo, number) = coordinates(pr)?;
+        sqlx::query(
+            "INSERT INTO pr_reviewers (owner, repo, pr_number, reviewer, requested_at) \
+             VALUES ($1,$2,$3,$4,$5) \
+             ON CONFLICT (owner, repo, pr_number, reviewer) DO UPDATE SET requested_at= \
+             LEAST(COALESCE(NULLIF(pr_reviewers.requested_at,0), excluded.requested_at), excluded.requested_at)",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(reviewer)
+        .bind(at)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
+    /// Forget a request nobody answered.
+    pub async fn unrequested(&self, pr: &PullRequest, reviewer: &str) -> Result<()> {
+        let (owner, repo, number) = coordinates(pr)?;
+        sqlx::query(
+            "DELETE FROM pr_reviewers WHERE owner=$1 AND repo=$2 AND pr_number=$3 \
+             AND reviewer=$4 AND responded_at=0",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(reviewer)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
+    /// A person's review: the first answer and the latest state.
+    pub async fn reviewed(
+        &self,
+        pr: &PullRequest,
+        reviewer: &str,
+        at: f64,
+        state: &str,
+        bare: bool,
+    ) -> Result<()> {
+        let (owner, repo, number) = coordinates(pr)?;
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        sqlx::query(
+            "INSERT INTO pr_reviewers (owner, repo, pr_number, reviewer, responded_at, state, \
+             bare_approval) VALUES ($1,$2,$3,$4,$5,$6,$7) \
+             ON CONFLICT (owner, repo, pr_number, reviewer) DO UPDATE SET responded_at= \
+             LEAST(COALESCE(NULLIF(pr_reviewers.responded_at,0), excluded.responded_at), excluded.responded_at), \
+             state=COALESCE(NULLIF(excluded.state,''), pr_reviewers.state), \
+             bare_approval=excluded.bare_approval",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(reviewer)
+        .bind(at)
+        .bind(state)
+        .bind(i32::from(bare))
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        sqlx::query(
+            "UPDATE pull_requests SET first_review_at=$4 WHERE owner=$1 AND repo=$2 \
+             AND number=$3 AND (first_review_at=0 OR first_review_at>$4)",
+        )
+        .bind(owner)
+        .bind(repo)
+        .bind(number)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)
+    }
+
+    /// Count something once, for the person and for the day it happened.
+    pub async fn contribution(
+        &self,
+        repo: &str,
+        user: &Value,
+        done: &Contribution<'_>,
+    ) -> Result<()> {
+        let login = user["login"].as_str().unwrap_or_default();
+        if login.is_empty() {
+            return Ok(());
+        }
+        let (owner, repo) = repo.split_once('/').ok_or("invalid repository")?;
+        #[allow(clippy::cast_possible_truncation)]
+        let day = time::OffsetDateTime::from_unix_timestamp(done.at as i64)
+            .map_err(|_| "invalid date")?
+            .date()
+            .to_string();
+        let now = now()?;
+        let [additions, deletions, files] = done.size.map(int);
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // Some events lack the ID and avatar. Keep the ones we have.
+        let person: i32 = sqlx::query_scalar(
+            "INSERT INTO contributors (provider, external_login, external_id, avatar_url, is_bot, \
+             created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$6) \
+             ON CONFLICT (provider, external_login) DO UPDATE SET \
+             external_id=COALESCE(NULLIF(excluded.external_id,0), contributors.external_id), \
+             avatar_url=COALESCE(NULLIF(excluded.avatar_url,''), contributors.avatar_url), \
+             is_bot=excluded.is_bot, updated_at=excluded.updated_at RETURNING id",
+        )
+        .bind(PLATFORM)
+        .bind(login)
+        .bind(user["id"].as_i64().unwrap_or_default())
+        .bind(user["avatar_url"].as_str().unwrap_or_default())
+        .bind(done.bot)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let new = sqlx::query(
+            "INSERT INTO contributions (contributor_id, owner, repo, kind, external_key, \
+             pr_number, title, additions, deletions, changed_files, merged, event_at, event_day, \
+             created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) \
+             ON CONFLICT (owner, repo, kind, external_key) DO NOTHING",
+        )
+        .bind(person)
+        .bind(owner)
+        .bind(repo)
+        .bind(done.kind)
+        .bind(&done.key)
+        .bind(int(done.number))
+        .bind(text(done.title))
+        .bind(additions)
+        .bind(deletions)
+        .bind(files)
+        .bind(done.merged)
+        .bind(done.at)
+        .bind(&day)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?
+        .rows_affected()
+            == 1;
+        if new {
+            let of = |kind| i32::from(done.kind == kind);
+            sqlx::query(
+                "INSERT INTO contribution_days (contributor_id, day, commits, prs_opened, \
+                 prs_merged, reviews, total) VALUES ($1,$2,$3,$4,$5,$6,1) \
+                 ON CONFLICT (contributor_id, day) DO UPDATE SET \
+                 commits=contribution_days.commits+excluded.commits, \
+                 prs_opened=contribution_days.prs_opened+excluded.prs_opened, \
+                 prs_merged=contribution_days.prs_merged+excluded.prs_merged, \
+                 reviews=contribution_days.reviews+excluded.reviews, \
+                 total=contribution_days.total+1",
+            )
+            .bind(person)
+            .bind(&day)
+            .bind(of("commit"))
+            .bind(of("pr_opened"))
+            .bind(of("pr_merged"))
+            .bind(of("review"))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        } else {
+            // A push can change the title and size.
+            sqlx::query(
+                "UPDATE contributions SET title=$5, additions=$6, deletions=$7, changed_files=$8, \
+                 merged=$9 WHERE owner=$1 AND repo=$2 AND kind=$3 AND external_key=$4",
+            )
+            .bind(owner)
+            .bind(repo)
+            .bind(done.kind)
+            .bind(&done.key)
+            .bind(text(done.title))
+            .bind(additions)
+            .bind(deletions)
+            .bind(files)
+            .bind(done.merged)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
+        tx.commit().await.map_err(failed)
     }
 
     /// Record a merge once, then update the counted rules. Returns whether it

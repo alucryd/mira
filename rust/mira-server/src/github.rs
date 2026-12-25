@@ -576,6 +576,7 @@ pub(crate) struct ReviewComment {
     pub path: String,
     pub line: Option<u64>,
     pub original_line: Option<u64>,
+    pub pull_request_review_id: Option<u64>,
     pub user: Option<Actor>,
 }
 

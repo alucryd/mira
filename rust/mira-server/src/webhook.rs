@@ -3,6 +3,7 @@ use crate::{
     command::{Actor, Inline, PAUSE_LABEL, Verb, ignores, parse, parse_inline},
     dispatch::Command,
     github::{Branch, Head, Label, valid_name, valid_sha},
+    stats,
     store::Merge,
 };
 use axum::{
@@ -84,7 +85,7 @@ impl Policy {
         Ok(())
     }
 
-    fn accepts_sender(&self, sender: &str) -> bool {
+    pub fn accepts_sender(&self, sender: &str) -> bool {
         let user = sender.strip_suffix("[bot]").unwrap_or(sender);
         let matches = |list: &[String]| list.iter().any(|s| s == sender || s == user);
         !matches(&self.filters.blocked_authors)
@@ -246,8 +247,19 @@ pub(crate) async fn receive(
         )
             .into_response();
     }
-    let parsed = match header(&headers, "x-github-event") {
-        "pull_request" => pull_request(&endpoint.shared, &headers, &body).await,
+    let event = header(&headers, "x-github-event");
+    let parsed = match event {
+        "pull_request" => {
+            let parsed = pull_request(&endpoint.shared, &headers, &body).await;
+            let reviewed =
+                matches!(&parsed, Ok(Some(trigger)) if trigger.skip.is_none() && !trigger.merged);
+            stats::record(&endpoint.shared, event, &body, reviewed);
+            parsed
+        }
+        "pull_request_review" | "push" => {
+            let recorded = stats::record(&endpoint.shared, event, &body, false);
+            return status(if recorded { "processing" } else { "ignored" });
+        }
         "issue_comment" | "pull_request_review_comment" => {
             comment(&endpoint.shared, &headers, &body).await
         }

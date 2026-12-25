@@ -7,6 +7,7 @@ mod learn;
 mod model;
 mod resolve;
 mod settings;
+mod stats;
 mod store;
 mod vulnerabilities;
 mod walkthrough;

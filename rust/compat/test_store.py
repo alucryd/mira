@@ -27,6 +27,7 @@ from mira.index.indexer import _store_manifest_file
 from mira.llm.prompts.operator import render_operator_instructions
 from mira.llm.prompts.review import build_review_prompt
 from mira.models import ReviewComment, Severity
+from mira.platforms.github import webhook as python_webhook
 from mira.review_logs import read_diagnostics
 from mira.review_outcome import ReviewOutcome
 
@@ -708,3 +709,194 @@ def test_counts_feedback_like_python_after_a_review(serve, database):  # noqa: F
     assert synthesize_rules(index) == 4
     assert learned(index) == rules
     forget(index)
+
+
+STATISTICS = {
+    "contributors": "external_login, external_id, avatar_url, is_bot",
+    "contributions": "kind, external_key, owner, repo, pr_number, title, additions, deletions, "
+    "changed_files, merged, event_at, event_day",
+    "contribution_days": "day, commits, prs_opened, prs_merged, reviews, total",
+    "pull_requests": "number, owner, repo, author, title, url, state, draft, created_at, "
+    "updated_at, first_review_at, merged_at, closed_at",
+    "pr_reviewers": "reviewer, pr_number, owner, repo, requested_at > 0, responded_at, state, "
+    "bare_approval",
+}
+
+
+def statistics(app):
+    return {
+        table: sorted(map(tuple, app._rows(f"SELECT {columns} FROM {table}")))
+        for table, columns in STATISTICS.items()
+    }
+
+
+def reset(app):
+    app._exec("TRUNCATE " + ", ".join(STATISTICS))
+
+
+def activity(event, action=None, **changes):
+    """A delivery about pull request 70 or the default branch."""
+    pr = {
+        "number": 70,
+        "state": "open",
+        "head": {"sha": SHA},
+        "base": {"ref": "main"},
+        "title": "Add é",
+        "html_url": "https://github.com/demo/repo/pull/70",
+        "user": {"login": "author", "id": 8, "type": "User", "avatar_url": "https://a/8"},
+        "created_at": "2026-12-20T23:59:59Z",
+        "updated_at": "2026-12-21T10:00:00Z",
+        "additions": 5,
+        "deletions": 2,
+        "changed_files": 1,
+        **changes.pop("pr", {}),
+    }
+    data = {
+        "action": action,
+        "repository": {"owner": {"login": "demo"}, "name": "repo", "default_branch": "main"},
+        "sender": {"login": "dev"},
+        "installation": {"id": 17},
+        **({} if event == "push" else {"pull_request": pr}),
+        **changes,
+    }
+    return event, data
+
+
+def reviewed(number, user, state, body="", kind="User", at="2026-12-21T12:00:00Z"):
+    review = {
+        "id": number,
+        "user": {"login": user, "id": number, "type": kind, "avatar_url": ""},
+        "state": state,
+        "body": body,
+        "submitted_at": at,
+    }
+    return activity("pull_request_review", "submitted", review=review)
+
+
+def commit(sha, **author):
+    return {
+        "id": sha,
+        "message": "First line\nSecond line",
+        "timestamp": "2026-12-21T01:00:00+02:00",
+        "author": author,
+    }
+
+
+MERGED = {
+    "state": "closed",
+    "merged": True,
+    "merged_at": "2026-12-22T08:00:00Z",
+    "closed_at": "2026-12-22T08:00:00Z",
+    "merged_by": {"login": "merger"},
+}
+ACTIVITY = [
+    activity("pull_request", "opened"),
+    activity("pull_request", "synchronize", pr={"title": "Add ü", "additions": 9}),
+    activity("pull_request", "review_requested", requested_reviewer={"login": "ann"}),
+    activity("pull_request", "review_requested", requested_reviewer={"login": "gone"}),
+    activity("pull_request", "review_request_removed", requested_reviewer={"login": "gone"}),
+    activity("pull_request", "review_requested", requested_team={"slug": "team"}),
+    activity("pull_request", "edited", pr={"title": "Add ö", "draft": True}),
+    reviewed(1, "ann", "changes_requested", "Please check the overflow case."),
+    reviewed(2, "ann", "approved", "LGTM", at="2026-12-21T15:00:00Z"),
+    reviewed(3, "bob", "approved", "LGTM", at="2026-12-21T11:00:00Z"),
+    reviewed(4, "cy", "approved", "I read all of this carefully."),
+    reviewed(5, "author", "commented", "My own answer to this."),
+    reviewed(6, "other[bot]", "commented", kind="Bot"),
+    activity("pull_request", "closed", pr=MERGED),
+    activity(
+        "push",
+        ref="refs/heads/main",
+        commits=[commit("c1", username="author"), commit("c2", email="x@example.com")],
+    ),
+    activity("push", ref="refs/heads/other", commits=[commit("c3", username="author")]),
+]
+
+
+def test_statistics_match_python(serve, database, monkeypatch):  # noqa: F811
+    url, app, index = database
+    # One comment by a person is too few for a lesson, which would call the model.
+    inline = [
+        said("Rename this helper, please.", pull_request_review_id=2),
+        {**said("ok", pull_request_review_id=3), "user": {"login": "x[bot]", "type": "Bot"}},
+    ]
+    reset(app)
+    with serve(publish=True, database=url, review={"walkthrough": False}) as sim:
+        sim.review_comments = inline
+        for repeat in range(2):  # GitHub may deliver anything twice.
+            for event, data in ACTIVITY:
+                before = statistics(app)
+                sim.deliver(event, json.dumps(data).encode())
+                # Rows are written in the background, in no particular order.
+                deadline = time.monotonic() + 0.3
+                while statistics(app) == before and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                time.sleep(0.03)
+            if not repeat:
+                rust = statistics(app)
+        repeated = statistics(app)
+        repeated["pull_requests"] = rust["pull_requests"]  # The state follows each event.
+        assert repeated == rust
+
+    class Provider:
+        async def get_review_inline_comments(self, _, review):
+            return [c["body"] for c in inline if c["pull_request_review_id"] == review]
+
+    monkeypatch.setattr(python_webhook, "_get_app_db", lambda: app)
+    monkeypatch.setattr(python_webhook, "create_provider", lambda *_: Provider())
+    reset(app)
+    for event, data in ACTIVITY:
+        if event == "push":
+            python_webhook._record_push_commits(data)
+        elif event == "pull_request_review":
+            asyncio.run(python_webhook.handle_pull_request_review(data, _App(), "miracodeai"))
+        else:
+            asyncio.run(python_webhook.handle_pr_review_meta(data, _App(), "miracodeai"))
+            if data["action"] in ("opened", "synchronize"):
+                python_webhook._record_pr_contribution(data, "pr_opened")
+            if data["action"] == "closed":
+                python_webhook._record_pr_contribution(data, "pr_merged")
+    python = statistics(app)
+    assert rust == python
+    kinds = sorted(row[0] for row in rust["contributions"])
+    assert kinds == ["commit", "pr_merged", "pr_opened", *["review"] * 4]
+    assert {row[0]: row[-1] for row in rust["pr_reviewers"]} == {"ann": 0, "bob": 1, "cy": 0}
+    reset(app)
+    forget(index)
+
+
+class _App:
+    async def get_installation_token(self, _):
+        return ""
+
+
+def test_statistics_need_publish_and_skip_own_events(serve, database):  # noqa: F811
+    url, app, _ = database
+    reset(app)
+    empty = statistics(app)
+    own = {"sender": {"login": "miracodeai[bot]"}}
+    with serve(publish=True, database=url) as sim:
+        for event, data in ACTIVITY:
+            status = sim.deliver(event, json.dumps({**data, **own}).encode())[1]["status"]
+            # A merge always stops the running review.
+            assert status == ("processing" if data["action"] == "closed" else "ignored")
+        time.sleep(0.2)
+        assert statistics(app) == empty
+    with serve(database=url) as sim:
+        for event, data in ACTIVITY[2:13]:
+            assert sim.deliver(event, json.dumps(data).encode())[1]["status"] == "ignored"
+        time.sleep(0.2)
+        assert statistics(app) == empty
+
+
+def test_unreadable_comments_do_not_make_a_rubber_stamp(serve, database):  # noqa: F811
+    url, app, _ = database
+    reset(app)
+    with serve(publish=True, database=url) as sim:
+        sim.review_comments = None
+        event, data = reviewed(3, "bob", "approved", "LGTM")
+        sim.deliver(event, json.dumps(data).encode())
+        wait_for(lambda: statistics(app)["contribution_days"])
+        ((*_, state, bare),) = statistics(app)["pr_reviewers"]
+        assert (state, bare) == ("approved", 0)
+    reset(app)

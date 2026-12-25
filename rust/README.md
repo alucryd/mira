@@ -250,6 +250,22 @@ an admin approves it. Subscribe to **Pull requests** so merges reach the server.
 A merge is recorded once. If GitHub cannot be read, nothing is recorded and
 stderr says so. Author and branch filters do not apply to learning.
 
+## Record statistics
+
+With `--publish` and the shared database, Mira records what the dashboard's
+contributor and review pages show, in the same rows as Python. Subscribe to **Pull
+requests**, **Pull request reviews** and **Pushes**.
+
+- Pull requests count when Mira reviews them automatically, and again when merged.
+  Their state and requested reviewers follow every event, whatever the filters.
+- Reviews by people count, except on their own pull requests. An approval without
+  a real comment is marked as such. Unlike Python, it is not if GitHub fails to
+  list the comments.
+- Commits count once they are pushed to the default branch, unless
+  `filter.allowed_authors` or `filter.blocked_authors` excludes who pushed them.
+- A repeated delivery is counted once. A failed write is logged on stderr.
+- Activity from before Mira was installed needs Python's backfill.
+
 ## Share review history with Python
 
 Set `DATABASE_URL` to the PostgreSQL URL the Python server uses. With `--publish`,
