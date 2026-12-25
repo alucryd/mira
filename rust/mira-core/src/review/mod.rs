@@ -96,6 +96,8 @@ pub struct Review {
     pub dependency_overlap: bool,
     /// Look up added packages on OSV.dev.
     pub osv_scan: bool,
+    /// List plausible findings the self-check held back in the walkthrough.
+    pub show_unverified_findings: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -113,6 +115,7 @@ impl Default for Review {
             secrets_scan: true,
             dependency_overlap: true,
             osv_scan: true,
+            show_unverified_findings: false,
             custom_instructions: None,
         }
     }
@@ -224,6 +227,8 @@ pub struct Plan {
 
 pub struct Outcome {
     pub comments: Vec<Comment>,
+    /// Findings the self-check could not confirm. Never posted as comments.
+    pub unverified: Vec<Comment>,
     pub summary: String,
     pub skip_reason: Option<&'static str>,
     /// Every reviewable file in the diff, including those left out.
@@ -494,6 +499,7 @@ impl Plan {
             .collect();
         Ok(Outcome {
             comments,
+            unverified: vec![],
             summary: cap(&summary),
             skip_reason: self.skip_reason,
             total_paths: self.all,

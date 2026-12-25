@@ -189,10 +189,11 @@ one at a time.
   use Python's prompt and layout. Intentional differences: the summary covers
   only findings about to be posted, the comment appears when the review is done,
   and only Mira's own comment is updated. Python goes by the marker alone.
-- Add what the walkthrough still lacks: the diagram, key files, unconfirmed
-  findings, retries of an invalid reply, and `pr_summary` for the description.
+- Add what the walkthrough still lacks: the diagram, key files, and `pr_summary`
+  for the description.
   Related pull requests and dependent repositories need the index (milestone 6).
-- Verify cancellation of every additional model call.
+- Done. A push cancels every additional model call before it is answered, as
+  [tested](compat/test_server.py) for each kind.
 
 **Done when** a failed review can be diagnosed and retried without duplicate
 findings, including after a restart. Repeat the burst tests with the added

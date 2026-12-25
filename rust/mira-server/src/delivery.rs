@@ -152,13 +152,17 @@ impl<'a> Review<'a> {
             })
             .collect();
         let findings = Findings {
-            initial: if history_missing { None } else { report.score },
+            initial: if history_missing {
+                None
+            } else {
+                report.described.score
+            },
             comments: comments.iter().map(|c| c.severity).collect(),
             open: threads.iter().filter_map(|t| severity(&t.body)).collect(),
             failed_chunk: outcome.failed_chunks > 0,
             security_failed: outcome.failed_security > 0,
+            unverified: !outcome.unverified.is_empty(),
             skipped,
-            ..Default::default()
         };
         let verdict = findings.evaluate(minimum);
         let confidence = if skipped {

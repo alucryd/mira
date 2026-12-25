@@ -27,7 +27,12 @@ fn reason(report: &Report, basis: Basis, bot: &str) -> (String, String) {
         n => format!(" ({n} still open from an earlier review)"),
     };
     let (label, reason) = match basis {
-        Basis::Model => return (report.label.clone(), report.reason.clone()),
+        Basis::Model => {
+            return (
+                report.described.label.clone(),
+                report.described.reason.clone(),
+            );
+        }
         Basis::Blockers { total, open } => (
             "Do not merge",
             format!(
@@ -68,7 +73,10 @@ fn reason(report: &Report, basis: Basis, bot: &str) -> (String, String) {
                 if open == 1 { "is" } else { "are" }
             ),
         ),
-        Basis::Unverified => ("No confirmed issues", "No confirmed issues.".into()),
+        Basis::Unverified => (
+            "No confirmed issues",
+            "No confirmed issues; possible issues are listed below for a manual check.".into(),
+        ),
         Basis::Clean => (
             "No issues to flag",
             "No issues found in the reviewed changes.".into(),
@@ -119,7 +127,7 @@ pub(crate) fn render(
     minimum: Option<Score>,
     bot: &str,
 ) -> Option<String> {
-    let summary = report.summary.as_ref()?;
+    let summary = report.described.summary.as_ref()?;
     let outcome = &report.outcome;
     let mut parts = vec![format!("{MARKER}\n## Mira PR Walkthrough")];
     if review.verdict.gate_failed {
@@ -163,6 +171,22 @@ pub(crate) fn render(
         };
         parts.push(format!(
             "<details>\n<summary><b>Confidence: {score}/5</b> &nbsp; {dots} &nbsp; {label}</summary>\n\n{reason}\n</details>"
+        ));
+    }
+    let unverified = &outcome.unverified;
+    if !unverified.is_empty() {
+        let mut lines: Vec<_> = unverified
+            .iter()
+            .take(5)
+            .map(|c| format!("- `{}:{}` — {}", c.path, c.line, c.title))
+            .collect();
+        if unverified.len() > 5 {
+            lines.push(format!("- _…and {} more_", unverified.len() - 5));
+        }
+        parts.push(format!(
+            "<details>\n<summary><b>Worth a look (not verified)</b> — {}</summary>\n\n_Possible issues Mira's self-check could not confirm from the diff. Not posted as comments; check them yourself._\n\n{}\n\n</details>",
+            unverified.len(),
+            lines.join("\n")
         ));
     }
     let totals = totals(report, review);

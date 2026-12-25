@@ -12,6 +12,8 @@ use std::time::Duration;
 
 /// Output budget for one more try after a reply was cut off.
 const RETRY_TOKENS: u32 = 16384;
+/// As in Python.
+const WALKTHROUGH_ATTEMPTS: u32 = 3;
 
 /// Python's table of provider quirks, matched by endpoint.
 // shortcut: only the thinking fields are used. Port the headers, model prefixes
@@ -92,11 +94,39 @@ pub(crate) struct Report {
     pub usage: Usage,
     pub errors: Vec<Value>,
     pub failures: Vec<Failure>,
-    /// What the pull request does, and how safe the model thinks it is.
+    pub described: Description,
+}
+
+/// What the pull request does, and how safe the model thinks it is.
+#[derive(Default)]
+pub(crate) struct Description {
     pub summary: Option<String>,
     pub score: Option<Score>,
     pub label: String,
     pub reason: String,
+}
+
+impl Description {
+    fn parse(content: &str) -> Self {
+        let data = review_object(content).unwrap_or_default();
+        let score = &data["confidence_score"];
+        // One line each, to stay inside their markup.
+        let text = |key: &str| {
+            let text = score[key].as_str().unwrap_or_default();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.chars().take(500).collect()
+        };
+        Self {
+            summary: data["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(2000).collect()),
+            score: serde_json::from_value(score["score"].clone()).ok(),
+            label: text("label"),
+            reason: text("reason"),
+        }
+    }
 }
 
 fn extend(body: &mut Value, extra: &Value) {
@@ -221,7 +251,14 @@ impl Model {
         (model, Some(review))
     }
 
-    pub async fn review(&self, plan: Plan, walkthrough: bool, usage: Usage) -> Result<Report> {
+    /// `gated` means that a review without a score fails its check.
+    pub async fn review(
+        &self,
+        plan: Plan,
+        walkthrough: bool,
+        gated: bool,
+        usage: Usage,
+    ) -> Result<Report> {
         let prompt = if walkthrough && plan.requests().len() > 0 {
             Some(plan.walkthrough_messages()?)
         } else {
@@ -300,35 +337,14 @@ impl Model {
             }
         }
         // A fully failed review needs no walkthrough.
-        let mut summary = None;
-        let mut score = None;
-        let (mut label, mut reason) = (String::new(), String::new());
+        let mut described = Description::default();
         if let Some(messages) = prompt
             && outcome.failed_chunks < outcome.total_chunks
         {
-            match self.complete(messages, &usage, None, true).await {
-                Ok(content) => {
-                    let data = review_object(&content).unwrap_or_default();
-                    summary = data["summary"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.chars().take(2000).collect());
-                    score = serde_json::from_value(data["confidence_score"]["score"].clone()).ok();
-                    // One line each, to stay inside their markup.
-                    let text = |key: &str| {
-                        let text = data["confidence_score"][key].as_str().unwrap_or_default();
-                        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                        text.chars().take(500).collect::<String>()
-                    };
-                    (label, reason) = (text("label"), text("reason"));
-                    if score.is_none() {
-                        errors.push(
-                            json!({"stage":"walkthrough","reason":"missing or invalid score"}),
-                        );
-                    }
-                }
-                Err(reason) => errors.push(json!({"stage":"walkthrough","reason":reason})),
+            let (found, error) = self.describe(messages, &usage, gated).await;
+            described = found;
+            if let Some(reason) = error {
+                errors.push(json!({"stage":"walkthrough","reason":reason}));
             }
         }
         Ok(Report {
@@ -336,11 +352,48 @@ impl Model {
             usage,
             errors,
             failures,
-            summary,
-            score,
-            label,
-            reason,
+            described,
         })
+    }
+
+    /// Models sometimes leave out a field, so ask again and say what is wrong.
+    /// A missing score is only worth it if it fails the check. The last reply
+    /// counts even if it is incomplete.
+    async fn describe(
+        &self,
+        messages: Vec<Message>,
+        usage: &Usage,
+        gated: bool,
+    ) -> (Description, Option<String>) {
+        let mut wrong = None;
+        for attempt in 1.. {
+            let mut messages = messages.clone();
+            if let Some(wrong) = wrong {
+                messages.push(Message {
+                    role: "user",
+                    content: format!(
+                        "The previous walkthrough response was invalid: {wrong}. Return the JSON object again with every field filled: a non-empty `summary` (2-4 sentences), `change_groups`, `confidence_score` and `effort`."
+                    ),
+                });
+            }
+            let content = match self.complete(messages, usage, None, true).await {
+                Ok(content) => content,
+                Err(reason) => return (Description::default(), Some(reason)),
+            };
+            let found = Description::parse(&content);
+            let problem = if found.summary.is_none() {
+                "missing summary"
+            } else if found.score.is_none() {
+                "missing or invalid score"
+            } else {
+                return (found, None);
+            };
+            if attempt == WALKTHROUGH_ATTEMPTS || (found.summary.is_some() && !gated) {
+                return (found, Some(problem.into()));
+            }
+            wrong = Some(problem);
+        }
+        unreachable!()
     }
 
     async fn chunk(

@@ -108,6 +108,7 @@ fn keep(verdict: &Value, comment: &Comment) -> bool {
 /// Outlives the plan, which is consumed by the first pass.
 pub struct Critic {
     rules: String,
+    show_unverified: bool,
 }
 
 impl Critic {
@@ -128,6 +129,7 @@ impl Critic {
             .map(|rule| format!("- {rule}\n"))
             .collect();
         Self {
+            show_unverified: config.review.show_unverified_findings,
             rules: if rules.is_empty() {
                 String::new()
             } else {
@@ -187,6 +189,7 @@ impl Critic {
                 .iter()
                 .all(|verdict| verdict.get("index").is_none());
         let mut kept = vec![false; drafts.len()];
+        let mut plausible = vec![false; drafts.len()];
         for (position, verdict) in verdicts.iter().enumerate() {
             let index = &verdict["index"];
             let index = if ordered {
@@ -201,7 +204,16 @@ impl Critic {
                 && let Some(comment) = drafts.get(i)
             {
                 kept[i] |= keep(verdict, comment);
+                plausible[i] |= verdict["evidence"] == "plausible";
             }
+        }
+        if self.show_unverified {
+            outcome.unverified = drafts
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| plausible[i] && !kept[i])
+                .map(|(_, &c)| c.clone())
+                .collect();
         }
         let mut kept = kept.into_iter();
         let comments = &mut outcome.comments;

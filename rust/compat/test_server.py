@@ -671,6 +671,9 @@ def test_threshold_and_missing_score(serve, score, expected):
         sim.webhook(1)
         sim.call().reply()
         walkthrough(sim, score)
+        if score in (None, 6):  # Asks twice more, as the check would fail.
+            walkthrough(sim, score)
+            walkthrough(sim, score)
         assert sim.result()["result"]["conclusion"] == expected
         assert sim.writes[-1][1]["conclusion"] == expected
 
@@ -1298,7 +1301,7 @@ def test_reviews_and_questions_think(serve):
         review = sim.call()
         review.reply()
         summary = sim.call()
-        summary.reply("{}")
+        summary.reply('{"summary":"Updates totals."}')
         sim.result()
         before = len(sim.writes)
         sim.comment(1, "@miracodeai why?")
@@ -1849,4 +1852,83 @@ def test_unreadable_comments_do_not_cause_a_second_walkthrough(serve):
         walkthrough(sim)
         result = sim.result()["result"]
         assert result["walkthrough_published"] is False and result["conclusion"] == "success"
+        assert all("check-runs" in path for path, _, _ in sim.writes)
+
+
+def test_invalid_walkthrough_is_requested_again(serve):
+    with serve(publish=True) as sim:
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        sim.call().reply('{"confidence_score":{"score":5}}')
+        again = sim.call()
+        assert "missing summary" in again.body["messages"][-1]["content"]
+        # Without a minimum a missing score is no reason to ask again.
+        again.reply('{"summary":"Updates totals."}')
+        result = sim.result()["result"]
+        assert result["model_errors"] == [
+            {"stage": "walkthrough", "reason": "missing or invalid score"}
+        ]
+        assert "Updates totals." in sim.writes[-2][1]["body"]
+
+
+@pytest.mark.parametrize("show", [True, False])
+def test_unconfirmed_findings_are_listed_like_python(serve, show):
+    review = {**CHECKED, "show_unverified_findings": show}
+    with serve(publish=True, review=review) as sim:
+        sim.webhook(1)
+        reply = json.loads(REPLY)
+        reply["comments"][0]["severity"] = "suggestion"
+        sim.call().reply(json.dumps(reply))
+        sim.call().reply(json.dumps({"verdicts": [{"index": 0, "evidence": "plausible"}]}))
+        score = {"score": 5, "label": "Safe", "reason": "Small."}
+        sim.call().reply(json.dumps({"summary": "Updates totals.", "confidence_score": score}))
+        result = sim.result()["result"]
+        assert result["findings"] == 0 and result["delivery"] == "skipped"
+
+        found = reply["comments"][0]
+        held = [
+            ReviewComment(
+                found["path"],
+                found["line"],
+                None,
+                Severity.SUGGESTION,
+                "bug",
+                found["title"],
+                "",
+                1,
+            )
+        ]
+        held = held if show else []
+        python = WalkthroughResult(
+            summary="Updates totals.", confidence_score=WalkthroughConfidenceScore(5, "Safe", "x")
+        )
+        _clamp_confidence_to_findings(python, [], len(held))
+        assert result["confidence"]["score"] == python.confidence_score.score == (4 if show else 5)
+        expected = python.to_markdown(reviewed_files=1, unverified_findings=held)
+        assert lines(sim.writes[-2][1]["body"]) == lines(expected)
+
+
+@pytest.mark.parametrize("stage", ["dependency", "check", "walkthrough", "summary"])
+def test_push_interrupts_every_extra_request(serve, stage):
+    review = {
+        "max_concurrent_chunks": 1,
+        "dependency_overlap": stage == "dependency",
+        "self_critique": stage == "check",
+        "include_summary": stage == "summary",
+    }
+    with serve(publish=True, review=review) as sim:
+        if stage == "dependency":
+            sim.diff = MANIFEST
+            sim.files["Cargo.toml"] = '[dependencies]\nchrono = "0.4"\njiff = "0.2"\n'
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}' if stage == "dependency" else REPLY)
+        if stage == "summary":
+            walkthrough(sim)
+        extra = sim.call()
+        sim.sha = "b" * 40
+        sim.webhook(1, "synchronize")
+        assert extra.disconnected.wait(3)
+        sim.call()
+        assert sim.writes[1][1]["conclusion"] == "cancelled"
+        # Only checks were written, so nothing about the old commit got out.
         assert all("check-runs" in path for path, _, _ in sim.writes)

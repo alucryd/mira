@@ -443,7 +443,12 @@ async fn analyze(
     };
     let report = settings
         .model
-        .review(plan, settings.walkthrough, usage)
+        .review(
+            plan,
+            settings.walkthrough,
+            settings.minimum.is_some(),
+            usage,
+        )
         .await?;
     let outcome = &report.outcome;
     let skipped = outcome.skip_reason.is_some();
@@ -559,7 +564,7 @@ async fn analyze(
     if shared.show_findings {
         result["comments"] = json!(outcome.comments);
         result["summary"] = json!(review.summary);
-        result["walkthrough"] = json!(report.summary);
+        result["walkthrough"] = json!(report.described.summary);
     }
     Ok((result, check, record))
 }

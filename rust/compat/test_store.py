@@ -292,7 +292,7 @@ def test_reviews_follow_dashboard_rules_and_instructions(serve, database):  # no
             check = sim.call()
             check.reply(json.dumps({"verdicts": [{"index": 0, "evidence": "unsupported"}]}))
             summary = sim.call()
-            summary.reply("{}")
+            summary.reply('{"summary":"Updates totals."}')
             sim.result()
             before = len(sim.writes)
             sim.comment(40, "@miracodeai why?")

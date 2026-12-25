@@ -114,6 +114,10 @@ merge score with its reason, and any files that failed or were skipped.
   walkthrough. If the request fails, Mira keeps the review's first summary.
 - Set `review.include_summary: false` or `review.walkthrough: false` in the YAML
   to skip either.
+- Set `review.show_unverified_findings: true` to also list findings the self-check
+  could not confirm. They keep the score below 5 if nothing else is found.
+- If the reply has no description, Mira asks up to twice more. With a minimum
+  score, it does the same for a missing score.
 - `walkthrough_published` is `false` if GitHub did not accept the comment. The
   reason is on stderr and the check is unaffected.
 - Unlike Python, the comment only appears once the review is done. Until then the
@@ -331,7 +335,8 @@ rules are included, so findings that enforce them are not graded as style.
 
 - Proven findings are kept and unsupported ones are dropped. Plausible ones are
   kept if they are warnings or blockers with a confidence of at least 0.75.
-- Dropped findings are not posted, saved or counted in the merge score.
+- Dropped findings are not posted, saved or counted in the merge score, unless
+  `review.show_unverified_findings` lists them in the walkthrough.
 - If the call fails or returns no grades, Mira keeps every finding and adds
   a `self_critique` entry to `model_errors`.
 - Set `review.self_critique: false` in the YAML, or turn it off in the dashboard,
