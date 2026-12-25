@@ -167,9 +167,10 @@ one at a time.
   provider's own fields and the larger budget after a cut-off reply.
 - Done. [The self-check](README.md#check-findings-before-posting) uses Python's
   prompt and keep rule. Local JSON mode replaces the tool call.
-- Port the rest of [the provider table](../src/mira/llm/providers.json) for hosted
-  endpoints: model prefixes, extra headers, `max_completion_tokens` and prompt
-  caching. Also `fallback_model` and lowering an output budget the endpoint refuses.
+- Done. [Hosted and fallback models](README.md#hosted-and-fallback-models) follow
+  Python's provider table, including `fallback_model` and a refused output budget.
+  Intentional difference: neither the endpoint nor the key variable has a default.
+  `MIRA_PROVIDERS_JSON_PATH` is not read yet.
 - Decide on repository `.mira.yaml` files. The root README documents them, but
   Python's server never fetches them. It only looks in its own working directory.
   Reading them would be a new feature. Take them from the base branch, so a pull

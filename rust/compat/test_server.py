@@ -1932,3 +1932,55 @@ def test_push_interrupts_every_extra_request(serve, stage):
         assert sim.writes[1][1]["conclusion"] == "cancelled"
         # Only checks were written, so nothing about the old commit got out.
         assert all("check-runs" in path for path, _, _ in sim.writes)
+
+
+@pytest.mark.parametrize("first", [("private-canary", 503), ("not json", 200), ("", 200)])
+def test_fallback_model_steps_in(serve, first):
+    llm = {"fallback_model": "vendor/spare", "max_retries": 1}
+    with serve(llm=llm, review={"walkthrough": False}) as sim:
+        sim.expected_error = "trying the fallback"
+        sim.webhook(1)
+        call = sim.call()
+        assert call.body["model"] == "reviewer"
+        call.reply(*first)
+        call = sim.call()
+        assert call.body["model"] == "spare"
+        call.reply()
+        assert sim.result()["result"]["status"] == "completed"
+
+
+def test_fallback_model_cannot_fix_a_refused_request(serve):
+    llm = {"fallback_model": "spare", "max_retries": 1}
+    with serve(llm=llm, review={"walkthrough": False}) as sim:
+        sim.webhook(1)
+        sim.call().reply("private-canary", 401)
+        assert sim.result()["result"]["model_errors"][0]["reason"] == "model HTTP 401"
+        sim.expected_error = "trying the fallback"
+        sim.webhook(2)
+        sim.call().reply("private-canary", 503)
+        sim.call().reply("private-canary", 500)
+        (error,) = sim.result()["result"]["model_errors"]
+        assert error["reason"] == "model HTTP 503, fallback: model HTTP 500"
+
+
+def test_refused_output_budget_is_lowered_and_remembered(serve):
+    with serve(review={"walkthrough": False}) as sim:
+        sim.expected_error = "refused the output budget"
+        sim.webhook(1)
+        call = sim.call()
+        assert call.body["max_tokens"] == 16384
+        call.reply("private: max_tokens must be at most 8192", status=400)
+        call = sim.call()
+        assert call.body["max_tokens"] == 8192
+        # The named limit can be wrong too.
+        call.reply("private: max_tokens is too large", status=400)
+        call = sim.call()
+        assert (call.body["max_tokens"], call.body["reasoning_effort"]) == (4096, "medium")
+        call.reply()
+        assert sim.result()["result"]["status"] == "completed"
+        sim.webhook(2)
+        call = sim.call()
+        assert call.body["max_tokens"] == 4096
+        # A cut-off reply cannot get more than the endpoint allows.
+        call.reply(finish="length")
+        assert sim.result()["result"]["status"] == "incomplete"

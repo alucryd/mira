@@ -2,22 +2,24 @@
 use crate::{Result, base_url, limited_body};
 use mira_core::confidence::Score;
 use mira_core::review::{Message, Outcome, Pass, Plan, review_object};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Output budget for one more try after a reply was cut off.
 const RETRY_TOKENS: u32 = 16384;
+/// Output budget if an endpoint refuses ours without naming a usable limit.
+const FLOOR_TOKENS: u32 = 4096;
 /// As in Python.
 const WALKTHROUGH_ATTEMPTS: u32 = 3;
 
 /// Python's table of provider quirks, matched by endpoint.
-// shortcut: only the thinking fields are used. Port the headers, model prefixes
-// and token field too when hosted providers need to work.
+// shortcut: ignores MIRA_PROVIDERS_JSON_PATH and the table's key variables. Read
+// the former if an operator needs their own table.
 static PROVIDERS: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../src/mira/llm/providers.json"))
         .expect("valid embedded providers")
@@ -30,6 +32,8 @@ pub(crate) struct Settings {
     model: String,
     review_model: Option<String>,
     security_model: Option<String>,
+    fallback_model: Option<String>,
+    prompt_caching: bool,
     review_reasoning_effort: Option<String>,
     api_key_env: String,
     temperature: f64,
@@ -48,6 +52,8 @@ impl Default for Settings {
             model: String::new(),
             review_model: None,
             security_model: None,
+            fallback_model: None,
+            prompt_caching: true,
             review_reasoning_effort: None,
             api_key_env: String::new(),
             temperature: 0.2,
@@ -71,6 +77,39 @@ pub(crate) struct Model {
     provider: &'static Value,
     /// Models and efforts the endpoint refused, so each is only tried once.
     refused: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Lower output budgets that endpoints asked for, by model.
+    budgets: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+/// Why a request failed. Only locally constructed reasons, never upstream text.
+struct Refusal {
+    reason: String,
+    /// The endpoint refused the request itself, so another model will not help.
+    definitive: bool,
+}
+
+impl<T: Into<String>> From<T> for Refusal {
+    fn from(reason: T) -> Self {
+        Self {
+            reason: reason.into(),
+            definitive: false,
+        }
+    }
+}
+
+/// The budget an endpoint's error names: its largest number below ours. An
+/// error about the context names the whole window, so take off the prompt.
+fn named_budget(error: &str, prompt: usize, current: u32) -> Option<u32> {
+    let error = error.replace(',', "").to_lowercase();
+    let mut limit = error
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter_map(|word| word.parse::<u32>().ok())
+        .filter(|n| *n < current)
+        .max()?;
+    if error.contains("context") || error.contains("input") {
+        limit = limit.saturating_sub(u32::try_from(prompt / 3).ok()?);
+    }
+    (limit >= FLOOR_TOKENS).then_some(limit)
 }
 
 #[derive(Default, Serialize)]
@@ -186,6 +225,7 @@ impl Model {
             http,
             provider,
             refused: Arc::default(),
+            budgets: Arc::default(),
         })
     }
 
@@ -235,6 +275,96 @@ impl Model {
 
     pub fn name(&self) -> &str {
         &self.settings.model
+    }
+
+    pub fn fallback(&self) -> Option<&str> {
+        let name = self.settings.fallback_model.as_deref();
+        name.filter(|s| !s.trim().is_empty())
+    }
+
+    /// The name the endpoint knows. Like Python, drop the vendor in front of it
+    /// unless the provider routes on that.
+    fn api_name(&self) -> &str {
+        let name = self.name();
+        if self.provider["model_prefix"] == "keep" {
+            // OpenRouter is the only such provider.
+            name.strip_prefix("openrouter/").unwrap_or(name)
+        } else {
+            name.split_once('/').map_or(name, |(_, name)| name)
+        }
+    }
+
+    fn budget_field(&self) -> &'static str {
+        self.provider["max_tokens_field"]
+            .as_str()
+            .unwrap_or("max_tokens")
+    }
+
+    /// The most output this model accepts, as far as we know.
+    fn budget_cap(&self) -> u32 {
+        let budgets = self.budgets.lock().unwrap();
+        budgets.get(self.name()).copied().unwrap_or(u32::MAX)
+    }
+
+    /// A smaller output budget if that is what the endpoint refused.
+    fn lower_budget(&self, body: &Value, error: &str) -> Option<u32> {
+        let text = error.to_lowercase();
+        let about_budget = [
+            "max_tokens",
+            "max_completion_tokens",
+            "context length",
+            "output tokens",
+        ];
+        if !about_budget.iter().any(|s| text.contains(s)) {
+            return None;
+        }
+        let current = body[self.budget_field()].as_u64()?.try_into().ok()?;
+        let budget = named_budget(error, body.to_string().len(), current).unwrap_or(FLOOR_TOKENS);
+        if budget >= current {
+            return None;
+        }
+        let name = self.name().to_owned();
+        self.budgets.lock().unwrap().insert(name, budget);
+        Some(budget)
+    }
+
+    /// The request without anything about thinking.
+    fn body(&self, messages: &[Message], temperature: f64, json_mode: bool) -> Value {
+        let mut body =
+            json!({"model":self.api_name(),"messages":messages,"temperature":temperature});
+        body[self.budget_field()] = json!(self.settings.max_tokens.min(self.budget_cap()));
+        if json_mode {
+            body["response_format"] = json!({"type":"json_object"});
+        }
+        // Anthropic caches up to a mark. Only a split prompt starts with a part
+        // that is the same for every pull request.
+        let split = messages.iter().filter(|m| m.role == "system").count() >= 2;
+        if split
+            && self.settings.prompt_caching
+            && self.provider["prompt_caching"] == "anthropic"
+            && self.api_name().to_lowercase().starts_with("anthropic/")
+            && let Some(first) = messages.iter().position(|m| m.role == "system")
+        {
+            body["messages"][first]["content"] = json!([{"type":"text",
+                "text":messages[first].content,"cache_control":{"type":"ephemeral"}}]);
+        }
+        body
+    }
+
+    fn request(&self, body: &Value) -> RequestBuilder {
+        let mut request = self
+            .http
+            .post(&self.url)
+            .json(body)
+            .timeout(Duration::from_secs(self.settings.request_timeout));
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key)
+        }
+        let headers = self.provider["extra_headers"].as_object();
+        for (name, value) in headers.into_iter().flatten() {
+            request = request.header(name, value.as_str().unwrap_or_default());
+        }
+        request
     }
 
     /// The model for the security pass, and the review model to fall back to if
@@ -412,23 +542,64 @@ impl Model {
                 first.content = first.content.replacen(tool, OUTPUT, 1);
             }
         }
-        let content = self.complete(messages, usage, temperature, true).await?;
-        let parsed = review_object(&content).ok_or("invalid structured output")?;
-        if !parsed["comments"].is_array() {
-            return Err("missing comments array".into());
-        }
-        Ok(content)
+        self.checked(messages, usage, temperature, true, |content| {
+            let parsed = review_object(content).ok_or("invalid structured output")?;
+            if parsed["comments"].is_array() {
+                Ok(())
+            } else {
+                Err("missing comments array")
+            }
+        })
+        .await
     }
 
-    // Only return locally constructed failure codes. Never log upstream bodies.
     /// Without a temperature this uses the review settings, including thinking.
     pub async fn complete(
+        &self,
+        messages: Vec<Message>,
+        usage: &Usage,
+        temperature: Option<f64>,
+        json_mode: bool,
+    ) -> std::result::Result<String, String> {
+        self.checked(messages, usage, temperature, json_mode, |_| Ok(()))
+            .await
+    }
+
+    /// Ask the fallback model if there is one and this one has no usable reply.
+    async fn checked(
+        &self,
+        messages: Vec<Message>,
+        usage: &Usage,
+        temperature: Option<f64>,
+        json_mode: bool,
+        check: impl Fn(&str) -> Result<()>,
+    ) -> std::result::Result<String, String> {
+        let ask = async |model: &Self, messages| {
+            let content = model.send(messages, usage, temperature, json_mode).await?;
+            check(&content)?;
+            Ok::<_, Refusal>(content)
+        };
+        let Some(name) = self.fallback() else {
+            return ask(self, messages).await.map_err(|e| e.reason);
+        };
+        let first = match ask(self, messages.clone()).await {
+            Err(refusal) if !refusal.definitive => refusal.reason,
+            reply => return reply.map_err(|e| e.reason),
+        };
+        eprintln!("Mira model failed ({first}), trying the fallback");
+        let mut other = self.clone();
+        other.settings.model = name.to_owned();
+        let reply = ask(&other, messages).await;
+        reply.map_err(|e| format!("{first}, fallback: {}", e.reason))
+    }
+
+    async fn send(
         &self,
         mut messages: Vec<Message>,
         usage: &Usage,
         temperature: Option<f64>,
         json_mode: bool,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<String, Refusal> {
         let settings = &self.settings;
         if json_mode
             && let Some(last) = messages.last_mut()
@@ -437,11 +608,12 @@ impl Model {
             last.content
                 .push_str("\n\nRespond with a JSON object only. No markdown fences, no prose.");
         }
-        let mut base = json!({"model":settings.model,"messages":messages,
-            "temperature":temperature.unwrap_or(settings.temperature),"max_tokens":settings.max_tokens});
-        if json_mode {
-            base["response_format"] = json!({"type":"json_object"});
-        }
+        let field = self.budget_field();
+        let mut base = self.body(
+            &messages,
+            temperature.unwrap_or(settings.temperature),
+            json_mode,
+        );
         let key = |effort: &str| (settings.model.clone(), effort.to_owned());
         let mut effort = self
             .effort()
@@ -451,21 +623,14 @@ impl Model {
             None => self.plain(&base),
         };
         let mut cut_off = false;
+        let mut lowered = 0;
         let mut attempt = 0;
         let mut wait = settings.retry_min_wait.min(settings.retry_max_wait);
         loop {
             usage.attempts.fetch_add(1, Relaxed);
-            let mut request = self
-                .http
-                .post(&self.url)
-                .json(&body)
-                .timeout(Duration::from_secs(settings.request_timeout));
-            if let Some(key) = &self.key {
-                request = request.bearer_auth(key)
-            }
             let mut delay = wait;
             let failure;
-            match request.send().await {
+            match self.request(&body).send().await {
                 Ok(response) if response.status().is_success() => {
                     let bytes = limited_body(response, 4 * 1024 * 1024).await?;
                     let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
@@ -494,41 +659,64 @@ impl Model {
                             && thought > 0
                             && thought.saturating_mul(10) >= total.saturating_mul(9)
                             && self.provider["reasoning_off_payload"].is_object();
-                        let raise = settings.max_tokens < RETRY_TOKENS;
+                        let larger = RETRY_TOKENS.min(self.budget_cap());
+                        let raise = body[field].as_u64() < Some(larger.into());
                         if stop {
                             body = self.plain(&base);
                         }
                         if raise {
-                            body["max_tokens"] = json!(RETRY_TOKENS);
+                            body[field] = json!(larger);
                         }
                         if stop || raise {
                             continue;
                         }
                     }
                     if matches!(reason, Some("length" | "content_filter")) {
-                        return Err("truncated or filtered model response".into());
+                        return Err(Refusal {
+                            reason: "truncated or filtered model response".into(),
+                            definitive: reason == Some("content_filter"),
+                        });
                     }
                     let content = choice["message"]["content"]
                         .as_str()
                         .ok_or("missing model content")?;
+                    if content.trim().is_empty() {
+                        return Err("empty model response".into());
+                    }
                     return Ok(content.to_owned());
                 }
                 Ok(response) => {
                     let status = response.status();
                     failure = format!("model HTTP {}", status.as_u16());
-                    if status == StatusCode::BAD_REQUEST
-                        && let Some(refused) = effort
-                    {
+                    let refusal = |reason| Refusal {
+                        reason,
+                        definitive: true,
+                    };
+                    if status == StatusCode::BAD_REQUEST {
                         let bytes = limited_body(response, 1024 * 1024).await?;
-                        let text = String::from_utf8_lossy(&bytes).to_lowercase();
-                        if !text.contains("reasoning") {
-                            return Err(failure);
+                        let text = String::from_utf8_lossy(&bytes);
+                        if let Some(refused) = effort
+                            && text.to_lowercase().contains("reasoning")
+                        {
+                            eprintln!("Mira model refused thinking mode, continuing without it");
+                            self.refused.lock().unwrap().insert(key(refused));
+                            effort = None;
+                            body = self.plain(&base);
+                            continue;
                         }
-                        eprintln!("Mira model refused thinking mode, continuing without it");
-                        self.refused.lock().unwrap().insert(key(refused));
-                        effort = None;
-                        body = self.plain(&base);
-                        continue;
+                        // First the limit the error names, then the floor.
+                        if lowered < 2
+                            && let Some(budget) = self.lower_budget(&body, &text)
+                        {
+                            eprintln!(
+                                "Mira model refused the output budget, using {budget} tokens"
+                            );
+                            lowered += 1;
+                            base[field] = json!(budget);
+                            body[field] = json!(budget);
+                            continue;
+                        }
+                        return Err(refusal(failure));
                     }
                     if !status.is_server_error()
                         && !matches!(
@@ -536,7 +724,7 @@ impl Model {
                             StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
                         )
                     {
-                        return Err(failure);
+                        return Err(refusal(failure));
                     }
                     if let Some(retry) = response
                         .headers()
@@ -545,7 +733,7 @@ impl Model {
                         .and_then(|s| s.parse::<u64>().ok())
                     {
                         if retry > settings.retry_max_wait {
-                            return Err(failure);
+                            return Err(failure.into());
                         }
                         delay = delay.max(retry);
                     }
@@ -562,7 +750,7 @@ impl Model {
             }
             attempt += 1;
             if attempt == settings.max_retries {
-                return Err(failure);
+                return Err(failure.into());
             }
             tokio::time::sleep(Duration::from_secs(delay)).await;
             wait = wait.saturating_mul(2).min(settings.retry_max_wait);
@@ -609,6 +797,52 @@ mod tests {
             send("https://api.deepseek.com", "medium"),
             json!({"reasoning_effort":"high","thinking":{"type":"enabled"}})
         );
+    }
+
+    #[test]
+    fn requests_follow_the_provider() {
+        let message = |role| Message {
+            role,
+            content: "text".into(),
+        };
+        let messages = [message("system"), message("system"), message("user")];
+        let send = |url: &str, name: &str| {
+            let model = model(url, "").with(name, "", "");
+            let request = model.request(&json!({})).build().unwrap();
+            let title = request.headers().get("x-title").is_some();
+            (model.body(&messages, 0.0, false), title)
+        };
+        let (body, title) = send(
+            "https://openrouter.ai/api/v1",
+            "openrouter/anthropic/claude",
+        );
+        assert_eq!(body["model"], "anthropic/claude");
+        assert_eq!(body["max_tokens"], 16384);
+        let marked = json!([{"type":"text","text":"text","cache_control":{"type":"ephemeral"}}]);
+        assert_eq!(body["messages"][0]["content"], marked);
+        assert_eq!(body["messages"][1]["content"], "text");
+        assert!(title);
+
+        let (body, title) = send("https://api.openai.com/v1", "openai/gpt");
+        assert_eq!(body["model"], "gpt");
+        assert_eq!(body["max_completion_tokens"], 16384);
+        assert!(body.get("max_tokens").is_none() && !title);
+
+        let (body, _) = send("http://localhost:1/v1", "anthropic/claude");
+        assert_eq!(body["model"], "claude");
+        assert_eq!(body["messages"][0]["content"], "text");
+    }
+
+    #[test]
+    fn budget_errors_name_the_limit() {
+        let named = |error| named_budget(error, 3000, 16384);
+        assert_eq!(
+            named("max_tokens 16384 is over 8,192 output tokens"),
+            Some(8192)
+        );
+        assert_eq!(named("maximum context length is 10000"), Some(9000));
+        assert_eq!(named("maximum context length is 4500"), None);
+        assert_eq!(named("max_tokens is too large"), None);
     }
 
     #[test]

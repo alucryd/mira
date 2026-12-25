@@ -3,7 +3,8 @@ llm:
   provider: openai
   api_style: chat
   base_url: http://127.0.0.1:8080/v1
-  model: replace-with-your-model-id
+  model: replace-with-your-model-id  # Write local/org/name if the ID is org/name.
+  # fallback_model: other-model  # When the model above stays unavailable.
   api_key_env: ""  # Or the name of the environment variable holding the key.
   max_context_tokens: 16384
   max_tokens: 2048

@@ -17,7 +17,8 @@ file as trusted. The preview has no dashboard. It can
 
 1. Copy [serve.example.yaml](serve.example.yaml) outside the repository. Set
    `llm.base_url` to the API root including any `/v1` suffix, and `llm.model`
-   to a model available there. `review_model` takes precedence. The client
+   to a model available there. If its ID has a slash, see
+   [hosted and fallback models](#hosted-and-fallback-models). `review_model` takes precedence. The client
    appends `/chat/completions`. Set `api_key_env` to an environment variable
    name if the endpoint needs a bearer token. Empty or omitted means no key.
 2. Set `MIRA_WEBHOOK_SECRET` to match GitHub. For a GitHub App, set
@@ -357,6 +358,26 @@ the self-check, thread replies and rule learning never ask for thinking.
 - Thinking uses up `llm.max_tokens` and `llm.request_timeout`. A reply cut off by
   a budget below 16,384 tokens is retried once at 16,384. Raise both for slow
   local models, or set the mode to `off`.
+
+### Hosted and fallback models
+
+Mira uses Python's [provider table](../src/mira/llm/providers.json), matched by
+`llm.base_url`, for the model name, headers, output budget field, thinking mode
+and Anthropic prompt caching through OpenRouter. The code under review goes to
+whatever endpoint you set. Unlike Python, there is no default endpoint, and the
+key only comes from the variable named in `llm.api_key_env`.
+
+- As in Python, everything up to the first `/` in a model name is dropped, except
+  on OpenRouter. For a local model whose ID has a slash, add a prefix:
+  `local/Qwen/Qwen3-32B` is sent as `Qwen/Qwen3-32B`.
+- `llm.fallback_model` is asked on the same endpoint when a model stays
+  unavailable or its reply is unusable. A refused request, such as a wrong key,
+  does not use it. Each switch is logged on stderr.
+- If the endpoint refuses `llm.max_tokens`, Mira uses the limit it names, or 4,096
+  tokens, for that model until it restarts.
+- Set `llm.prompt_caching: false` to turn caching off.
+- The Responses API, Bedrock, Codex CLI and `MIRA_PROVIDERS_JSON_PATH` are not
+  supported yet.
 
 ### Controlling load
 

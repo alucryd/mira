@@ -1,7 +1,7 @@
 //! GitHub review formatting and check policy. Never publish provider errors.
 use crate::{
     github::{Target, Thread},
-    model::Report,
+    model::{Model, Report},
 };
 use mira_core::{
     confidence::{Basis, Findings, Score, Severity, Verdict},
@@ -248,7 +248,7 @@ impl Receipt {
 
     /// Python's versioned `outcome_json`. The dashboard validates the counts.
     /// Keep model output and provider errors out of it.
-    pub fn outcome(&self, report: &Report, retained: usize, model: &str) -> Value {
+    pub fn outcome(&self, report: &Report, retained: usize, model: &Model) -> Value {
         let outcome = &report.outcome;
         let failed = retained - self.delivered - self.unknown;
         let status = if self.delivered == retained {
@@ -292,7 +292,7 @@ impl Receipt {
             "failed":failed,"unknown":self.unknown,"status":status,"coverage":coverage,
             "delivery_error":matches!(self.status, Delivery::Failed | Delivery::Unknown),
             "diagnostics":{
-                "review_model":model,"fallback_model":null,"api_style":"chat",
+                "review_model":model.name(),"fallback_model":model.fallback(),"api_style":"chat",
                 "total_chunks":outcome.total_chunks,"failure_count":failure_count,
                 "failures":failures,
             },

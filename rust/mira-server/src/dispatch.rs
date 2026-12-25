@@ -539,7 +539,7 @@ async fn analyze(
                 lines_changed: diff.lines().filter(|l| l.starts_with(['+', '-'])).count(),
                 tokens: report.usage.tokens(),
                 duration: started.elapsed(),
-                outcome: receipt.outcome(&report, review.kept.len(), settings.model.name()),
+                outcome: receipt.outcome(&report, review.kept.len(), &settings.model),
                 reviewed_sha: complete.then(|| target.sha.to_owned()),
             }
         });
