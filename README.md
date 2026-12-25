@@ -32,7 +32,7 @@ Mira reviews your pull requests using your choice of LLM (via [OpenRouter](https
 - **Model agnostic** — Run Claude, GPT, Gemini, DeepSeek, Llama, or any OpenAI-compatible endpoint: OpenRouter, vLLM, Ollama, Together, Groq, Fireworks, or AWS Bedrock direct. Per-provider quirks are config, not code, so adding a provider is a one-line entry.
 - **Zero markup on LLM costs** — Bring your own key. You pay the model provider directly; Mira never proxies your spend or adds a multiplier. The dashboard shows real per-repo, per-model cost — not estimates.
 - **Learns from your context** — Mira synthesizes rules from your merged PRs: rejected comments and human review patterns become team rules that shape future reviews.
-- **You set the rules** — Define custom and org-wide review rules in plain language, per-repo via `.mira.yaml` or from the dashboard.
+- **You set the rules** — Define custom and org-wide review rules in plain language from the dashboard.
 - **Privacy first** — Self-hosted by default. Diffs, indexes, review history, and CVE data live in your SQLite or Postgres, on infra you own. No phone-home, no required telemetry, no "is this used for training?"
 - **Low-noise reviews** — Confidence thresholds, dedup, a self-critique pass, and per-PR caps mean every comment is one worth reading — Mira has the best precision of any top-tier tool on the public [Code Review Bench](#benchmark), on a model that costs cents per review.
 - **Catches PRs stepping on each other** — While reviewing, Mira checks the repo's other open PRs and flags merge-conflict risk and duplicate effort right in the walkthrough.
@@ -318,14 +318,22 @@ response bodies and exception messages.
 
 ## Configuration
 
-`mira.yaml` (loaded via `--config`) holds deployment-wide defaults. Drop a `.mira.yaml` in any repo — or use the dashboard — to override per-repo; both deep-merge over `mira.yaml` for that repo only:
+`mira.yaml` (loaded via `--config`) holds deployment-wide defaults:
 
 ```yaml
-# .mira.yaml — optional per-repo override
+# mira.yaml
 filter:
-  confidence_threshold: 0.5  # noisier repo → lower bar
+  confidence_threshold: 0.5  # lower bar → more comments
   max_comments: 10
 ```
+
+The dashboard's settings deep-merge over it. They also apply to every
+repository. Rules and the base branch policy can be set per repository there.
+
+**The server does not read `.mira.yaml` from the repositories it reviews.** Mira
+only looks for that file in its own working directory and the directories above.
+There it overrides both of the above, for every repository `mira serve` reviews.
+It is mainly useful for running `mira review` in a local checkout.
 
 → Full schema and every key: [Configuration docs](https://docs.miracode.ai/configuration).
 

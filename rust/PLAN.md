@@ -172,9 +172,9 @@ one at a time.
   Python's provider table, including `fallback_model` and a refused output budget.
   Intentional difference: neither the endpoint nor the key variable has a default.
   `MIRA_PROVIDERS_JSON_PATH` is not read yet.
-- Decide on repository `.mira.yaml` files. The root README documents them, but
-  Python's server never fetches them. It only looks in its own working directory.
-  Reading them would be a new feature. Take them from the base branch, so a pull
+- Decided on 2026-12-25: do not read `.mira.yaml` from reviewed repositories, as in
+  Python. The root README used to claim otherwise and is corrected. If this
+  becomes a feature later, take them from the base branch, so a pull
   request cannot change its own review, and keep commands, model execution,
   author metadata, trusted instructions, global review capacity and the merge
   threshold under operator control.
