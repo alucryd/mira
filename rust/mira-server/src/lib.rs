@@ -5,6 +5,7 @@ mod dashboard;
 mod delivery;
 mod dispatch;
 mod github;
+mod index;
 mod insights;
 mod learn;
 mod mcp;

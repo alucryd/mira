@@ -347,7 +347,7 @@ each finished review adds its outcome, findings and file progress in one
 transaction. The Python dashboard and `review-rest` can then continue from it, and
 Rust continues from Python's progress in the same way. Back up the database first.
 
-- Rust never creates or migrates tables. It refuses to start if they are missing
+- Rust never creates or migrates tables, except `index_runs` for indexing. It refuses to start if they are missing
   or outdated. Start the current Python server on the database once to fix that.
 - Without `--publish` the database is only read, so a trial cannot change the
   progress Python relies on.

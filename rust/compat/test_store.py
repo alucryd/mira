@@ -3,8 +3,10 @@
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from test_server import (  # noqa: F401
@@ -25,7 +27,9 @@ from mira import config
 from mira.analysis.feedback import synthesize_from_human_reviews, synthesize_rules
 from mira.config import MiraConfig
 from mira.dashboard.db import PRReviewProgress
-from mira.index.indexer import _store_manifest_file
+from mira.index.indexer import _content_hash, _store_manifest_file
+from mira.index.pg_store import PgIndexStore
+from mira.index.store import DirectorySummary, FileSummary, SymbolInfo
 from mira.llm.prompts.operator import render_operator_instructions
 from mira.llm.prompts.review import build_review_prompt
 from mira.models import ReviewComment, Severity
@@ -36,6 +40,7 @@ from mira.review_outcome import ReviewOutcome
 
 TWO_FILES = DIFF + DIFF.replace("src/cart.rs", "src/other.rs")
 SHA = "a" * 40
+HERE = Path(__file__).parent
 
 
 def progress(app, number):
@@ -1065,3 +1070,75 @@ def test_records_reviews_that_do_not_start(serve, database):  # noqa: F811
         sim.deliver("star", json.dumps(skippable()[-3][1]).encode())
         time.sleep(0.2)
     assert len(skipped(app)) == 4  # A read-only trial changes nothing.
+
+
+def test_python_reads_a_rust_index(database):
+    url, _, _ = database
+    index = PgIndexStore("demo", "indexed", url)
+    other = PgIndexStore("demo", "neighbour", url)
+    old = [SymbolInfo("gone", "class", "", "")]
+    for store in (index, other):
+        for path in ("a/old.py", "a/app.py"):
+            store.upsert_summary(
+                FileSummary(
+                    path,
+                    "python",
+                    "Old",
+                    symbols=old,
+                    imports=["gone.py"],
+                    symbol_refs=[("gone", "gone.py", "gone")],
+                    content_hash=_content_hash("old"),
+                )
+            )
+        for path in ("a", ""):
+            store.upsert_directory(DirectorySummary(path, "Old folder", 9))
+        store._commit()
+    index.claim_index_run()
+
+    app = {
+        "path": "a/app.py",
+        "language": "python",
+        "summary": "New \x00text",
+        "symbols": [
+            {"name": "run", "kind": "method", "signature": "run()", "description": "Runs"},
+            {"name": "x" * 3000},
+        ],
+        "imports": ["root.py", "os", "y" * 3000],
+        "symbol_references": [{"source": "run", "calls": [{"path": "root.py", "symbol": "go"}]}],
+        "external_refs": [{"kind": "http", "target": "api.example.com", "description": "API"}],
+    }
+    reply = json.dumps({"files": [app, {"path": "root.py", "summary": "Root"}]})
+    test = ["cargo", "test", "-q", "--locked", "-p", "mira-server", "index_storage"]
+    result = subprocess.run(
+        [*test, "--", "--ignored"],
+        cwd=HERE.parent,
+        env=os.environ | {"MIRA_TEST_DATABASE": url, "MIRA_TEST_REPLY": reply},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+
+    assert index.all_paths() == {"a/app.py", "a/small.py", "root.py"}
+    file = index.get_summary("a/app.py")
+    assert (file.language, file.summary, file.loc) == ("python", "New text", 2)
+    assert file.content_hash == _content_hash("one\ntwo")
+    assert abs(file.updated_at - time.time()) < 60
+    assert file.symbols == [SymbolInfo("run", "method", "run()", "Runs")]
+    assert sorted(file.imports) == ["os", "root.py"]
+    assert file.symbol_refs == [("run", "root.py", "go")]
+    (ref,) = file.external_refs
+    assert (ref.kind, ref.target, ref.description) == ("http", "api.example.com", "API")
+    small = index.get_summary("a/small.py")
+    assert (small.language, small.summary, small.loc) == ("python", "", 0)
+    root = index.get_summary("root.py")
+    assert (root.summary, root.loc, root.content_hash) == ("Root", 1, _content_hash("é\n"))
+    folder = index.get_directory_summary("a")
+    assert (folder.summary, folder.file_count) == ("New folder", 2)
+    assert index.get_directory_summary("").summary == "Old folder"
+    assert index._load_symbols("a/old.py") == index._load_imports("a/old.py") == []
+    # Rust finished its run, and Python can continue from it.
+    assert index.claim_index_run().needs_reconciliation is False
+    # Another repository with the same paths is untouched.
+    assert other.all_paths() == {"a/old.py", "a/app.py"}
+    assert other.get_summary("a/app.py").symbols == old

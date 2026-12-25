@@ -1,5 +1,5 @@
 //! Review history in the Python service's database, so either backend can
-//! continue from the other. Never creates or migrates tables.
+//! continue from the other. Never creates or migrates tables, except `index_runs`.
 // shortcut: PostgreSQL only. SQLite needs a second implementation, because it
 // splits these tables across `_app.db` and one file per repository.
 use crate::{
@@ -143,7 +143,7 @@ pub(crate) fn failed(error: sqlx::Error) -> &'static str {
     }
 }
 
-fn int(n: impl TryInto<i32>) -> i32 {
+pub(crate) fn int(n: impl TryInto<i32>) -> i32 {
     n.try_into().unwrap_or(i32::MAX)
 }
 
@@ -193,7 +193,12 @@ impl Store {
             "SELECT key, value FROM settings LIMIT 0",
             "SELECT id, owner, repo, name, kind, version, file_path, is_dev FROM package_manifests LIMIT 0",
             "SELECT platform, owner, repo, status, index_mode, files_indexed, file_count_estimate, installation_id, error, last_indexed_at, base_branch_policy FROM repos LIMIT 0",
-            "SELECT owner, repo, path, language, summary, loc FROM files LIMIT 0",
+            "SELECT owner, repo, path, language, summary, content_hash, loc, updated_at FROM files LIMIT 0",
+            "SELECT owner, repo, file_path, name, kind, signature, description FROM symbols LIMIT 0",
+            "SELECT owner, repo, source_path, target_path FROM imports LIMIT 0",
+            "SELECT owner, repo, source_path, source_symbol, target_path, target_symbol FROM symbol_refs LIMIT 0",
+            "SELECT owner, repo, file_path, kind, target, description FROM external_refs LIMIT 0",
+            "SELECT owner, repo, path, summary, file_count, updated_at FROM directories LIMIT 0",
             "SELECT owner, repo, package_name, package_version, cve_id, severity, last_seen_at FROM vulnerabilities LIMIT 0",
             "SELECT created_at, platform, repository, pr_number, event, filter_name, reason, delivery_hash, installation_id FROM webhook_skips LIMIT 0",
             "SELECT scope_hash, deleted_at FROM webhook_skip_deletions LIMIT 0",

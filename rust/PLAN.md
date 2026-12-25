@@ -266,12 +266,12 @@ Port indexing in these steps:
    index, how they are grouped, the prompts, reading replies, directory summaries
    and team conventions. `compat/test_index.py` compares them with Python. A
    malformed entry in a reply is dropped on its own, where Python loses the file.
-2. Storage: replace the rows of a file or directory, and remember an unfinished
+2. **Done.** Storage: replace the rows of a file or directory, and remember an unfinished
    run so that the next one repairs it. Only one server receives webhooks, so
    Python and Rust never index at the same time and need no shared claims.
 3. Read from GitHub: branch head, file tree, single files and the archive, within
    size limits.
-4. Update the index after a push, with the repository's status and skip reasons.
+4. Update the index after a push, one run per repository at a time, with the repository's status and skip reasons.
 5. Index a whole repository, with the dashboard's index, cancel and estimate
    actions, the prompt for new repositories and `/api/events`.
 6. Store the full package inventory and the conventions.
