@@ -200,8 +200,14 @@ one at a time.
   [tested](compat/test_server.py) for each kind.
 
 **Done when** a failed review can be diagnosed and retried without duplicate
-findings, including after a restart. Repeat the burst tests with the added
-passes and measure peak requests, queue wait, memory and cancellation latency.
+findings, including after a restart.
+
+The [burst test](compat/test_server.py) sends 40 pull requests and 460 pushes with
+every pass enabled, two reviews and two chunks at a time. A simulated model
+answers in 20 ms. On 2026-12-25 a debug build never exceeded four model requests
+or 31 MB. The median queue wait was 2.1 s, about half of the whole run. Webhooks were
+answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it with
+`pytest -s -k burst_with`.
 
 ### 5 · Existing data, dashboard and MCP
 

@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import queue
+import re
 import select
 import socket
 import subprocess
@@ -453,6 +454,7 @@ def serve(mira, tmp_path):
                     ready = proc.stderr.readline()
                     assert "listening on" in ready, ready
                     sim.host = ready.strip().split()[-1]
+                    sim.pid = proc.pid
 
                     def collect():
                         for line in proc.stdout:
@@ -2114,3 +2116,121 @@ def test_refused_output_budget_is_lowered_and_remembered(serve):
         # A cut-off reply cannot get more than the endpoint allows.
         call.reply(finish="length")
         assert sim.result()["result"]["status"] == "incomplete"
+
+
+class Timed(list):
+    """Remembers when each pull request was first read."""
+
+    def __init__(self):
+        super().__init__()
+        self.first = {}
+
+    def append(self, item):
+        self.first.setdefault(item[0], time.monotonic())
+        super().append(item)
+
+
+def test_burst_with_every_pass_stays_within_limits(serve):
+    """Run with `-s` to see the measurements recorded in PLAN.md."""
+    prs, pushes, reviews, chunks = 40, 460, 2, 2
+    diff = ""
+    for n in range(4):
+        body = "".join(f"+    let value_{i} = price * {i};\n" for i in range(500))
+        diff += f"--- a/src/f{n}.rs\n+++ b/src/f{n}.rs\n@@ -0,0 +1,500 @@\n{body}"
+    comment = {**json.loads(REPLY)["comments"][0], "path": "src/f0.rs", "line": 1}
+    comment.update(end_line=None, existing_code="", suggestion=None)
+    replies = {
+        "verdicts": {"verdicts": [{"index": 0, "evidence": "proven"}]},
+        "change_groups": {"summary": "Updates.", "confidence_score": {"score": 5}},
+        "": {"comments": [comment]},
+    }
+    review = {
+        "max_concurrent_reviews": reviews,
+        "max_concurrent_chunks": chunks,
+        "self_critique": True,
+        "security_pass": True,
+        "include_summary": True,
+        "pr_summary": "append",
+    }
+    active, peak, kinds, stalled = set(), 0, set(), threading.Event()
+
+    def answer(call, text):
+        active.discard(call)
+        call.reply(text)
+
+    def respond():
+        nonlocal peak
+        while not (stalled.is_set() or sim.done.is_set()):
+            try:
+                call = sim.calls.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            active.add(call)
+            peak = max(peak, len(active))
+            prompt = str(call.body["messages"])
+            kind = next(k for k in replies if k in prompt)
+            text = json.dumps(replies[kind])
+            if "response_format" not in call.body:
+                kind = text = "Prose."
+            kinds.add(kind)
+            threading.Timer(0.02, answer, (call, text)).start()
+
+    with serve(publish=True, review=review, llm={"max_context_tokens": 9_000}) as sim:
+        sim.diff, sim.gets = diff, Timed()
+        model = threading.Thread(target=respond, daemon=True)
+        model.start()
+        begun = time.monotonic()
+        sent = {}
+        for n in range(1, prs + 1):
+            sent[n] = time.monotonic()
+            assert sim.webhook(n)[0] == 200
+        slowest = 0
+        for i in range(pushes):
+            before = time.monotonic()
+            assert sim.webhook(i % prs + 1, "synchronize")[0] == 200
+            slowest = max(slowest, time.monotonic() - before)
+        # Pushes to a waiting pull request add no review, others may add one.
+        results = [json.loads(sim.results.get(timeout=20)) for _ in range(prs)]
+        while {row["pr"]["number"] for row in results} != set(sent):
+            results.append(json.loads(sim.results.get(timeout=20)))
+        while True:
+            try:
+                results.append(json.loads(sim.results.get(timeout=0.5)))
+            except queue.Empty:
+                break
+        took = time.monotonic() - begun
+        assert all(row["result"]["status"] == "completed" for row in results)
+        assert results[0]["result"]["total_chunks"] > chunks
+        assert kinds == {"verdicts", "change_groups", "", "Prose."}
+        waits = [sim.gets.first[f"/repos/demo/repo/pulls/{n}"] - sent[n] for n in sent]
+        assert peak == reviews * chunks
+        # GitHub gives up on a delivery after 10 seconds.
+        assert slowest < 5
+        assert len(results) < prs + pushes / 4
+
+        stalled.set()
+        model.join()
+        stops, restarts = [], []
+        sim.webhook(900)
+        call = sim.call()
+        for n in range(5):
+            sim.sha = str(n) * 40
+            pushed = time.monotonic()
+            sim.webhook(900, "synchronize")
+            assert call.disconnected.wait(3)
+            stops.append(time.monotonic() - pushed)
+            # The second chunk of the old review can still be in the queue.
+            while (call := sim.call()).disconnected.wait(0.05):
+                pass
+            restarts.append(time.monotonic() - pushed)
+        status = Path(f"/proc/{sim.pid}/status")
+        if status.exists():
+            memory = int(re.search(r"VmHWM:\s+(\d+)", status.read_text())[1]) // 1024
+            assert memory < 256
+            print(  # noqa: T201
+                f"\n{len(results)} reviews of {len(diff) // 1024} KB in {took:.1f} s, "
+                f"{peak} model requests at once, {memory} MB\n"
+                f"queue wait median {sorted(waits)[prs // 2]:.2f} s, longest {max(waits):.2f} s\n"
+                f"slowest webhook {slowest * 1000:.0f} ms, stopped after {max(stops) * 1000:.0f} ms, "
+                f"next review after {max(restarts) * 1000:.0f} ms"
+            )
