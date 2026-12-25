@@ -6,6 +6,7 @@ use crate::{
     github::{ReviewComment, Target, Thread, valid_name},
     model::Usage,
     settings::Settings,
+    skips,
 };
 use mira_core::{
     review::{Message, review_object, talk, without_thoughts},
@@ -246,11 +247,12 @@ pub(crate) async fn run(
     tx: mpsc::Sender<Command>,
     pr: PullRequest,
     installation: Option<u64>,
-    verb: Verb,
-    actor: Actor,
+    order: (Verb, Actor),
+    origin: skips::From,
     closing: watch::Receiver<()>,
 ) {
-    if let Err(reason) = execute(&shared, tx, &pr, installation, &verb, &actor, closing).await {
+    let verb = &order.0;
+    if let Err(reason) = execute(&shared, tx, &pr, installation, &order, origin, closing).await {
         eprintln!(
             "Mira {} command failed for {}#{}: {reason}",
             verb.name(),
@@ -277,8 +279,8 @@ async fn execute(
     tx: mpsc::Sender<Command>,
     pr: &PullRequest,
     installation: Option<u64>,
-    verb: &Verb,
-    actor: &Actor,
+    (verb, actor): &(Verb, Actor),
+    origin: skips::From,
     closing: watch::Receiver<()>,
 ) -> Result<()> {
     if !valid_name(&actor.login) {
@@ -293,6 +295,9 @@ async fn execute(
         sha: "",
     };
     if !allowed(shared, &target, verb, actor).await? {
+        if matches!(verb, Verb::Review | Verb::ReviewRest) {
+            skips::record(&origin, skips::DENIED);
+        }
         return Err("user not allowed");
     }
     let label = format!("labels/{PAUSE_LABEL}");
@@ -301,7 +306,7 @@ async fn execute(
     let reply = match verb {
         Verb::Review => {
             return tx
-                .send(Command::Review(pr.clone(), installation, false))
+                .send(Command::Review(pr.clone(), installation, false, origin))
                 .await
                 .map_err(|_| "server is stopping");
         }
@@ -313,10 +318,11 @@ async fn execute(
             let progress = store.progress(pr).await?;
             if progress.as_ref().is_some_and(|p| !p.remaining.is_empty()) {
                 return tx
-                    .send(Command::Review(pr.clone(), installation, true))
+                    .send(Command::Review(pr.clone(), installation, true, origin))
                     .await
                     .map_err(|_| "server is stopping");
             }
+            skips::record(&origin, skips::NO_REMAINING);
             if !shared.publish {
                 return Err("no files left to review");
             }

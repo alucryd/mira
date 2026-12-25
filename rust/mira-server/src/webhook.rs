@@ -1,8 +1,9 @@
 use crate::{
     Result, Shared,
-    command::{Actor, Inline, PAUSE_LABEL, Verb, ignores, parse, parse_inline},
+    command::{Actor, Inline, PAUSE_LABEL, Verb, addressed, ignores, parse, parse_inline},
     dispatch::Command,
     github::{Branch, Head, Label, valid_name, valid_sha},
+    skips::{self, Reason},
     stats,
     store::Merge,
 };
@@ -85,11 +86,19 @@ impl Policy {
         Ok(())
     }
 
-    pub fn accepts_sender(&self, sender: &str) -> bool {
+    /// Why this person's activity is not reviewed, if so.
+    pub fn sender(&self, sender: &str) -> Option<Reason> {
         let user = sender.strip_suffix("[bot]").unwrap_or(sender);
         let matches = |list: &[String]| list.iter().any(|s| s == sender || s == user);
-        !matches(&self.filters.blocked_authors)
-            && (self.filters.allowed_authors.is_empty() || matches(&self.filters.allowed_authors))
+        if matches(&self.filters.blocked_authors) {
+            Some(skips::BLOCKED)
+        } else if !self.filters.allowed_authors.is_empty()
+            && !matches(&self.filters.allowed_authors)
+        {
+            Some(skips::NOT_ALLOWED)
+        } else {
+            None
+        }
     }
 
     pub fn skip(
@@ -99,16 +108,18 @@ impl Policy {
         body: Option<&str>,
         labels: &[Label],
         names: &[&str],
-    ) -> Option<&'static str> {
+    ) -> Option<Reason> {
         let allowed = if let Some(globs) = self.overrides.get(&repo.to_lowercase()) {
             globs.is_match(&branch.name)
         } else {
             self.branches.is_empty() || self.branches.is_match(&branch.name)
         };
-        if !allowed || ignores(body.unwrap_or_default(), names) {
-            Some("ignored")
+        if !allowed {
+            Some(skips::BASE_BRANCH)
+        } else if ignores(body.unwrap_or_default(), names) {
+            Some(skips::IGNORE)
         } else if labels.iter().any(|l| l.name == PAUSE_LABEL) {
-            Some("paused")
+            Some(skips::PAUSED)
         } else {
             None
         }
@@ -199,8 +210,21 @@ pub(crate) struct Trigger {
     pub limit: usize,
     /// Set if this merge should be learned from.
     pub lesson: Option<Merge>,
-    pub skip: Option<&'static str>,
+    pub skip: Option<Reason>,
     pub command: Option<(Verb, Actor)>,
+    pub origin: skips::From,
+}
+
+/// Why a delivery needs no further work.
+enum Rejected {
+    Invalid(StatusCode),
+    Ignored(Option<Reason>),
+}
+
+impl From<StatusCode> for Rejected {
+    fn from(code: StatusCode) -> Self {
+        Self::Invalid(code)
+    }
 }
 
 #[derive(Clone)]
@@ -248,28 +272,45 @@ pub(crate) async fn receive(
             .into_response();
     }
     let event = header(&headers, "x-github-event");
+    let delivery = header(&headers, "x-github-delivery");
+    let origin = skips::origin(&endpoint.shared, event, delivery, &body);
+    let ignored = |reason: Option<Reason>| {
+        if let Some(reason) = reason {
+            skips::record(&origin, reason);
+        }
+        status("ignored")
+    };
     let parsed = match event {
         "pull_request" => {
             let parsed = pull_request(&endpoint.shared, &headers, &body).await;
             let reviewed =
-                matches!(&parsed, Ok(Some(trigger)) if trigger.skip.is_none() && !trigger.merged);
+                matches!(&parsed, Ok(trigger) if trigger.skip.is_none() && !trigger.merged);
             stats::record(&endpoint.shared, event, &body, reviewed);
             parsed
         }
         "pull_request_review" | "push" => {
-            let recorded = stats::record(&endpoint.shared, event, &body, false);
-            return status(if recorded { "processing" } else { "ignored" });
+            if stats::record(&endpoint.shared, event, &body, false) {
+                return status("processing");
+            }
+            return ignored(unrecorded(&endpoint.shared, event, &body));
         }
         "issue_comment" | "pull_request_review_comment" => {
             comment(&endpoint.shared, &headers, &body).await
         }
-        _ => return status("ignored"),
+        _ => return ignored(Some(skips::EVENT)),
     };
-    let trigger = match parsed {
-        Ok(Some(trigger)) => trigger,
-        Ok(None) => return status("ignored"),
-        Err(code) => return code.into_response(),
+    let mut trigger = match parsed {
+        Ok(trigger) => trigger,
+        Err(Rejected::Ignored(reason)) => return ignored(reason),
+        Err(Rejected::Invalid(code)) => return code.into_response(),
     };
+    // Mira learns from a merge whatever the filters say.
+    if let Some(reason) = trigger.skip
+        && (!trigger.merged || reason == skips::BOT)
+    {
+        skips::record(&origin, reason);
+    }
+    trigger.origin = origin;
     let (respond, answer) = oneshot::channel();
     if endpoint
         .tx
@@ -282,6 +323,24 @@ pub(crate) async fn receive(
         Ok(reply) => status(reply),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+/// Why a review or a push has no statistics. Unlike Python, Rust does not index
+/// pushes, so it has nothing to say about those to the default branch.
+fn unrecorded(shared: &Shared, event: &str, body: &[u8]) -> Option<Reason> {
+    let data: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if event == "push" {
+        let default = data["repository"]["default_branch"]
+            .as_str()
+            .unwrap_or("main");
+        let pushed = data["ref"].as_str()?.strip_prefix("refs/heads/");
+        return (pushed != Some(default)).then_some(skips::DEFAULT_BRANCH);
+    }
+    if data["action"] != "submitted" {
+        return Some(skips::EVENT);
+    }
+    let own = shared.is_self(data["sender"]["login"].as_str()?);
+    own.then_some(skips::BOT)
 }
 
 impl Repository {
@@ -310,17 +369,22 @@ async fn comment(
     shared: &Shared,
     headers: &HeaderMap,
     body: &[u8],
-) -> std::result::Result<Option<Trigger>, StatusCode> {
+) -> std::result::Result<Trigger, Rejected> {
     let data: CommentDelivery =
         serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let comment = data.comment;
     let Some(actor) = comment.user else {
-        return Ok(None);
+        return Err(Rejected::Ignored(None));
     };
-    if data.action != "created" || actor.kind == "Bot" || shared.is_self(&actor.login) {
-        return Ok(None);
+    let ignored = |reason| Err(Rejected::Ignored(Some(reason)));
+    if data.action != "created" {
+        return ignored(skips::EVENT);
+    }
+    if actor.kind == "Bot" || shared.is_self(&actor.login) {
+        return ignored(skips::BOT);
     }
     let names = shared.names(&comment.body).await;
+    let mentioned = addressed(&comment.body, &names).is_some();
     let (number, verb) = match (data.issue, data.pull_request) {
         (Some(issue), _) if issue.pull_request.is_some() => {
             (issue.number, parse(&comment.body, &names))
@@ -336,18 +400,19 @@ async fn comment(
             };
             (pr.number, parse_inline(inline, &names))
         }
-        _ => return Ok(None),
+        _ => return ignored(skips::NOT_PR),
     };
     let Some(verb) = verb else {
-        return Ok(None);
+        let reason = (!mentioned).then_some(skips::NO_MENTION);
+        return Err(Rejected::Ignored(reason));
     };
     let repo = data.repository.path()?;
     // The other commands only write to GitHub.
     if !matches!(verb, Verb::Review | Verb::ReviewRest) && !shared.publish {
-        return Ok(None);
+        return Err(Rejected::Ignored(None));
     }
     let limit = shared.settings(&repo).await.limit;
-    Ok(Some(Trigger {
+    Ok(Trigger {
         delivery: header(headers, "x-github-delivery").to_owned(),
         pr: PullRequest {
             platform: Platform::Github,
@@ -361,18 +426,19 @@ async fn comment(
         lesson: None,
         skip: None,
         command: Some((verb, actor)),
-    }))
+        origin: None,
+    })
 }
 
 async fn pull_request(
     shared: &Shared,
     headers: &HeaderMap,
     body: &[u8],
-) -> std::result::Result<Option<Trigger>, StatusCode> {
+) -> std::result::Result<Trigger, Rejected> {
     let data: Delivery = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let merged = data.action == "closed" && data.pull_request.merged;
     if !merged && !matches!(data.action.as_str(), "opened" | "reopened" | "synchronize") {
-        return Ok(None);
+        return Err(Rejected::Ignored(Some(skips::EVENT)));
     }
     let repo = data.repository.path()?;
     let pr = data.pull_request;
@@ -388,11 +454,12 @@ async fn pull_request(
     let login = |user: Option<User>| user.map(|u| u.login).unwrap_or_default();
     let sender = data.sender.map(|u| u.login).unwrap_or_default();
     let settings = shared.settings(&repo).await;
-    let skip = if shared.is_self(&sender)
-        || !settings.policy.accepts_sender(&sender)
-        || (push.is_some() && !settings.on_sync)
-    {
-        Some("ignored")
+    let skip = if shared.is_self(&sender) {
+        Some(skips::BOT)
+    } else if push.is_some() && !settings.on_sync {
+        Some(skips::SYNC)
+    } else if let Some(reason) = settings.policy.sender(&sender) {
+        Some(reason)
     } else {
         let names = shared.names(pr.body.as_deref().unwrap_or_default()).await;
         settings
@@ -406,7 +473,7 @@ async fn pull_request(
             author: login(pr.user),
             by: login(pr.merged_by),
         });
-    Ok(Some(Trigger {
+    Ok(Trigger {
         delivery: header(headers, "x-github-delivery").to_owned(),
         installation: installation(shared, data.installation, !merged && skip.is_none())?,
         pr: PullRequest {
@@ -420,5 +487,6 @@ async fn pull_request(
         lesson,
         skip,
         command: None,
-    }))
+        origin: None,
+    })
 }

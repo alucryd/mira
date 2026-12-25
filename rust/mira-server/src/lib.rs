@@ -12,6 +12,7 @@ mod pages;
 mod resolve;
 mod rules;
 mod settings;
+mod skips;
 mod stats;
 mod store;
 mod vulnerabilities;

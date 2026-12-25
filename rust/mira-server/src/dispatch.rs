@@ -8,6 +8,7 @@ use crate::{
     model::Usage,
     resolve,
     settings::Settings,
+    skips,
     store::Record,
     vulnerabilities,
     walkthrough::{self, Mode},
@@ -34,16 +35,17 @@ pub(crate) enum Command {
     Head(RunId, String),
     /// A manual review that already passed authorization.
     /// The flag limits it to files earlier reviews left out.
-    Review(PullRequest, Option<u64>, bool),
+    Review(PullRequest, Option<u64>, bool, skips::From),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Job {
     installation: Option<u64>,
     /// Manual reviews bypass the automatic review filters and the pause label.
     manual: bool,
     /// Review only the files earlier reviews left out.
     rest: bool,
+    origin: skips::From,
 }
 
 struct Worker {
@@ -105,15 +107,15 @@ impl Dispatcher {
             self.apply(Event::Resize { limit: self.limit }, Job::default());
         }
         let pr = trigger.pr;
-        if let Some((verb, actor)) = trigger.command {
+        if let Some(order) = trigger.command {
             // Shares the review tasks' set so shutdown waits for its writes.
             let work = command::run(
                 self.shared.clone(),
                 self.tx.clone(),
                 pr,
                 trigger.installation,
-                verb,
-                actor,
+                order,
+                trigger.origin,
                 self.alive.subscribe(),
             );
             self.tasks.spawn(async {
@@ -148,13 +150,18 @@ impl Dispatcher {
                 Job::default(),
             );
         }
-        if let Some(skip) = trigger.skip {
-            return skip;
+        if let Some(reason) = trigger.skip {
+            return if reason == skips::PAUSED {
+                "paused"
+            } else {
+                "ignored"
+            };
         }
         let job = Job {
             installation: trigger.installation,
             manual: false,
             rest: false,
+            origin: trigger.origin,
         };
         self.apply(Event::Request { pr }, job);
         "processing"
@@ -164,7 +171,7 @@ impl Dispatcher {
         for action in self.scheduler.apply(event) {
             match action {
                 Action::Start { pr, run } => {
-                    let job = self.pending.remove(&pr).unwrap_or(job);
+                    let job = self.pending.remove(&pr).unwrap_or_else(|| job.clone());
                     let (stop, cancelled) = oneshot::channel();
                     let task = self.tasks.spawn(review(
                         self.shared.clone(),
@@ -184,10 +191,12 @@ impl Dispatcher {
                     );
                 }
                 Action::Queue { pr } => {
-                    self.pending.insert(pr, job);
+                    self.pending.insert(pr, job.clone());
                 }
                 Action::DropMerged { pr } => {
-                    self.pending.remove(&pr);
+                    if let Some(waiting) = self.pending.remove(&pr) {
+                        skips::record(&waiting.origin, skips::MERGED);
+                    }
                 }
                 Action::Cancel { run } => {
                     if let Some(worker) = self.workers.values_mut().find(|worker| worker.run == run)
@@ -197,6 +206,7 @@ impl Dispatcher {
                     }
                 }
                 Action::Duplicate { pr } => {
+                    skips::record(&job.origin, skips::BUSY);
                     // Widen the waiting request until it covers both.
                     if let Some(waiting) = self.pending.get_mut(&pr) {
                         waiting.manual |= job.manual;
@@ -247,7 +257,7 @@ pub(crate) async fn serve(
             Some(command)=rx.recv()=>match command{
                 Command::Delivery(trigger,respond)=>{let _=respond.send(dispatcher.delivery(*trigger));}
                 Command::Head(run,sha)=>dispatcher.apply(Event::Head{run,sha},Job::default()),
-                Command::Review(pr,installation,rest)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true,rest}),
+                Command::Review(pr,installation,rest,origin)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true,rest,origin}),
             },
             Some(joined)=dispatcher.tasks.join_next_with_id(),if !dispatcher.tasks.is_empty()=>match joined{
                 Ok((id,result))=>dispatcher.finished(id,result),

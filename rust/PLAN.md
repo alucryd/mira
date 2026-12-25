@@ -233,8 +233,11 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   policies, compared with Python. Rust checks settings against
   [a copy](mira-server/src/options.json) of Python's defaults and limits, and a test
   fails when they differ. Not ported, because no page asks for it:
-  `/api/repos/{owner}/{repo}/learned-rules`. Next is `/api/events`. Record the
-  webhooks Rust skips as Python does. Outgoing webhooks follow once Rust sends them.
+  `/api/repos/{owner}/{repo}/learned-rules`. Outgoing webhooks follow once Rust sends
+  them.
+- Done. Skipped webhooks are recorded with Python's reasons.
+- `/api/events` waits for indexing. It only announces new and removed repositories,
+  and the dialogs it opens index or delete their data.
 - Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
   Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
   streaming. Keep API errors out of the SPA fallback. Verify admin-only

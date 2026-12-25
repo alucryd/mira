@@ -309,7 +309,9 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - The reviewers page and each contributor's details work for admins. Refreshing them
   from GitHub still needs Python.
 - New and uninstalled repositories do not ask what to do. Python still does.
-- Webhooks that Rust skips are not listed under skipped webhooks. Python's are.
+- With `--publish`, webhooks that Rust skips are listed under skipped webhooks with
+  the same reasons as in Python. Pushes to the default branch are not, because Rust
+  does not index them.
 - Everything else under `/api/` answers 501, and so does `/mcp`. The pages do not
   always show that as an error. **They can look empty**, as if there were no
   vulnerabilities.

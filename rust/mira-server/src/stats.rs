@@ -200,9 +200,10 @@ async fn uncommented(shared: &Shared, pr: &PullRequest, data: &Value) -> bool {
 async fn push(shared: &Shared, repo: &str, data: &Value) -> Result<()> {
     let store = shared.store.as_ref().ok_or("missing database")?;
     let settings = shared.settings(repo).await;
-    if !settings
+    if settings
         .policy
-        .accepts_sender(text(&data["sender"], "login"))
+        .sender(text(&data["sender"], "login"))
+        .is_some()
     {
         return Ok(());
     }

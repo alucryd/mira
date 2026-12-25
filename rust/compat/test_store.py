@@ -1,6 +1,7 @@
 """History written by either backend must be readable by the other."""
 
 import asyncio
+import hashlib
 import json
 import subprocess
 import time
@@ -20,6 +21,7 @@ from test_server import (  # noqa: F401
     walkthrough,
 )
 
+from mira import config
 from mira.analysis.feedback import synthesize_from_human_reviews, synthesize_rules
 from mira.config import MiraConfig
 from mira.dashboard.db import PRReviewProgress
@@ -28,6 +30,7 @@ from mira.llm.prompts.operator import render_operator_instructions
 from mira.llm.prompts.review import build_review_prompt
 from mira.models import ReviewComment, Severity
 from mira.platforms.github import webhook as python_webhook
+from mira.platforms.webhook_skips import SkipReason, _record
 from mira.review_logs import read_diagnostics
 from mira.review_outcome import ReviewOutcome
 
@@ -900,3 +903,165 @@ def test_unreadable_comments_do_not_make_a_rubber_stamp(serve, database):  # noq
         ((*_, state, bare),) = statistics(app)["pr_reviewers"]
         assert (state, bare) == ("approved", 0)
     reset(app)
+
+
+def skipped(app):
+    return sorted(
+        (s.repository, s.pr_number or 0, s.event, s.filter_name, s.reason)
+        for s in app.list_webhook_skips()
+    )
+
+
+def skippable():
+    """Deliveries that Mira does not act on, and a few that it does."""
+
+    def comment(text, event="issue_comment", action="created", kind="User", on_pr=True, **user):
+        data = {
+            "action": action,
+            "comment": {"body": text, "user": {"login": "dev", "type": kind, **user}},
+        }
+        if event == "issue_comment":
+            data["issue"] = {"number": 71, **({"pull_request": {}} if on_pr else {})}
+        else:
+            data["pull_request"] = {"number": 72}
+        return event, data
+
+    def pull(action, sender="dev", **pr):
+        base = {"number": 70, "head": {"sha": SHA}, "base": {"ref": "main"}, **pr}
+        return "pull_request", {
+            "action": action,
+            "sender": {"login": sender},
+            "pull_request": base,
+        }
+
+    own = "miracodeai[bot]"
+    inline = "pull_request_review_comment"
+    review = {"pull_request": {"number": 73}}
+    rows = [
+        pull("opened", sender=own),
+        pull("closed", sender=own, merged=True),
+        pull("closed"),
+        pull("labeled"),
+        pull("synchronize"),
+        pull("opened", sender="spam[bot]"),
+        pull("opened", base={"ref": "topic"}),
+        pull("opened", body="@miracodeai ignore"),
+        pull("opened", labels=[{"name": "mira-paused"}]),
+        comment("hello"),
+        comment("hello", on_pr=False),
+        comment("@miracodeai review", on_pr=False),
+        comment("@miracodeai review", kind="Bot"),
+        comment("@miracodeai review", login=own),
+        comment("@miracodeai review", action="edited"),
+        comment("hello", inline),
+        comment("@miracodeai why?", inline, kind="Bot"),
+        comment("hello", inline, action="deleted"),
+        ("pull_request_review", {"action": "submitted", "sender": {"login": own}, **review}),
+        ("pull_request_review", {"action": "dismissed", "sender": {"login": "dev"}, **review}),
+        ("push", {"ref": "refs/heads/topic", "sender": {"login": "dev"}}),
+        ("star", {"action": "created"}),
+        ("a.b", {}),
+        ("star", {"repository": {"name": "a b", "owner": {"login": "demo"}}}),
+    ]
+    repository = {"owner": {"login": "demo"}, "name": "repo", "default_branch": "main"}
+    return [
+        (event, {"repository": repository, "installation": {"id": 17}, **data})
+        for event, data in rows
+    ]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {
+            "filter": {"blocked_authors": ["spam"], "allowed_base_branches": ["main"]},
+            "review": {"review_on_synchronize": False},
+        },
+        {"filter": {"allowed_authors": ["ann"]}},
+    ],
+    ids=["blocked", "allowed"],
+)
+def test_skipped_webhooks_match_python(serve, database, monkeypatch, settings):  # noqa: F811
+    url, app, _ = database
+    app._exec("DELETE FROM webhook_skips")
+    review = settings.get("review", {})
+    with serve(publish=True, database=url, filters=settings["filter"], review=review) as sim:
+        for i, (event, data) in enumerate(skippable()):
+            for _ in range(2):  # GitHub may deliver anything twice.
+                sim.deliver(event, json.dumps(data).encode(), delivery=f"skip-{i}")
+        time.sleep(0.4)
+        rust = skipped(app)
+        columns = "delivery_hash, installation_id"
+        keys = sorted(app._rows(f"SELECT {columns} FROM webhook_skips"))
+    app._exec("DELETE FROM webhook_skips")
+
+    class Auth:
+        async def get_bot_identity(self):
+            return "miracodeai"
+
+    class Tasks:
+        def __init__(self):
+            self.found = []
+
+        def add_task(self, work, *args, **_):
+            if work is _record:
+                self.found.append(args)
+
+    monkeypatch.setattr(config, "_global_defaults", settings)
+    monkeypatch.setattr("mira.dashboard.api._app_db", app)
+    for i, (event, data) in enumerate(skippable()):
+        tasks = Tasks()
+        asyncio.run(
+            python_webhook.dispatch_github_event(
+                event, data, Auth(), "miracodeai", tasks, f"skip-{i}"
+            )
+        )
+        for args in tasks.found:
+            asyncio.run(_record(*args))
+    assert rust == skipped(app)
+    assert keys == sorted(app._rows(f"SELECT {columns} FROM webhook_skips"))
+    assert len(rust) > 15
+
+
+def test_records_reviews_that_do_not_start(serve, database):  # noqa: F811
+    url, app, _ = database
+    app._exec("DELETE FROM webhook_skips")
+    app._exec("DELETE FROM pr_review_progress")
+
+    def last(number, event, reason):
+        wait_for(lambda: ("demo/repo", number, event, *reason.value) in skipped(app))
+
+    with serve(publish=True, database=url, commands={"allowed_users": ["dev"]}) as sim:
+        sim.expected_error = "user not allowed"
+        sim.comment(80, "@miracodeai review", "reader")
+        last(80, "issue_comment", SkipReason.DENIED)
+        sim.comment(80, "@miracodeai help", "reader")
+        sim.comment(81, "@miracodeai review-rest")
+        last(81, "issue_comment", SkipReason.NO_REMAINING)
+        sim.webhook(82)
+        running = sim.call()
+        sim.comment(82, "@miracodeai review")
+        last(82, "issue_comment", SkipReason.BUSY)
+        sim.webhook(83)
+        # Its repository is deleted from the dashboard while this one waits.
+        sim.webhook(84)
+        time.sleep(0.1)
+        app._exec(
+            "INSERT INTO webhook_skip_deletions VALUES (?, ?)",
+            (hashlib.sha256(b"installation:99").hexdigest(), time.time()),
+        )
+        sim.webhook(83, "closed")
+        last(83, "pull_request", SkipReason.MERGED)
+        app._exec(
+            "INSERT INTO webhook_skip_deletions VALUES (?, ?)",
+            (hashlib.sha256(b"installation:17").hexdigest(), time.time()),
+        )
+        sim.webhook(84, "closed")
+        time.sleep(0.3)
+        running.reply()
+        assert len(skipped(app)) == 4
+    app._exec("DELETE FROM webhook_skip_deletions")
+    with serve(database=url) as sim:
+        sim.deliver("star", json.dumps(skippable()[-3][1]).encode())
+        time.sleep(0.2)
+    assert len(skipped(app)) == 4  # A read-only trial changes nothing.

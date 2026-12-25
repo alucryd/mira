@@ -18,6 +18,7 @@ use mira_core::{
     scheduler::PullRequest,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 use std::{
     collections::BTreeSet,
@@ -98,6 +99,16 @@ pub(crate) struct Contribution<'a> {
     pub size: [u64; 3],
     pub merged: bool,
     pub bot: bool,
+}
+
+/// A delivery that may be skipped.
+pub(crate) struct Skip {
+    pub repo: String,
+    pub number: Option<i32>,
+    pub event: String,
+    pub delivery: String,
+    pub installation: Option<i64>,
+    pub received: f64,
 }
 
 /// Everything to persist about one finished review.
@@ -184,7 +195,8 @@ impl Store {
             "SELECT platform, owner, repo, status, index_mode, files_indexed, file_count_estimate, installation_id, error, last_indexed_at, base_branch_policy FROM repos LIMIT 0",
             "SELECT owner, repo, path, language, summary, loc FROM files LIMIT 0",
             "SELECT owner, repo, package_name, package_version, cve_id, severity, last_seen_at FROM vulnerabilities LIMIT 0",
-            "SELECT created_at, platform, repository, pr_number, event, filter_name, reason FROM webhook_skips LIMIT 0",
+            "SELECT created_at, platform, repository, pr_number, event, filter_name, reason, delivery_hash, installation_id FROM webhook_skips LIMIT 0",
+            "SELECT scope_hash, deleted_at FROM webhook_skip_deletions LIMIT 0",
             "SELECT owner, repo, pr_number, comment_category, signal, actor, pr_author FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
@@ -213,6 +225,42 @@ impl Store {
     pub async fn progress(&self, pr: &PullRequest) -> Result<Option<Progress>> {
         let mut tx = self.pool.begin().await.map_err(failed)?;
         load(&mut tx, pr).await
+    }
+
+    /// Keep why a delivery was skipped. A repeated delivery changes nothing.
+    pub async fn skipped(&self, skip: &Skip, (filter, reason): (&str, &str)) -> Result<()> {
+        let hash = |text: &str| hex::encode(Sha256::digest(text));
+        let scope = match skip.installation {
+            Some(id) => format!("installation:{id}"),
+            None => format!("legacy:{}", skip.repo.to_lowercase()),
+        };
+        // Python marks what was deleted, which a waiting review must not bring back.
+        let insert = sqlx::query(
+            "INSERT INTO webhook_skips (created_at, platform, repository, pr_number, event, \
+             filter_name, reason, delivery_hash, installation_id) \
+             SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 WHERE $10 > $1 - 86400 \
+             AND NOT EXISTS (SELECT 1 FROM webhook_skip_deletions \
+             WHERE scope_hash = ANY($11) AND deleted_at >= $10) \
+             ON CONFLICT (platform, repository, delivery_hash) DO NOTHING",
+        )
+        .bind(now()?)
+        .bind(PLATFORM)
+        .bind(&skip.repo)
+        .bind(skip.number)
+        .bind(&skip.event)
+        .bind(filter)
+        .bind(reason)
+        .bind((!skip.delivery.is_empty()).then(|| hash(&skip.delivery)))
+        .bind(skip.installation)
+        .bind(skip.received)
+        .bind([hash(&format!("{PLATFORM}:{}", skip.repo)), hash(&scope)]);
+        insert.execute(&self.pool).await.map_err(failed)?;
+        let prune = sqlx::query(
+            "DELETE FROM webhook_skips WHERE id NOT IN \
+             (SELECT id FROM webhook_skips ORDER BY created_at DESC, id DESC LIMIT 500)",
+        );
+        prune.execute(&self.pool).await.map_err(failed)?;
+        Ok(())
     }
 
     /// Settings admins changed in the dashboard.
