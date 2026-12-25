@@ -1,5 +1,6 @@
 //! Server preview. Only an explicit command-line flag enables GitHub writes.
 mod command;
+mod dashboard;
 mod delivery;
 mod dispatch;
 mod github;
@@ -46,6 +47,8 @@ pub struct Options {
     pub show_findings: bool,
     pub publish: bool,
     pub database_url: Option<String>,
+    /// The built dashboard. Without it only webhooks are served.
+    pub ui_dist: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +177,15 @@ async fn listen(options: Options) -> Result<()> {
         None | Some("") => None,
         Some(url) => Some(store::Store::open(url).await?),
     };
+    let pages = options.ui_dist.filter(|p| !p.as_os_str().is_empty());
+    if let Some(pages) = &pages {
+        if store.is_none() {
+            return Err("the dashboard needs DATABASE_URL");
+        }
+        if !pages.join("index.html").is_file() {
+            return Err("MIRA_UI_DIST has no index.html");
+        }
+    }
     let shared = Arc::new(Shared {
         store,
         answering: Semaphore::new(1),
@@ -199,12 +211,15 @@ async fn listen(options: Options) -> Result<()> {
         tx: tx.clone(),
         secret: options.webhook_secret.into(),
     };
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
         .route("/webhook", post(webhook::receive))
         .route("/github/webhook", post(webhook::receive))
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(endpoint);
+    if let Some(pages) = pages {
+        app = app.merge(dashboard::routes(shared.clone(), pages));
+    }
     let listener = tokio::net::TcpListener::bind((options.host.as_str(), options.port))
         .await
         .map_err(|_| "cannot bind server")?;

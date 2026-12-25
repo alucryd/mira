@@ -276,6 +276,29 @@ requests**, **Pull request reviews** and **Pushes**.
 - A repeated delivery is counted once. A failed write is logged on stderr.
 - Activity from before Mira was installed needs Python's backfill.
 
+## Try the dashboard
+
+The Rust server can serve the built dashboard and sign people in. **Most pages do
+not work yet.** Keep the Python server running for them. Set `MIRA_UI_DIST` to the
+built pages and `DATABASE_URL` to the shared database.
+
+```bash
+(cd ui/mira && npm ci && npm run build)
+MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/preview.yaml
+```
+
+- Signing in, sessions, themes, password changes, user management and MCP keys work
+  and share Python's rows. Someone signed in to one server is signed in to the other
+  if both use the same host name.
+- Everything else under `/api/` answers 501, and so does `/mcp`. The pages do not
+  always show that as an error. **They can look empty**, as if there were no reviews.
+- Without `MIRA_UI_DIST` the server only takes webhooks, so an existing deployment
+  does not start to offer a sign-in page. Unlike Python, it does not look for the
+  pages elsewhere.
+- Signing in and account changes write to the database even without `--publish`.
+- Python creates the first admin and its password.
+- Behind HTTPS, have the proxy set `X-Forwarded-Proto` so the cookie is `Secure`.
+
 ## Share review history with Python
 
 Set `DATABASE_URL` to the PostgreSQL URL the Python server uses. With `--publish`,

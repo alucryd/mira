@@ -59,6 +59,34 @@ pub(crate) struct Event {
     pub actor: String,
 }
 
+/// Someone who can sign in to the dashboard.
+#[derive(Clone)]
+pub(crate) struct User {
+    pub id: i32,
+    pub name: String,
+    pub admin: bool,
+    pub theme: String,
+    /// The last sign-in, only loaded for the list of users.
+    pub seen: f64,
+}
+
+type Account = (i32, String, bool, String);
+
+impl From<Account> for User {
+    fn from((id, name, admin, theme): Account) -> Self {
+        Self {
+            id,
+            name,
+            admin,
+            theme,
+            seen: 0.0,
+        }
+    }
+}
+
+/// ID, name, access, creation and expiry of an MCP key.
+pub(crate) type Key = (String, String, String, f64, Option<f64>);
+
 /// Something a person did, counted once per key.
 pub(crate) struct Contribution<'a> {
     pub kind: &'static str,
@@ -157,6 +185,9 @@ impl Store {
             "SELECT owner, repo, pr_number, comment_category, signal, actor, pr_author FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",
+            "SELECT id, username, password_hash, is_admin, theme, last_login_at FROM users LIMIT 0",
+            "SELECT token, user_id, expires_at FROM sessions LIMIT 0",
+            "SELECT id, token_hash, user_id, name, access, created_at, expires_at FROM mcp_api_keys LIMIT 0",
             "SELECT id, provider, external_login, external_id, avatar_url, is_bot FROM contributors LIMIT 0",
             "SELECT contributor_id, owner, repo, kind, external_key, event_at, event_day FROM contributions LIMIT 0",
             "SELECT contributor_id, day, commits, prs_opened, prs_merged, reviews, total FROM contribution_days LIMIT 0",
@@ -328,6 +359,191 @@ impl Store {
         .await
         .map(|_| ())
         .map_err(failed)
+    }
+
+    /// The user with this name and their password hash.
+    pub async fn credentials(&self, name: &str) -> Result<Option<(User, String)>> {
+        let row: Option<(i32, String, bool, String, String)> = sqlx::query_as(
+            "SELECT id, username, is_admin, theme, password_hash FROM users WHERE username=$1",
+        )
+        .bind(text(name))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(row.map(|(id, name, admin, theme, hash)| ((id, name, admin, theme).into(), hash)))
+    }
+
+    pub async fn session(&self, token: &str) -> Result<Option<User>> {
+        let row: Option<Account> = sqlx::query_as(
+            "SELECT u.id, u.username, u.is_admin, u.theme FROM sessions s \
+             JOIN users u ON s.user_id=u.id WHERE s.token=$1 AND s.expires_at>NOW()",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(row.map(Into::into))
+    }
+
+    pub async fn sign_in(&self, user: i32, token: &str, seconds: u32) -> Result<()> {
+        let now = now()?;
+        sqlx::query(
+            "WITH seen AS (UPDATE users SET last_login_at=$3 WHERE id=$2) \
+             INSERT INTO sessions (token, user_id, expires_at) VALUES ($1,$2,to_timestamp($4))",
+        )
+        .bind(token)
+        .bind(user)
+        .bind(now)
+        .bind(now + f64::from(seconds))
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
+    pub async fn sign_out(&self, token: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE token=$1")
+            .bind(token)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    /// End a user's sessions, except the one with this token.
+    pub async fn end_sessions(&self, user: i32, keep: Option<&str>) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE user_id=$1 AND token IS DISTINCT FROM $2")
+            .bind(user)
+            .bind(keep)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    pub async fn set_password(&self, user: i32, hash: &str) -> Result<()> {
+        sqlx::query("UPDATE users SET password_hash=$2 WHERE id=$1")
+            .bind(user)
+            .bind(hash)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    pub async fn set_theme(&self, user: i32, theme: &str) -> Result<()> {
+        sqlx::query("UPDATE users SET theme=$2 WHERE id=$1")
+            .bind(user)
+            .bind(theme)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    pub async fn users(&self) -> Result<Vec<User>> {
+        let rows: Vec<(i32, String, bool, String, f64)> = sqlx::query_as(
+            "SELECT id, username, is_admin, theme, last_login_at FROM users ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, admin, theme, seen)| User {
+                seen,
+                ..(id, name, admin, theme).into()
+            })
+            .collect())
+    }
+
+    /// None if the name is taken.
+    pub async fn create_user(&self, name: &str, hash: &str, admin: bool) -> Result<Option<User>> {
+        let row: Option<Account> = sqlx::query_as(
+            "INSERT INTO users (username, password_hash, is_admin) VALUES ($1,$2,$3) \
+             ON CONFLICT (username) DO NOTHING RETURNING id, username, is_admin, theme",
+        )
+        .bind(text(name))
+        .bind(hash)
+        .bind(admin)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(row.map(Into::into))
+    }
+
+    /// Their sessions and keys go with them.
+    pub async fn delete_user(&self, user: i32) -> Result<()> {
+        sqlx::query("DELETE FROM users WHERE id=$1")
+            .bind(user)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
+    }
+
+    pub async fn keys(&self, user: i32) -> Result<Vec<Key>> {
+        sqlx::query_as(
+            "SELECT id, name, access, created_at, expires_at FROM mcp_api_keys \
+             WHERE user_id=$1 ORDER BY created_at DESC",
+        )
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)
+    }
+
+    pub async fn create_key(
+        &self,
+        user: i32,
+        id: &str,
+        hash: &str,
+        name: &str,
+        access: &str,
+        days: Option<u32>,
+    ) -> Result<()> {
+        let now = now()?;
+        sqlx::query(
+            "INSERT INTO mcp_api_keys (id, token_hash, user_id, name, access, created_at, \
+             expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(id)
+        .bind(hash)
+        .bind(user)
+        .bind(text(name))
+        .bind(access)
+        .bind(now)
+        .bind(days.map(|d| now + f64::from(d) * 86400.0))
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
+    /// Whether the user had this key.
+    pub async fn revoke_key(&self, user: i32, id: &str) -> Result<bool> {
+        sqlx::query("DELETE FROM mcp_api_keys WHERE user_id=$1 AND id=$2")
+            .bind(user)
+            .bind(text(id))
+            .execute(&self.pool)
+            .await
+            .map(|done| done.rows_affected() > 0)
+            .map_err(failed)
+    }
+
+    pub async fn setting(&self, key: &str) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT value FROM settings WHERE key=$1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(failed)
+    }
+
+    pub async fn repo_count(&self) -> Result<i64> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM repos")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(failed)
     }
 
     /// Where a pull request stands, from any GitHub event about it.

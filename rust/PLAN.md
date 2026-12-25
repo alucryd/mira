@@ -220,6 +220,12 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   `/data/indexes`. Preserve `_relationships.db`, platform prefixes such as
   `_gitlab/group/sub/repo.db` and existing admin credentials. Fail clearly if
   expected data cannot be opened.
+- Started. The [dashboard preview](README.md#try-the-dashboard) serves the UI and
+  its accounts, checked request by request against Python in
+  [test_dashboard.py](compat/test_dashboard.py). It is opt-in through
+  `MIRA_UI_DIST`, and other API routes answer 501. Next are the read-only pages:
+  repositories, reviews, activity and statistics. Then settings, rules and
+  learned rules, then `/api/events`.
 - Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
   Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
   streaming. Keep API errors out of the SPA fallback. Verify admin-only

@@ -47,6 +47,9 @@ enum Command {
         /// PostgreSQL database shared with the Python server. Written only with --publish.
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
+        /// Directory of the built dashboard. Serves it with its accounts.
+        #[arg(long, env = "MIRA_UI_DIST")]
+        ui_dist: Option<PathBuf>,
     },
     /// Review a unified diff using recorded model responses. No network access.
     Review {
@@ -101,6 +104,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             show_findings,
             publish,
             database_url,
+            ui_dist,
         } => {
             mira_server::serve(mira_server::Options {
                 host,
@@ -116,6 +120,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
                 show_findings,
                 publish,
                 database_url,
+                ui_dist,
             })?;
             return Ok(ExitCode::SUCCESS);
         }
