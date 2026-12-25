@@ -291,6 +291,10 @@ fn similarity(a: &str, b: &str, identifiers: bool) -> f64 {
 }
 
 fn duplicate(a: &Comment, b: &Comment) -> bool {
+    // Their wording is a template, so two packages or two keys look alike.
+    if a.certain && b.certain {
+        return (&a.path, a.line) == (&b.path, b.line);
+    }
     let title = similarity(&a.title, &b.title, false);
     if a.path != b.path {
         return title >= 0.8 && similarity(&a.body, &b.body, false) >= 0.5;

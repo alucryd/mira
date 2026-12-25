@@ -8,6 +8,7 @@ mod model;
 mod resolve;
 mod settings;
 mod store;
+mod vulnerabilities;
 mod webhook;
 
 use axum::{
@@ -39,6 +40,7 @@ pub struct Options {
     pub webhook_secret: String,
     pub bot_name: String,
     pub github_api_url: String,
+    pub osv_api_url: String,
     pub show_findings: bool,
     pub publish: bool,
     pub database_url: Option<String>,
@@ -63,6 +65,7 @@ struct Shared {
     /// Answers comments one at a time, so they add one model request at most.
     answering: Semaphore,
     github: github::Github,
+    osv: vulnerabilities::Osv,
     show_findings: bool,
     publish: bool,
 }
@@ -176,6 +179,7 @@ async fn listen(options: Options) -> Result<()> {
         model,
         current: Mutex::new(settings),
         publish: options.publish,
+        osv: vulnerabilities::Osv::new(http.clone(), &options.osv_api_url)?,
         github: github::Github::new(
             http,
             &options.github_api_url,

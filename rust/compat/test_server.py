@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jinja2 import Environment, PackageLoader
 
+from mira.analysis.severity import classify_severity
 from mira.core.diff_parser import parse_diff
 from mira.core.passes import self_critique
 from mira.core.threads import _extract_sections
@@ -32,6 +33,8 @@ from mira.llm.prompts.review import (
 )
 from mira.llm.prompts.verify_fixes import build_verify_fixes_prompt
 from mira.models import ReviewComment, Severity, UnresolvedThread
+from mira.security import osv
+from mira.security.pr_scan import scan_manifest_changes
 
 HERE = Path(__file__).parent
 SECRET = "synthetic-webhook-secret"
@@ -74,6 +77,10 @@ class Services(BaseHTTPRequestHandler):
         sim.gets.append((self.path, self.headers.get("Authorization")))
         if self.path == "/app":
             return self.send(200, {"slug": "acme-reviewer"})
+        if self.path.startswith("/v1/vulns/"):
+            assert self.headers.get("Authorization") is None
+            advisory = sim.advisories.get(self.path.rsplit("/", 1)[1])
+            return self.send(200 if advisory else 500, advisory or "private-canary")
         if "/contents/" in self.path:
             path, _, ref = self.path.partition("/contents/")[2].partition("?ref=")
             assert ref == sim.sha
@@ -153,6 +160,13 @@ class Services(BaseHTTPRequestHandler):
             return self.send(200, sim.history)
         if self.path.startswith("/repos/"):
             return self.github_write()
+        if self.path == "/v1/querybatch":
+            assert self.headers.get("Authorization") is None
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            sim.lookups.append(body["queries"])
+            found = [sim.vulnerable.get(q["package"]["name"], []) for q in body["queries"]]
+            results = [{"vulns": [{"id": i} for i in ids]} if ids else {} for ids in found]
+            return self.send(sim.osv_status, {"results": results})
         if self.path != "/v1/chat/completions":
             sim.unexpected.append(self.path)
             return self.send(400, {})
@@ -181,6 +195,10 @@ class Simulation:
         self.writes = []
         self.graphql = []
         self.files = {}
+        self.lookups = []
+        self.vulnerable = {}
+        self.advisories = {}
+        self.osv_status = 200
         self.resolved = []
         self.unresolvable = set()
         self.threads = []
@@ -332,7 +350,7 @@ def serve(mira, tmp_path):
         with ThreadingHTTPServer(("127.0.0.1", 0), Services) as http:
             http.sim = sim
             threading.Thread(target=http.serve_forever, args=(0.02,), daemon=True).start()
-            api = f"http://127.0.0.1:{http.server_port}"
+            api = sim.api = f"http://127.0.0.1:{http.server_port}"
             cfg = tmp_path / "deployment.yaml"
             cfg.write_text(
                 json.dumps(
@@ -380,7 +398,7 @@ def serve(mira, tmp_path):
                 env["MIRA_GIT_TOKEN"] = "forge-key"
             if database:
                 env["DATABASE_URL"] = database
-            args = [mira, "serve", "--port", "0", "--github-api-url", api]
+            args = [mira, "serve", "--port", "0", "--github-api-url", api, "--osv-api-url", api]
             if publish:
                 args.append("--publish")
             if show:
@@ -1551,6 +1569,7 @@ def test_dependency_pass_like_python(serve):
     review = {"walkthrough": False, "max_concurrent_chunks": 1}
     with serve(review=review, show=True) as sim:
         sim.diff = MANIFEST
+        sim.files["Cargo.toml"] = '[dependencies]\nchrono = "0.4"\njiff = "0.2"\n'
         sim.webhook(1)
         sim.call().reply('{"comments":[]}')
         call = sim.call()
@@ -1566,3 +1585,93 @@ def test_dependency_pass_like_python(serve):
         result = sim.result()["result"]
         assert result["status"] == "completed" and result["findings"] == 0
         assert [e["stage"] for e in result["model_errors"]] == ["dependency"]
+        assert sim.lookups == []  # A range does not name a version.
+
+
+REQUIREMENTS = "flask==1.0.0\nleft==1.0.0\nranged>=2.0\nclean==3.0\n"
+REQUIREMENTS_DIFF = """--- a/requirements.txt
++++ b/requirements.txt
+@@ -1 +1,4 @@
+ flask==1.0.0
++left==1.0.0
++ranged>=2.0
++clean==3.0
+"""
+
+
+def advisory(name, vector, **extra):
+    return {
+        "id": name,
+        "summary": f"Flaw {name}",
+        "severity": [{"type": "CVSS_V3", "score": vector}],
+        "references": [{"type": "ADVISORY", "url": f"https://example.com/{name}"}],
+        "affected": [{"ranges": [{"events": [{"introduced": "0"}, {"fixed": "9.1"}]}]}],
+        **extra,
+    }
+
+
+def test_vulnerable_packages_like_python(serve, monkeypatch):
+    severe = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+    minor = "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"
+    review = {"walkthrough": False, "dependency_overlap": False}
+    with serve(review=review, show=True) as sim:
+        sim.diff = REQUIREMENTS_DIFF
+        sim.files["requirements.txt"] = REQUIREMENTS
+        sim.vulnerable = {"left": ["A-1", "A-2", "A-3", "A-4"], "ranged": ["A-1"]}
+        sim.advisories = {
+            "A-1": advisory("A-1", severe),
+            "A-2": advisory("A-2", minor),
+            "A-3": advisory("A-3", "unknown", affected=[]),
+            "A-4": advisory("A-4", "", database_specific={"severity": "HIGH"}),
+        }
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        found = sim.result()["result"]["comments"]
+
+        monkeypatch.setattr(osv, "_OSV_URL", sim.api + "/v1/querybatch")
+        monkeypatch.setattr(osv, "_OSV_VULN_URL", sim.api + "/v1/vulns")
+
+        class Files:
+            async def fetch(self, path):
+                return sim.files[path]
+
+        files = parse_diff(REQUIREMENTS_DIFF).files
+        python = [classify_severity(c) for c in asyncio.run(scan_manifest_changes(files, Files()))]
+        assert sim.lookups[0] == sim.lookups[1]
+        assert [q["package"]["name"] for q in sim.lookups[0]] == ["left", "ranged", "clean"]
+        fields = ("path", "line", "title", "body", "category")
+        assert [[c[f] for f in fields] for c in found] == [
+            [getattr(c, f) for f in fields] for c in python
+        ]
+        assert [c["severity"] for c in found] == [c.severity.name.lower() for c in python]
+        assert [c["severity"] for c in found] == ["blocker", "warning"]
+
+
+@pytest.mark.parametrize("broken", ["file", "service", "details"])
+def test_failed_vulnerability_lookup_keeps_the_review(serve, broken):
+    review = {"walkthrough": False, "dependency_overlap": False}
+    with serve(review=review, show=True) as sim:
+        sim.diff = REQUIREMENTS_DIFF
+        sim.vulnerable = {"left": ["A-1"]}
+        if broken != "file":
+            sim.files["requirements.txt"] = REQUIREMENTS
+        if broken == "service":
+            sim.osv_status = 500
+        if broken != "details":
+            sim.expected_error = "vulnerability lookup failed for demo/repo#1"
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        result = sim.result()["result"]
+        assert result["status"] == "completed"
+        # The advisory's name is enough to report it.
+        assert result["findings"] == (1 if broken == "details" else 0)
+
+
+def test_vulnerability_lookup_can_be_disabled(serve):
+    review = {"walkthrough": False, "dependency_overlap": False, "osv_scan": False}
+    with serve(review=review) as sim:
+        sim.diff = REQUIREMENTS_DIFF
+        sim.webhook(1)
+        sim.call().reply('{"comments":[]}')
+        assert sim.result()["result"]["status"] == "completed"
+        assert sim.lookups == [] and not any("/contents/" in path for path, _ in sim.gets)

@@ -9,6 +9,7 @@ use crate::{
     resolve,
     settings::Settings,
     store::Record,
+    vulnerabilities,
     webhook::Trigger,
 };
 use mira_core::{
@@ -414,7 +415,8 @@ async fn analyze(
     cfg.description = state.body.clone().unwrap_or_default();
     cfg.only_paths = only;
     let mut plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
-    if plan.has_manifests()
+    vulnerabilities::check(shared, target, &mut plan).await;
+    if plan.asks_about_dependencies()
         && let Some(store) = &shared.store
     {
         match store.packages(pr).await {

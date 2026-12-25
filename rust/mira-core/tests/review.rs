@@ -345,3 +345,53 @@ fn dependency_pass_reads_changed_manifests_only() {
     assert_eq!(found, ["Cargo.toml", "web/package.json"]);
     assert!(manifests(&large).is_empty());
 }
+
+#[test]
+fn only_new_package_versions_are_looked_up() {
+    let added = |path: &str, old: &[&str], new: &[&str], rest: &[&str]| {
+        let lines = |sign: &str, lines: &[&str]| -> String {
+            lines.iter().map(|l| format!("{sign}{l}\n")).collect()
+        };
+        let diff = format!(
+            "--- a/{path}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n{}{}{}",
+            old.len() + rest.len(),
+            new.len() + rest.len(),
+            lines("-", old),
+            lines("+", new),
+            lines(" ", rest),
+        );
+        let content = lines("", new) + &lines("", rest);
+        let plan = Plan::prepare(&diff, single_pass(), |_| 1).unwrap();
+        assert_eq!(plan.manifests(), [path]);
+        plan.added_packages(&[(path.into(), content)])
+            .into_iter()
+            .map(|p| format!("{} {} {}", p.ecosystem, p.name, p.version))
+            .collect::<Vec<_>>()
+    };
+    let cargo = [
+        "[dependencies]",
+        r#"exact = "=1.2.3""#,
+        r#"range = "1.2.3""#,
+        r#"alias = { package = "real", version = "=2.0.0" }"#,
+        r#"private = { version = "=1.0.0", registry = "work" }"#,
+    ];
+    assert_eq!(
+        added("Cargo.toml", &[], &cargo, &[]),
+        ["crates.io real 2.0.0", "crates.io exact 1.2.3"]
+    );
+    let npm = [
+        r#"{"dependencies": {"#,
+        r#""a": "1.0.0","#,
+        r#""b": "^1.0.0""#,
+    ];
+    assert_eq!(added("package.json", &[], &npm, &["}}"]), ["npm a 1.0.0"]);
+    let go = ["require (", "example.com/m v1.2.3 // indirect"];
+    assert_eq!(
+        added("go.mod", &[], &go, &[")"]),
+        ["Go example.com/m v1.2.3"]
+    );
+    // Moving a line or changing its comment does not add a package.
+    let requirements = |old, new| added("requirements.txt", &[old], &[new], &["b==1.0"]);
+    assert_eq!(requirements("a==1.0", "a==1.1"), ["PyPI a 1.1"]);
+    assert!(requirements("a==1.0", "a==1.0  # pinned").is_empty());
+}

@@ -182,8 +182,9 @@ one at a time.
   before the model calls.
 - Done. [The dependency review](README.md#dependency-review) also covers
   `Cargo.toml`, now that Python's inventory reads Cargo files.
-- Port the OSV lookup. Only check exact versions, as `"1"` in `Cargo.toml` is a
-  range and not an installed version.
+- Done. [The vulnerability lookup](README.md#vulnerability-lookup) queries OSV.dev
+  like Python. Intentional difference: it does not read lockfiles yet. In
+  `Cargo.toml` only exact versions are checked, as `"1"` is a range.
 - Finish grounded summary regeneration and full walkthrough rendering.
   Verify cancellation of every additional model call.
 

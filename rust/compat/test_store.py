@@ -449,6 +449,7 @@ def test_dependency_pass_knows_indexed_packages(serve, database):  # noqa: F811
     try:
         with serve(publish=True, database=url, review=review) as sim:
             sim.diff = MANIFEST
+            sim.files["Cargo.toml"] = '[dependencies]\nchrono = "0.4"\njiff = "0.2"\n'
             sim.webhook(64)
             sim.call().reply('{"comments":[]}')
             call = sim.call()

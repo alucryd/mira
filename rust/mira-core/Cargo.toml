@@ -15,3 +15,4 @@ globset = "0.4"
 regex = "1"
 minijinja = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }

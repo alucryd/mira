@@ -92,7 +92,7 @@ pub(super) fn select(
     if let Some(only) = &config.only_paths {
         files.retain(|f| only.contains(&f.path));
     }
-    let manifests = if config.review.dependency_overlap {
+    let manifests = if config.review.dependency_overlap || config.review.osv_scan {
         files.iter().filter(|f| manifest(f)).cloned().collect()
     } else {
         vec![]

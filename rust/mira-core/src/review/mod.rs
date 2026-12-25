@@ -5,6 +5,7 @@ mod diff;
 mod findings;
 pub mod learn;
 mod operator;
+mod packages;
 mod prompt;
 mod secrets;
 mod select;
@@ -16,6 +17,7 @@ pub use critique::Critic;
 pub use findings::{Comment, review_object, without_thoughts};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use operator::instruct;
+pub use packages::Package;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -91,6 +93,8 @@ pub struct Review {
     pub secrets_scan: bool,
     /// Look for added dependencies that duplicate one already in use.
     pub dependency_overlap: bool,
+    /// Look up added packages on OSV.dev.
+    pub osv_scan: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -107,6 +111,7 @@ impl Default for Review {
             security_pass: true,
             secrets_scan: true,
             dependency_overlap: true,
+            osv_scan: true,
             custom_instructions: None,
         }
     }
@@ -204,7 +209,8 @@ pub struct Plan {
     manifests: Vec<diff::File>,
     /// Names the repository already depends on.
     packages: Vec<String>,
-    secrets: Vec<Comment>,
+    /// Findings made without a model.
+    scanned: Vec<Comment>,
     all: Vec<String>,
     selected: Vec<String>,
     skipped: Vec<String>,
@@ -284,7 +290,7 @@ impl Plan {
         } else {
             vec![]
         };
-        let secrets = if config.review.secrets_scan {
+        let scanned = if config.review.secrets_scan {
             secrets::scan(&files)
         } else {
             vec![]
@@ -299,7 +305,7 @@ impl Plan {
             security,
             manifests,
             packages: vec![],
-            secrets,
+            scanned,
             all,
             selected,
             skipped,
@@ -308,8 +314,27 @@ impl Plan {
     }
 
     /// Whether a request will ask about added dependencies.
-    pub fn has_manifests(&self) -> bool {
-        !self.manifests.is_empty()
+    pub fn asks_about_dependencies(&self) -> bool {
+        self.config.review.dependency_overlap && !self.manifests.is_empty()
+    }
+
+    /// Files whose content is needed to find added packages.
+    pub fn manifests(&self) -> Vec<&str> {
+        if self.config.review.osv_scan {
+            self.manifests.iter().map(|f| f.path.as_str()).collect()
+        } else {
+            vec![]
+        }
+    }
+
+    /// Packages that are new in these files, given as path and content.
+    pub fn added_packages(&self, contents: &[(String, String)]) -> Vec<Package> {
+        packages::added(&self.manifests, contents)
+    }
+
+    /// Include the OSV advisories for a package in the review.
+    pub fn report(&mut self, package: &Package, advisories: &[serde_json::Value]) {
+        self.scanned.extend(packages::finding(package, advisories));
     }
 
     /// Tell that request what the repository already depends on.
@@ -322,7 +347,7 @@ impl Plan {
         let review = self.chunks.iter().map(|f| (Pass::Review, f.as_slice()));
         let security = self.security.iter().map(|f| (Pass::Security, f.as_slice()));
         let dependency = self
-            .has_manifests()
+            .asks_about_dependencies()
             .then_some((Pass::Dependency, self.manifests.as_slice()));
         review.chain(security).chain(dependency)
     }
@@ -423,7 +448,7 @@ impl Plan {
                 (Pass::Dependency, None) => failed_dependency = true,
             }
         }
-        comments.extend(self.secrets);
+        comments.extend(self.scanned);
         let comments = findings::filter(comments, &self.config);
         let total_chunks = self.chunks.len();
         let original = summaries.join(" ");

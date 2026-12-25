@@ -36,6 +36,7 @@ rust/target/release/mira serve --config /path/to/preview.yaml --port 8800
    `POST /github/webhook` or `/webhook`. The server binds to loopback by
    default. Use `--host` to change it. `--github-api-url` overrides the API
    base for testing. Use only a trusted URL because it receives credentials.
+   `--osv-api-url` does the same for vulnerability lookups, without credentials.
 
 Each finished review emits one JSON line on stdout with its PR, run ID and
 result. Check `status`, `failed_chunks`, `model_errors`, `findings` and
@@ -97,7 +98,7 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title.
-- Python's vulnerability lookup is not ported yet. Neither is reading other files of the repository during a review.
+- Mira does not read other source files of the repository during a review yet.
 
 ## Guide reviews
 
@@ -285,6 +286,23 @@ duplicate one the repository already uses.
 - Set `review.dependency_overlap: false` in the YAML, or turn it off in the
   dashboard, to skip it.
 - Unlike Python, it uses the review model rather than the indexing model.
+
+### Vulnerability lookup
+
+As in Python, Mira looks up the packages a pull request adds or updates on
+[OSV.dev](https://osv.dev) and comments on those with known vulnerabilities. No
+model is involved. The names and versions of these packages leave your network,
+including those of private packages.
+
+- It reads `Cargo.toml`, `package.json`, `pyproject.toml`, `requirements*.txt`,
+  `composer.json` and `go.mod`. Unlike Python, it does not read lockfiles.
+- Cargo and npm packages are only looked up if the file names an exact version,
+  such as `=1.2.3` for Cargo. For Python and Composer ranges, Mira looks up the
+  version in the requirement and reports at most a warning.
+- An exact version with a critical or high advisory is a blocker. Anything else
+  is a warning.
+- A failed lookup is logged on stderr and does not make the review incomplete.
+- Set `review.osv_scan: false` in the YAML to skip it.
 
 ### Check findings before posting
 

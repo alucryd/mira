@@ -36,6 +36,8 @@ enum Command {
         bot_name: String,
         #[arg(long, default_value = "https://api.github.com")]
         github_api_url: String,
+        #[arg(long, default_value = "https://api.osv.dev")]
+        osv_api_url: String,
         /// Include private review text in the local JSON output.
         #[arg(long)]
         show_findings: bool,
@@ -95,6 +97,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             webhook_secret,
             bot_name,
             github_api_url,
+            osv_api_url,
             show_findings,
             publish,
             database_url,
@@ -109,6 +112,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
                 webhook_secret,
                 bot_name,
                 github_api_url,
+                osv_api_url,
                 show_findings,
                 publish,
                 database_url,
