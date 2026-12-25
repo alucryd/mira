@@ -1,6 +1,6 @@
 //! The dashboard's pages and its accounts, on the same rows as Python.
 use crate::{
-    Result, Shared,
+    Result, Shared, pages,
     store::{Store, User},
 };
 use axum::{
@@ -28,11 +28,11 @@ const NOBODY: &str = "pbkdf2$600000$00$00";
 /// Each password takes a CPU core for a moment, and anyone can try to sign in.
 static HASHING: Semaphore = Semaphore::const_new(2);
 
-type App = Arc<Shared>;
-type Reply = std::result::Result<Response, Failure>;
+pub(crate) type App = Arc<Shared>;
+pub(crate) type Reply = std::result::Result<Response, Failure>;
 
 /// Python uses `error` for accounts and `detail` elsewhere. The pages read both.
-struct Failure(StatusCode, &'static str, String);
+pub(crate) struct Failure(pub StatusCode, pub &'static str, pub String);
 
 fn refuse<T>(status: StatusCode, message: &str) -> std::result::Result<T, Failure> {
     Err(Failure(status, "error", message.into()))
@@ -75,7 +75,7 @@ where
     }
 }
 
-fn store(app: &App) -> Result<&Store> {
+pub(crate) fn store(app: &App) -> Result<&Store> {
     app.store.as_ref().ok_or("missing database")
 }
 
@@ -442,7 +442,7 @@ async fn setup(State(app): State<App>) -> Reply {
     Ok(Json(json!({"setup_complete":complete,"repo_count":repos})).into_response())
 }
 
-async fn missing() -> Failure {
+pub(crate) async fn missing() -> Failure {
     Failure(
         StatusCode::NOT_IMPLEMENTED,
         "detail",
@@ -451,7 +451,7 @@ async fn missing() -> Failure {
 }
 
 /// The API and the built pages in this directory.
-pub(crate) fn routes(app: App, pages: PathBuf) -> Router {
+pub(crate) fn routes(app: App, dist: PathBuf) -> Router {
     let admin = Router::new()
         .route("/api/auth/users", get(users).post(create_user))
         .route("/api/auth/users/{id}", delete(delete_user))
@@ -468,14 +468,15 @@ pub(crate) fn routes(app: App, pages: PathBuf) -> Router {
         .route("/api/setup/status", get(setup))
         .route("/api/{*rest}", any(missing))
         .merge(admin)
+        .merge(pages::routes())
         .route_layer(from_fn_with_state(app.clone(), signed_in))
         .route("/api/auth/login", post(login))
         // Not ported yet. The pages must not answer in its place.
         .route("/mcp", any(missing))
         .with_state(app);
     // Other paths are pages that the browser draws itself.
-    let index = ServeFile::new(pages.join("index.html"));
-    api.fallback_service(ServeDir::new(pages).fallback(index))
+    let index = ServeFile::new(dist.join("index.html"));
+    api.fallback_service(ServeDir::new(dist).fallback(index))
 }
 
 #[cfg(test)]

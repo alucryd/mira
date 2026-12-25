@@ -1,7 +1,9 @@
 """The dashboard's accounts must answer like Python and share its rows."""
 
 import hashlib
+import json
 import subprocess
+import time
 
 import httpx
 import pytest
@@ -10,6 +12,10 @@ from fastapi.testclient import TestClient
 from test_server import SECRET, serve  # noqa: F401
 
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
+from mira.dashboard.db import WebhookSkip
+from mira.index.pg_store import PgIndexStore
+from mira.index.store import ExternalRef, FileSummary, SymbolInfo
+from mira.review_outcome import ReviewOutcome
 
 PASSWORD = "synthetic"
 
@@ -206,7 +212,7 @@ def test_pages_and_unknown_paths(serve, clean, pages):  # noqa: F811
         for path in ("/%2e%2e/private.txt", "/assets/..%2f..%2fprivate.txt"):
             assert "canary" not in client.get(path).text
         # A page must never answer for the API.
-        for path in ("/api/version", "/api/stats", "/api/setup/status", "/api/nonsense"):
+        for path in ("/api/version", "/api/stats", "/api/repos/demo/repo", "/api/nonsense"):
             assert client.get(path).status_code == 401
         assert client.get("/mcp").status_code == 501
         assert client.get("/health").json() == {"status": "ok"}
@@ -218,7 +224,7 @@ def test_pages_and_unknown_paths(serve, clean, pages):  # noqa: F811
         assert form.status_code == 422 and "canary" not in form.text
 
         sign_in(client)
-        assert client.get("/api/stats").status_code == 501
+        assert client.get("/api/contributors").status_code == 501
         assert client.get("/api/setup/status").json() == {"setup_complete": False, "repo_count": 0}
         assert client.get("/api/version").json()["bot_name"] == "miracodeai"
         app.set_setting("bot_name", "acme")
@@ -244,3 +250,217 @@ def test_dashboard_is_off_unless_asked(serve, database, mira, pages, tmp_path): 
             timeout=20,
         )
         assert result.returncode != 0 and reason in result.stderr
+
+
+OUTCOME = json.loads(ReviewOutcome(None, 3, 2, 0, 1, "partial", "incomplete").to_json())
+OUTCOMES = [
+    OUTCOME | {"diagnostics": {"review_model": "private-canary"}},
+    OUTCOME | {"status": "complete"},
+    OUTCOME | {"version": 1.0},
+    OUTCOME | {"drafted": 2},
+    OUTCOME | {"drafted": 3, "delivered": True},
+    OUTCOME | {"delivered": 0, "unknown": 0, "status": "not_attempted", "coverage": "skipped"},
+    OUTCOME | {"coverage": "everything"},
+    {k: v for k, v in OUTCOME.items() if k != "drafted"},
+    [],
+    "",
+]
+POLICIES = {
+    "": '{"mode":"override","branches":[" dev* ","main"]}',
+    "2": '{"mode":"disable","branches":["stale"]}',
+    "3": '{"mode":"override","branches":[" "]}',
+    "4": "damaged",
+}
+
+
+@pytest.fixture
+def history(clean, monkeypatch, tmp_path):
+    """Rows for every page, and Python's dashboard on the same database."""
+    url, app = clean
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path / "indexes"))
+    from mira.dashboard import api
+
+    monkeypatch.setattr(api, "_app_db", app)
+    tables = [
+        "repos",
+        "files",
+        "symbols",
+        "imports",
+        "external_refs",
+        "review_events",
+        "review_comments",
+        "pr_replies",
+        "review_context",
+        "package_manifests",
+        "vulnerabilities",
+        "webhook_skips",
+    ]
+
+    def clear():
+        for table in tables:
+            app._exec(f"DELETE FROM {table}")
+
+    clear()
+    for suffix, policy in POLICIES.items():
+        app.register_repo("demo", f"repo{suffix}", 7)
+        app.set_repo_base_branch_policy("demo", f"repo{suffix}", policy)
+    app.set_repo_status("demo", "repo", "ready", files_indexed=3, bump_last_indexed=True)
+    app.set_repo_status("demo", "repo2", "failed", error="no access")
+    app.register_repo("group/sub", "app", platform="gitlab")
+    app.register_repo("demo", "repo", platform="gitlab")
+    now = int(time.time())
+    # The last one is not in the registry, so nothing may show it.
+    for owner in ("demo", "_gitlab/group/sub", "_gitlab/demo", "gone"):
+        repo = "app" if "sub" in owner else "repo"
+        slug = f"{owner.removeprefix('_gitlab/')}/{repo}"
+        store = PgIndexStore(owner, repo, url)
+        for path in ("src/b.py", "src/a.py", "Z.py"):
+            store.upsert_summary(
+                FileSummary(
+                    path,
+                    "python",
+                    f"{owner} é",
+                    [
+                        SymbolInfo("one", "function", "one()", ""),
+                        SymbolInfo("two", "class", "", ""),
+                    ],
+                    ["src/c.py"],
+                    external_refs=[ExternalRef(path, "docker_image", "x/y", "")],
+                    loc=12,
+                )
+            )
+        for i, stored in enumerate(OUTCOMES):
+            event = store.record_review(
+                i // 2 + 1,
+                f"Élan {i} 100%",
+                f"https://example.test/{slug}/pull/{i // 2 + 1}",
+                3,
+                1,
+                i % 2,
+                suggestions=1,
+                files_reviewed=2,
+                lines_changed=30,
+                tokens_used=2_000_000_000,
+                duration_ms=1500,
+                categories="bug, style,,bug" if i % 3 else "",
+                created_at=now - i * 5 * 86400 - len(owner),
+                author="ann",
+                author_avatar_url="https://example.test/ann.png",
+                reviewed_paths='["src/a.py"]' if i % 2 else "damaged",
+                outcome_json=json.dumps(stored) if stored != "" else "",
+            )
+            comment = {"path": "src/a.py", "line": 3, "severity": "4", "title": "T", "body": "B"}
+            store.add_review_comments(event.id, i // 2 + 1, event.pr_url, [comment])
+        store.record_reply(1, "", "bob", "Fixed", comment_path="src/a.py", in_reply_to_id=2**40)
+        store.upsert_review_context("Style", "Use tabs")
+        for path, version in [
+            ("package.json", "^1"),
+            ("package-lock.json", "1.2"),
+            ("b/package.json", "^1"),
+        ]:
+            names = ["React", "zod"] if path == "package.json" else ["react"]
+            found = [
+                {
+                    "name": n,
+                    "kind": "npm",
+                    "version": version,
+                    "is_dev": n == "zod",
+                    "file_path": path,
+                }
+                for n in names
+            ]
+            store.replace_manifest_packages(path, found)
+        for severity in ("low", "critical", "odd"):
+            found = [{"cve_id": f"CVE-{severity}", "summary": "S", "severity": severity}]
+            store.replace_vulnerabilities_for_package(f"p-{severity}", "npm", "1", found)
+    # Reading a time back from JSON can change its last digit.
+    for column in (
+        "review_context.created_at",
+        "review_context.updated_at",
+        "review_comments.created_at",
+        "pr_replies.created_at",
+        "vulnerabilities.last_seen_at",
+    ):
+        table, name = column.split(".")
+        app._exec(f"UPDATE {table} SET {name} = floor({name})")
+    app.record_webhook_skip(WebhookSkip(now, "github", "a/b", 3, "pull_request", "author", "bot"))
+    app.record_webhook_skip(WebhookSkip(now - 5, "gitlab", "a/b", None, "push", "branch", "x"))
+    server = FastAPI()
+    server.add_middleware(AuthMiddleware, db=app)
+    server.include_router(create_auth_router(app))
+    server.include_router(api.router)
+    yield url, lambda: TestClient(server)
+    clear()
+
+
+def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F811
+    url, connect = history
+    repo = "/api/repos/demo/repo"
+    nested = "/api/repos/group/sub/app"
+    paths = [
+        "/api/repos",
+        *(
+            f"{base}{view}"
+            for base in (repo, nested, "/api/repos/demo/repo2", "/api/repos/gone/repo")
+            for view in (
+                "",
+                "/reviews",
+                "/reviews?limit=2",
+                "/packages",
+                "/vulnerabilities",
+                "/context",
+                "/branch-policy",
+            )
+        ),
+        "/api/repos/demo/repo3/branch-policy",
+        "/api/repos/demo/repo4/branch-policy",
+        "/api/activity",
+        "/api/activity?limit=3",
+        "/api/activity?repo=demo/repo2",
+        "/api/activity?repo=group/sub/app&limit=4",
+        "/api/activity?q=%C3%A9LAN+BUG&limit=5",
+        "/api/activity?q=%231+sub/app",
+        "/api/activity?q=100%25",
+        "/api/activity?q=nothing_",
+        "/api/activity/skipped-webhooks",
+        "/api/activity/demo/repo/1",
+        "/api/activity/demo/repo/5",
+        "/api/activity/demo/repo/99",
+        "/api/activity/gone/repo/1",
+        *(f"/api/stats{period}" for period in ("", "?period=day", "?period=week", "?period=month")),
+        *(f"/api/stats/timeseries{p}" for p in ("", "?period=week", "?period=month")),
+        "/api/indexing/status",
+    ]
+
+    def normal(body, path):
+        if path.startswith("/api/stats"):
+            if isinstance(body, dict):
+                # Rust does not know relationships, and says so.
+                body.pop("total_edges"), body.pop("total_groups")
+            else:
+                for point in body:  # Shared with the totals, and ignored by the page.
+                    point.pop("duration_ms", None), point.pop("files_reviewed", None)
+        for row in body if isinstance(body, list) else [body]:
+            if row.get("last_indexed"):
+                row["last_indexed"] = row["last_indexed"][:26].ljust(26, "0")
+        return body
+
+    with serve(database=url, pages=pages) as sim, rust_client(sim)() as rust, connect() as python:
+        sign_in(rust)
+        sign_in(python)
+        for path in paths:
+            ours, theirs = rust.get(path), python.get(path)
+            assert ours.status_code == theirs.status_code, path
+            assert "canary" not in ours.text, path
+            assert normal(ours.json(), path) == normal(theirs.json(), path), path
+        assert len(rust.get(f"{repo}/reviews").json()) == len(OUTCOMES)
+        assert rust.get(f"{repo}/reviews").json()[0]["outcome"]["delivered"] == 2
+        assert rust.get("/api/stats").json()["total_edges"] is None
+        # Views that are not ported must not look like empty repositories.
+        for view in ("files", "blast-radius", "review-logs", "learned-rules"):
+            assert rust.get(f"{repo}/{view}").status_code == 501
+        assert rust.put(f"{repo}/branch-policy", json={}).status_code == 501
+        assert rust.post("/api/repos/sync").status_code == 501
+        # The page asks to keep or delete data, which only Python can do.
+        assert rust.get("/api/uninstalls/pending").status_code == 501

@@ -46,12 +46,17 @@ fn priority(file: &File) -> i32 {
     risk * 250 + change + file.changes().min(250) as i32
 }
 
+/// Whether a file holds resolved package versions.
+pub fn is_lockfile(path: &str) -> bool {
+    static LOCKFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&DATA.lockfile).unwrap());
+    LOCKFILE.is_match(path)
+}
+
 fn manifest(file: &File) -> bool {
     static MANIFEST: LazyLock<RegexSet> = LazyLock::new(|| RegexSet::new(&DATA.manifests).unwrap());
-    static LOCKFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&DATA.lockfile).unwrap());
     matches!(file.change, Change::Added | Change::Modified)
         && MANIFEST.is_match(&file.path)
-        && !LOCKFILE.is_match(&file.path)
+        && !is_lockfile(&file.path)
 }
 
 pub(super) struct Selection {

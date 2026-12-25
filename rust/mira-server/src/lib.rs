@@ -6,6 +6,7 @@ mod dispatch;
 mod github;
 mod learn;
 mod model;
+mod pages;
 mod resolve;
 mod settings;
 mod stats;

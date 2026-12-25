@@ -21,6 +21,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use operator::instruct;
 pub use packages::Package;
 pub use prompt::{ChangedFile, release_notes, summarize};
+pub use select::is_lockfile;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;

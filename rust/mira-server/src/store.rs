@@ -29,7 +29,7 @@ use std::{
 const PLATFORM: &str = "github";
 
 pub(crate) struct Store {
-    pool: PgPool,
+    pub pool: PgPool,
 }
 
 #[derive(Default)]
@@ -121,7 +121,7 @@ pub(crate) struct Record {
 }
 
 // Messages can quote stored values, so log only the SQLSTATE.
-fn failed(error: sqlx::Error) -> &'static str {
+pub(crate) fn failed(error: sqlx::Error) -> &'static str {
     match &error {
         sqlx::Error::Database(e) => {
             eprintln!("Mira database error {}", e.code().unwrap_or_default());
@@ -151,7 +151,7 @@ fn severity(s: Severity) -> &'static str {
     }
 }
 
-fn now() -> Result<f64> {
+pub(crate) fn now() -> Result<f64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|t| t.as_secs_f64())
@@ -180,8 +180,11 @@ impl Store {
             "SELECT owner, repo, title, content, updated_at FROM review_context LIMIT 0",
             "SELECT title, content, enabled, updated_at FROM global_rules LIMIT 0",
             "SELECT key, value FROM settings LIMIT 0",
-            "SELECT owner, repo, name FROM package_manifests LIMIT 0",
-            "SELECT platform, owner, repo, base_branch_policy FROM repos LIMIT 0",
+            "SELECT id, owner, repo, name, kind, version, file_path, is_dev FROM package_manifests LIMIT 0",
+            "SELECT platform, owner, repo, status, index_mode, files_indexed, file_count_estimate, installation_id, error, last_indexed_at, base_branch_policy FROM repos LIMIT 0",
+            "SELECT owner, repo, path, language, summary, loc FROM files LIMIT 0",
+            "SELECT owner, repo, package_name, package_version, cve_id, severity, last_seen_at FROM vulnerabilities LIMIT 0",
+            "SELECT created_at, platform, repository, pr_number, event, filter_name, reason FROM webhook_skips LIMIT 0",
             "SELECT owner, repo, pr_number, comment_category, signal, actor, pr_author FROM feedback_events LIMIT 0",
             "SELECT owner, repo, pr_number, author_avatar_url, github_comment_id, in_reply_to_id FROM pr_replies LIMIT 0",
             "SELECT owner, repo, pr_number, author, author_avatar_url, reviewed_paths, outcome_json FROM review_events LIMIT 0",

@@ -278,9 +278,10 @@ requests**, **Pull request reviews** and **Pushes**.
 
 ## Try the dashboard
 
-The Rust server can serve the built dashboard and sign people in. **Most pages do
-not work yet.** Keep the Python server running for them. Set `MIRA_UI_DIST` to the
-built pages and `DATABASE_URL` to the shared database.
+The Rust server can serve the built dashboard, sign people in and show
+repositories, reviews, activity and statistics. **Settings, rules, contributors and
+other pages do not work yet.** Keep the Python server running for them. Set
+`MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
 
 ```bash
 (cd ui/mira && npm ci && npm run build)
@@ -290,8 +291,16 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - Signing in, sessions, themes, password changes, user management and MCP keys work
   and share Python's rows. Someone signed in to one server is signed in to the other
   if both use the same host name.
+- The overview, the activity page, the list of repositories and each repository's
+  details only read the database. Changing a branch policy or review context,
+  indexing and the blast radius still need Python.
+- The overview always shows 0 repository relationships, because Rust does not
+  compute them yet. It does not show indexing in progress on the Python server.
+- New and uninstalled repositories do not ask what to do. Python still does.
+- Webhooks that Rust skips are not listed under skipped webhooks. Python's are.
 - Everything else under `/api/` answers 501, and so does `/mcp`. The pages do not
-  always show that as an error. **They can look empty**, as if there were no reviews.
+  always show that as an error. **They can look empty**, as if there were no rules or
+  vulnerabilities.
 - Without `MIRA_UI_DIST` the server only takes webhooks, so an existing deployment
   does not start to offer a sign-in page. Unlike Python, it does not look for the
   pages elsewhere.
