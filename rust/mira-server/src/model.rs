@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Output budget for one more try after a reply was cut off.
 const RETRY_TOKENS: u32 = 16384;
@@ -79,7 +79,12 @@ pub(crate) struct Model {
     refused: Arc<Mutex<HashSet<(String, String)>>>,
     /// Lower output budgets that endpoints asked for, by model.
     budgets: Arc<Mutex<HashMap<String, u32>>>,
+    /// Models the endpoint offers and when we asked, for the dashboard.
+    catalog: Arc<tokio::sync::Mutex<Option<(Instant, Catalog)>>>,
 }
+
+/// Names and labels, or nothing if the endpoint did not say.
+type Catalog = Option<Arc<[(String, String)]>>;
 
 /// Why a request failed. Only locally constructed reasons, never upstream text.
 struct Refusal {
@@ -260,7 +265,59 @@ impl Model {
             provider,
             refused: Arc::default(),
             budgets: Arc::default(),
+            catalog: Arc::default(),
         })
+    }
+
+    /// OpenRouter routes on the vendor in a model's name.
+    pub fn is_openrouter(&self) -> bool {
+        self.provider["model_prefix"] == "keep"
+    }
+
+    /// The endpoint's models. Asks again after an hour, or a minute if it failed.
+    pub async fn catalog(&self) -> Catalog {
+        let mut cached = self.catalog.lock().await;
+        if let Some((asked, models)) = &*cached {
+            let keep = if models.is_some() { 3600 } else { 60 };
+            if asked.elapsed() < Duration::from_secs(keep) {
+                return models.clone();
+            }
+        }
+        let models = match self.list().await {
+            Ok(models) => Some(models.into()),
+            Err(reason) => {
+                eprintln!("Mira could not list the models: {reason}");
+                None
+            }
+        };
+        *cached = Some((Instant::now(), models.clone()));
+        models
+    }
+
+    async fn list(&self) -> Result<Vec<(String, String)>> {
+        let url = format!("{}/models", self.settings.base_url.trim_end_matches('/'));
+        let mut request = self.http.get(url).timeout(Duration::from_secs(10));
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(|_| "request failed")?;
+        if !response.status().is_success() {
+            return Err("the endpoint refused");
+        }
+        let body = limited_body(response, 16 * 1024 * 1024).await?;
+        let body: Value = serde_json::from_slice(&body).map_err(|_| "invalid reply")?;
+        let models = body["data"].as_array().ok_or("invalid reply")?;
+        // Reviews need tools. Only OpenRouter says which models have them.
+        let usable = |m: &&Value| {
+            let tools = m["supported_parameters"].as_array();
+            !self.is_openrouter() || tools.is_some_and(|t| t.iter().any(|p| p == "tools"))
+        };
+        let models = models.iter().filter(usable).filter_map(|m| {
+            let name = m["id"].as_str()?;
+            let label = m["name"].as_str().filter(|s| !s.is_empty());
+            Some((name.to_owned(), label.unwrap_or(name).to_owned()))
+        });
+        Ok(models.collect())
     }
 
     /// Apply the dashboard's choices. Empty means unset.

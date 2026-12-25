@@ -98,6 +98,8 @@ class Services(BaseHTTPRequestHandler):
         sim.gets.append((self.path, self.headers.get("Authorization")))
         if self.path == "/app":
             return self.send(200, {"slug": "acme-reviewer"})
+        if self.path == "/v1/models":
+            return self.send(200, {"data": [{"id": "small"}, {"id": "Big", "name": "a big one"}]})
         if self.path.startswith("/v1/vulns/"):
             assert self.headers.get("Authorization") is None
             advisory = sim.advisories.get(self.path.rsplit("/", 1)[1])

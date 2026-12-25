@@ -119,7 +119,13 @@ function AppShell() {
           !cancelled &&
           repos.some((r) => r.status === "pending" && r.index_mode !== "none")
         ) {
-          setShowInstallPopup(true)
+          // A server that cannot index has no estimate. The popup's buttons
+          // would not work there.
+          const canIndex = await api.getCostEstimate().then(
+            () => true,
+            () => false,
+          )
+          if (!cancelled && canIndex) setShowInstallPopup(true)
         }
 
         // Show uninstall popup if any pending uninstalls

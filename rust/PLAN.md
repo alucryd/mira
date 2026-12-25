@@ -228,8 +228,13 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   compared with Python on the same rows. Relationship counts wait for milestone 6.
 - Done. Reviewers, review health and contributor details, for admins. Not ported,
   because no page asks for them: `/api/contributors`, its `/summary` and
-  `/backfill/status`, and `/api/review-insights/open-prs`. Next are settings, rules
-  and learned rules, then `/api/events`. Record the webhooks Rust skips as Python does.
+  `/backfill/status`, and `/api/review-insights/open-prs`.
+- Done. Settings, models, global and repository rules, learned rules and branch
+  policies, compared with Python. Rust checks settings against
+  [a copy](mira-server/src/options.json) of Python's defaults and limits, and a test
+  fails when they differ. Not ported, because no page asks for it:
+  `/api/repos/{owner}/{repo}/learned-rules`. Next is `/api/events`. Record the
+  webhooks Rust skips as Python does. Outgoing webhooks follow once Rust sends them.
 - Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
   Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
   streaming. Keep API errors out of the SPA fallback. Verify admin-only

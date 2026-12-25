@@ -38,7 +38,7 @@ pub(crate) struct Policy {
     overrides: HashMap<String, GlobSet>,
 }
 
-fn patterns(list: &[String]) -> Result<GlobSet> {
+pub(crate) fn patterns(list: &[String]) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for p in list {
         let p = p.trim();

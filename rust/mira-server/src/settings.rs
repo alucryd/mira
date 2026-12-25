@@ -45,7 +45,7 @@ pub(crate) struct Settings {
 }
 
 /// Maps merge key by key. Anything else is replaced.
-fn merge(base: &mut Value, over: Value) {
+pub(crate) fn merge(base: &mut Value, over: Value) {
     match (base, over) {
         (Value::Object(base), Value::Object(over)) => {
             for (key, value) in over {

@@ -1,0 +1,290 @@
+{
+  "defaults": {
+    "filter": {
+      "confidence_threshold": 0.7,
+      "category_confidence_thresholds": {},
+      "max_comments": 5,
+      "min_severity": "nitpick",
+      "exclude_patterns": [
+        "*.lock",
+        "*.lockb",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "Pipfile.lock",
+        "poetry.lock",
+        "go.sum",
+        "*.min.js",
+        "*.min.css",
+        "*.map",
+        "*.svg",
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.ico",
+        "*.woff",
+        "*.woff2",
+        "*.ttf",
+        "*.eot",
+        "*.pdf",
+        "*.zip",
+        "*.tar.gz"
+      ],
+      "exclude_deleted": true,
+      "max_files": 50,
+      "allowed_authors": [],
+      "blocked_authors": [],
+      "allowed_base_branches": [],
+      "allowed_base_branch_overrides": {}
+    },
+    "review": {
+      "context_lines": 3,
+      "max_diff_size": 250000,
+      "max_file_size": 50000,
+      "max_chunks_per_review": 5,
+      "include_summary": true,
+      "show_unverified_findings": false,
+      "focus_only_on_problems": false,
+      "min_merge_confidence": 0,
+      "walkthrough": true,
+      "walkthrough_sequence_diagram": true,
+      "pr_summary": "disable",
+      "code_context": true,
+      "python_call_verification": false,
+      "context_token_budget": 8000,
+      "max_concurrent_reviews": 0,
+      "max_concurrent_chunks": 5,
+      "ensemble_runs": 1,
+      "ensemble_temperature": 0.3,
+      "self_critique": true,
+      "security_pass": true,
+      "security_agentic": true,
+      "osv_scan": true,
+      "secrets_scan": true,
+      "agentic_tools": true,
+      "agentic_max_hops": 10,
+      "second_look": false,
+      "jit_java_go": true,
+      "blast_radius": true,
+      "dependency_overlap": true,
+      "overlap": {
+        "enabled": true,
+        "max_candidates": 20,
+        "confidence_floor": 0.6,
+        "title_similarity_threshold": 0.4
+      },
+      "auto_resolve_conversations": true,
+      "review_on_synchronize": true,
+      "custom_instructions": ""
+    }
+  },
+  "limits": {
+    "filter": {
+      "type": "object",
+      "fields": {
+        "confidence_threshold": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "category_confidence_thresholds": {
+          "type": "object",
+          "values": {
+            "type": "number"
+          }
+        },
+        "max_comments": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "min_severity": {
+          "type": "string"
+        },
+        "exclude_patterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exclude_deleted": {
+          "type": "boolean"
+        },
+        "max_files": {
+          "type": "integer"
+        },
+        "allowed_authors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "blocked_authors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_base_branches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_base_branch_overrides": {
+          "type": "object",
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "fields": {
+        "context_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_diff_size": {
+          "type": "integer"
+        },
+        "max_file_size": {
+          "type": "integer"
+        },
+        "max_chunks_per_review": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "include_summary": {
+          "type": "boolean"
+        },
+        "show_unverified_findings": {
+          "type": "boolean"
+        },
+        "focus_only_on_problems": {
+          "type": "boolean"
+        },
+        "min_merge_confidence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5
+        },
+        "walkthrough": {
+          "type": "boolean"
+        },
+        "walkthrough_sequence_diagram": {
+          "type": "boolean"
+        },
+        "pr_summary": {
+          "type": "string",
+          "enum": [
+            "disable",
+            "append",
+            "replace"
+          ]
+        },
+        "code_context": {
+          "type": "boolean"
+        },
+        "python_call_verification": {
+          "type": "boolean"
+        },
+        "context_token_budget": {
+          "type": "integer"
+        },
+        "max_concurrent_reviews": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "max_concurrent_chunks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "ensemble_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "ensemble_temperature": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "self_critique": {
+          "type": "boolean"
+        },
+        "security_pass": {
+          "type": "boolean"
+        },
+        "security_agentic": {
+          "type": "boolean"
+        },
+        "osv_scan": {
+          "type": "boolean"
+        },
+        "secrets_scan": {
+          "type": "boolean"
+        },
+        "agentic_tools": {
+          "type": "boolean"
+        },
+        "agentic_max_hops": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 30
+        },
+        "second_look": {
+          "type": "boolean"
+        },
+        "jit_java_go": {
+          "type": "boolean"
+        },
+        "blast_radius": {
+          "type": "boolean"
+        },
+        "dependency_overlap": {
+          "type": "boolean"
+        },
+        "overlap": {
+          "type": "object",
+          "fields": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "max_candidates": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "confidence_floor": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0
+            },
+            "title_similarity_threshold": {
+              "type": "number",
+              "minimum": 0.0,
+              "maximum": 1.0
+            }
+          }
+        },
+        "auto_resolve_conversations": {
+          "type": "boolean"
+        },
+        "review_on_synchronize": {
+          "type": "boolean"
+        },
+        "custom_instructions": {
+          "type": "string",
+          "maxLength": 4000
+        }
+      }
+    }
+  }
+}

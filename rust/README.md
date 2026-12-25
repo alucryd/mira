@@ -142,7 +142,7 @@ limit is 4,000 characters. As in Python, the prompt tells the model that these
 instructions never change which findings it reports.
 
 With the [shared database](#share-review-history-with-python), each review also
-follows what is set in the Python dashboard.
+follows what is set in the dashboard, served by either server.
 
 - Custom instructions on the [Settings page](#change-settings-in-the-dashboard)
   replace the ones in the YAML.
@@ -158,7 +158,7 @@ Rules come on top of `llm.max_context_tokens`, so leave room for long ones.
 ## Change settings in the dashboard
 
 With the [shared database](#share-review-history-with-python), values set in the
-Python dashboard replace those in the deployment YAML.
+dashboard replace those in the deployment YAML. Either server can save them.
 
 - **Settings page:** every `filter` and `review` option Rust supports. Lists
   replace the YAML's list. Endpoints, credentials and `commands` come only from
@@ -279,8 +279,10 @@ requests**, **Pull request reviews** and **Pushes**.
 ## Try the dashboard
 
 The Rust server can serve the built dashboard, sign people in and show
-repositories, reviews, activity, statistics and reviewers. **Settings, rules and
-other pages do not work yet.** Keep the Python server running for them. Set
+repositories, reviews, activity, statistics and reviewers. Admins can change
+settings, models, rules and branch policies. **Indexing, packages across
+repositories, relationships and outgoing webhooks do not work yet.** Keep the
+Python server running for them. Set
 `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
 
 ```bash
@@ -292,8 +294,16 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   and share Python's rows. Someone signed in to one server is signed in to the other
   if both use the same host name.
 - The overview, the activity page, the list of repositories and each repository's
-  details only read the database. Changing a branch policy or review context,
-  indexing and the blast radius still need Python.
+  details read the database. Indexing and the blast radius still need Python.
+- Settings, models, global and repository rules, learned rules and branch policies
+  can be changed by admins. Anyone signed in can suggest a learned rule, which waits
+  for an admin. Give both servers the same `filter`, `review` and `llm` settings in
+  their YAML, or each shows its own defaults.
+- Saving settings or a branch policy fails if Rust could not use the value in a
+  review, for example an invalid branch pattern. Python accepts some of these.
+- The API style can be saved for Python, but Rust always uses Chat Completions.
+- The list of models comes from `{llm.base_url}/models`. If that fails, Mira offers
+  the models it knows.
 - The overview always shows 0 repository relationships, because Rust does not
   compute them yet. It does not show indexing in progress on the Python server.
 - The reviewers page and each contributor's details work for admins. Refreshing them
@@ -301,12 +311,13 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - New and uninstalled repositories do not ask what to do. Python still does.
 - Webhooks that Rust skips are not listed under skipped webhooks. Python's are.
 - Everything else under `/api/` answers 501, and so does `/mcp`. The pages do not
-  always show that as an error. **They can look empty**, as if there were no rules or
+  always show that as an error. **They can look empty**, as if there were no
   vulnerabilities.
 - Without `MIRA_UI_DIST` the server only takes webhooks, so an existing deployment
   does not start to offer a sign-in page. Unlike Python, it does not look for the
   pages elsewhere.
-- Signing in and account changes write to the database even without `--publish`.
+- Signing in and everything people change in the dashboard write to the database
+  even without `--publish`.
 - Python creates the first admin and its password.
 - Behind HTTPS, have the proxy set `X-Forwarded-Proto` so the cookie is `Secure`.
 

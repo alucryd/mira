@@ -3,6 +3,7 @@
 use crate::{
     Result,
     dashboard::{App, Failure, Reply, missing, store},
+    rules,
     store::{Store, failed, now},
 };
 use axum::{
@@ -141,9 +142,13 @@ fn review(row: &Value) -> Map<String, Value> {
     shown
 }
 
-/// The stored branch policy, or nothing if it is unset or damaged.
-fn policy(stored: &str) -> Option<Value> {
-    let data: Value = serde_json::from_str(stored).ok()?;
+/// Null if the stored text is damaged.
+fn parsed(stored: &str) -> Value {
+    serde_json::from_str(stored).unwrap_or_default()
+}
+
+/// A branch policy, or nothing if it is unset or damaged.
+pub(crate) fn policy(data: &Value) -> Option<Value> {
     let mode = data["mode"].as_str()?;
     let branches = match mode {
         "override" => data["branches"]
@@ -170,9 +175,13 @@ async fn repos(State(app): State<App>) -> Reply {
 }
 
 /// The storage owner, branch policy and last indexing of a repository.
-type Registered = (String, String, Option<String>);
+pub(crate) type Registered = (String, String, Option<String>);
 
-async fn registered(store: &Store, owner: &str, repo: &str) -> Result<Option<Registered>> {
+pub(crate) async fn registered(
+    store: &Store,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<Registered>> {
     // The same name can exist on several platforms.
     let query = query_as(concat!(
         "SELECT ",
@@ -200,6 +209,7 @@ fn split(path: &str) -> Option<(&str, &str, &str)> {
             | "packages"
             | "vulnerabilities"
             | "context"
+            | "rules"
             | "branch-policy"
             // Not ported yet.
             | "blast-radius"
@@ -209,7 +219,6 @@ fn split(path: &str) -> Option<(&str, &str, &str)> {
             | "files"
             | "learned-rules"
             | "review-logs"
-            | "rules"
     );
     match rest.rsplit_once('/') {
         Some((owner, repo)) if view => Some((owner, repo, last)),
@@ -228,7 +237,7 @@ async fn repo(
     let store = store(&app)?;
     let found = registered(store, owner, repo).await?;
     if view == "branch-policy" {
-        let policy = found.and_then(|(_, stored, _)| policy(&stored));
+        let policy = found.and_then(|(_, stored, _)| policy(&parsed(&stored)));
         let policy = policy.unwrap_or_else(|| json!({"mode":"inherit","branches":[]}));
         return Ok(Json(policy).into_response());
     }
@@ -246,7 +255,7 @@ async fn repo(
             let body = json!({"owner":owner,"repo":repo,"file_count":files.len(),
                 "symbols_count":count("symbols"),"imports_count":count("imports"),
                 "external_refs_count":refs,"lines_count":lines,"last_indexed":indexed,
-                "base_branch_policy":policy(&branches),"files":files});
+                "base_branch_policy":policy(&parsed(&branches)),"files":files});
             return Ok(Json(body).into_response());
         }
         "reviews" => {
@@ -272,13 +281,18 @@ async fn repo(
             );
             read(query.bind(&key).bind(repo).fetch_all(&store.pool)).await?
         }
-        "context" => {
+        "context" | "rules" => {
             let query = query_scalar(
                 "SELECT jsonb_build_object('id', id, 'title', title, 'content', content, \
                  'created_at', created_at, 'updated_at', updated_at) FROM review_context \
                  WHERE owner=$1 AND repo=$2 ORDER BY updated_at DESC",
             );
-            read(query.bind(&key).bind(repo).fetch_all(&store.pool)).await?
+            let mut rows: Vec<Value> =
+                read(query.bind(&key).bind(repo).fetch_all(&store.pool)).await?;
+            if view == "rules" {
+                rows.iter_mut().for_each(|row| row["enabled"] = json!(true));
+            }
+            rows
         }
         _ => return Err(missing().await),
     };
@@ -551,7 +565,14 @@ async fn indexing() -> Response {
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/repos", get(repos))
-        .route("/api/repos/{*path}", get(repo).fallback(missing))
+        .route(
+            "/api/repos/{*path}",
+            get(repo)
+                .post(rules::create)
+                .put(rules::update)
+                .delete(rules::remove)
+                .fallback(missing),
+        )
         .route("/api/activity", get(activity))
         .route("/api/activity/skipped-webhooks", get(skipped))
         .route("/api/activity/{owner}/{repo}/{number}", get(pull_request))

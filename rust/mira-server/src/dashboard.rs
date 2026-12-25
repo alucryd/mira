@@ -1,6 +1,6 @@
 //! The dashboard's pages and its accounts, on the same rows as Python.
 use crate::{
-    Result, Shared, insights, pages,
+    Result, Shared, admin, insights, pages, rules,
     store::{Store, User},
 };
 use axum::{
@@ -59,7 +59,7 @@ impl From<&'static str> for Failure {
 
 /// A JSON body. It needs the JSON content type, which a form on another site
 /// cannot send.
-struct Body<T>(T);
+pub(crate) struct Body<T>(pub T);
 
 impl<S: Send + Sync, T> FromRequest<S> for Body<T>
 where
@@ -176,7 +176,7 @@ async fn admins(request: Request, next: Next) -> Reply {
     }
 }
 
-fn done() -> Reply {
+pub(crate) fn done() -> Reply {
     Ok(Json(json!({"ok":true})).into_response())
 }
 
@@ -452,11 +452,12 @@ pub(crate) async fn missing() -> Failure {
 
 /// The API and the built pages in this directory.
 pub(crate) fn routes(app: App, dist: PathBuf) -> Router {
-    let admin = Router::new()
+    let admins_only = Router::new()
         .route("/api/auth/users", get(users).post(create_user))
         .route("/api/auth/users/{id}", delete(delete_user))
         .route("/api/auth/users/{id}/password", post(reset_password))
         .merge(insights::routes())
+        .merge(admin::routes())
         .route_layer(axum::middleware::from_fn(admins));
     let api = Router::new()
         .route("/api/auth/logout", post(logout))
@@ -468,7 +469,9 @@ pub(crate) fn routes(app: App, dist: PathBuf) -> Router {
         .route("/api/version", get(version))
         .route("/api/setup/status", get(setup))
         .route("/api/{*rest}", any(missing))
-        .merge(admin)
+        .merge(admins_only)
+        .merge(admin::model_routes())
+        .merge(rules::routes())
         .merge(pages::routes())
         .route_layer(from_fn_with_state(app.clone(), signed_in))
         .route("/api/auth/login", post(login))

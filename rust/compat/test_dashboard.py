@@ -4,6 +4,7 @@ import hashlib
 import json
 import subprocess
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -11,6 +12,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from test_server import SECRET, serve  # noqa: F401
 
+from mira import config
+from mira.config import FilterConfig, ReviewConfig
 from mira.dashboard.auth import AuthMiddleware, create_auth_router
 from mira.dashboard.db import WebhookSkip
 from mira.index.pg_store import PgIndexStore
@@ -37,7 +40,9 @@ def clean(database):
     app._exec("DELETE FROM users WHERE username <> 'admin'")
     app._exec("DELETE FROM sessions")
     app._exec("DELETE FROM mcp_api_keys")
-    app._exec("DELETE FROM settings WHERE key IN ('bot_name', 'setup_complete')")
+    app._exec(
+        "DELETE FROM settings WHERE key IN ('bot_name', 'setup_complete', 'global_review_overrides', 'indexing_model', 'review_model', 'security_model', 'indexing_temperature', 'review_thinking_mode', 'api_style')"
+    )
     app.update_password(1, PASSWORD)
     app.set_user_theme(1, "dark")
 
@@ -224,7 +229,7 @@ def test_pages_and_unknown_paths(serve, clean, pages):  # noqa: F811
         assert form.status_code == 422 and "canary" not in form.text
 
         sign_in(client)
-        assert client.get("/api/settings/models").status_code == 501
+        assert client.get("/api/indexing/estimate").status_code == 501
         assert client.get("/api/setup/status").json() == {"setup_complete": False, "repo_count": 0}
         assert client.get("/api/version").json()["bot_name"] == "miracodeai"
         app.set_setting("bot_name", "acme")
@@ -292,6 +297,8 @@ def history(clean, monkeypatch, tmp_path):
         "review_comments",
         "pr_replies",
         "review_context",
+        "learned_rules",
+        "global_rules",
         "package_manifests",
         "vulnerabilities",
         "webhook_skips",
@@ -410,6 +417,7 @@ def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F81
                 "/packages",
                 "/vulnerabilities",
                 "/context",
+                "/rules",
                 "/branch-policy",
             )
         ),
@@ -460,7 +468,6 @@ def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F81
         # Views that are not ported must not look like empty repositories.
         for view in ("files", "blast-radius", "review-logs", "learned-rules"):
             assert rust.get(f"{repo}/{view}").status_code == 501
-        assert rust.put(f"{repo}/branch-policy", json={}).status_code == 501
         assert rust.post("/api/repos/sync").status_code == 501
         # The page asks to keep or delete data, which only Python can do.
         assert rust.get("/api/uninstalls/pending").status_code == 501
@@ -571,3 +578,263 @@ def test_insights_answer_like_python(serve, history, people, pages):  # noqa: F8
             assert rust.request(method, f"/api/contributors{path}").status_code == 501
         clear()
         compare()
+
+
+def limits(schema, shared):
+    """The part of a Pydantic schema that Rust checks."""
+    if "$ref" in schema:
+        schema = shared[schema["$ref"].rsplit("/", 1)[1]]
+    names = ("type", "minimum", "maximum", "maxLength", "enum")
+    # Rust must learn any other kind of limit before Python uses it.
+    known = {*names, "title", "description", "default", "$defs", "properties", "items"}
+    assert schema.keys() <= known | {"additionalProperties"}, schema
+    found = {name: schema[name] for name in names if name in schema}
+    if "items" in schema:
+        found["items"] = limits(schema["items"], shared)
+    if isinstance(schema.get("additionalProperties"), dict):
+        found["values"] = limits(schema["additionalProperties"], shared)
+    if "properties" in schema:
+        fields = schema["properties"].items()
+        found["fields"] = {name: limits(field, shared) for name, field in fields}
+    return found
+
+
+def test_setting_limits_match_python():
+    """Rust reads a copy. Print `expected` as JSON to replace it."""
+    expected = {"defaults": {}, "limits": {}}
+    for name, model in (("filter", FilterConfig), ("review", ReviewConfig)):
+        schema = model.model_json_schema()
+        expected["limits"][name] = limits(schema, schema.get("$defs", {}))
+        expected["defaults"][name] = model().model_dump(mode="json")
+    copy = Path(__file__).parents[1] / "mira-server/src/options.json"
+    assert json.loads(copy.read_text()) == expected
+
+
+def same_errors(status, body):
+    """Validation messages are written differently, but name the same field."""
+    if status == 422:
+        return "invalid"
+    if isinstance(body, dict) and isinstance(body.get("detail"), dict):
+        return body["detail"].get("field")
+    if isinstance(body, dict) and status == 400:
+        return "refused"
+    return body
+
+
+def rules_journey(connect, app):
+    """Every change to rules and policies, as an admin and as two members."""
+    for name in ("ann", "bob"):
+        app.create_user(name, PASSWORD)
+    seen = []
+    ids = {}
+
+    def plain(value, table):
+        if isinstance(value, list):
+            return [plain(v, table) for v in value]
+        if not isinstance(value, dict):
+            return value
+        rest = {k: v for k, v in value.items() if not k.endswith("_at")}
+        if "id" in rest:
+            rest["id"] = ids.setdefault((table, rest["id"]), len(ids))
+        return rest
+
+    with connect() as admin, connect() as ann, connect() as bob:
+        for client, name in ((admin, "admin"), (ann, "ann"), (bob, "bob")):
+            sign_in(client, name)
+
+        def call(client, method, path, body=None):
+            answer = client.request(method, path, json=body)
+            table = next((t for t in ("learned", "global") if t in path), "repository")
+            found = plain(answer.json(), table)
+            step = f"{len(seen)} {method} {body}"
+            seen.append((step, answer.status_code, same_errors(answer.status_code, found)))
+            return answer.json()
+
+        rule = {"title": "Tabs é", "content": "Use tabs"}
+        for repo in ("demo/repo", "group/sub/app"):
+            for kind in ("rules", "context"):
+                base = f"/api/repos/{repo}/{kind}"
+                call(ann, "POST", base, rule)
+                call(admin, "POST", base, {"title": "x"})
+                made = call(admin, "POST", base, rule)
+                changed = {"title": "New", "content": ""}
+                call(ann, "PUT", f"{base}/{made['id']}", changed)
+                call(admin, "PUT", f"{base}/{made['id']}", changed)
+                # A rule belongs to one repository.
+                call(admin, "PUT", f"/api/repos/demo/repo2/{kind}/{made['id']}", rule)
+                call(admin, "DELETE", f"/api/repos/demo/repo2/{kind}/{made['id']}")
+                call(admin, "PUT", f"{base}/999999", rule)
+                call(ann, "GET", base)
+                call(ann, "DELETE", f"{base}/{made['id']}")
+                call(admin, "DELETE", f"{base}/{made['id']}")
+                call(admin, "GET", base)
+            base = f"/api/repos/{repo}/branch-policy"
+            call(ann, "PUT", base, {"mode": "inherit"})
+            for body in (
+                {"mode": "override", "branches": ["main", "release/*"]},
+                {"mode": "override"},
+                {"mode": "override", "branches": []},
+                {"mode": "override", "branches": [" "]},
+                {"mode": "other"},
+                {},
+            ):
+                call(admin, "PUT", base, body)
+                call(admin, "GET", base)
+            call(admin, "PUT", base, {"mode": "inherit"})
+            call(admin, "GET", base)
+        call(admin, "POST", "/api/repos/gone/repo/rules", rule)
+        call(admin, "PUT", "/api/repos/gone/repo/branch-policy", {"mode": "inherit"})
+
+        base = "/api/rules/global"
+        call(ann, "POST", base, rule)
+        first = call(admin, "POST", base, rule)["id"]
+        call(admin, "POST", base, {"title": "Second", "content": "b"})
+        for client in (ann, admin):
+            call(client, "PUT", f"{base}/{first}", {"title": "First", "content": "c"})
+            call(client, "PATCH", f"{base}/{first}/toggle")
+            call(client, "GET", base)
+        for method, path in (("PUT", ""), ("PATCH", "/toggle"), ("DELETE", "")):
+            call(admin, method, f"{base}/999999{path}", rule)
+        call(ann, "DELETE", f"{base}/{first}")
+        call(admin, "DELETE", f"{base}/{first}")
+        call(admin, "GET", base)
+
+        for repo in ("demo/repo", "group/sub/app"):
+            base = f"/api/learned-rules/{repo}"
+            learned = {"rule_text": "Check é", "category": "bug", "path_pattern": "src/**"}
+            call(admin, "POST", base, {"rule_text": "By an admin"})
+            call(ann, "POST", base, {})
+            made = f"{base}/{call(ann, 'POST', base, learned)['id']}"
+            for client in (ann, bob, admin):
+                call(client, "GET", made)
+                call(client, "PUT", made, {**learned, "rule_text": "Changed"})
+            for path in ("approve", "reject"):
+                call(ann, "POST", f"{made}/{path}")
+                call(admin, "POST", f"{made}/{path}")
+                call(ann, "PUT", made, learned)
+                for client in (ann, bob, admin):
+                    call(client, "GET", made)
+            call(ann, "PATCH", f"{made}/active", {"active": False})
+            call(admin, "PATCH", f"{made}/active", {"active": False})
+            call(admin, "PATCH", f"{made}/active", {})
+            for query in ("", "?limit=1", "?status=rejected", "?status=odd", "?limit=-4"):
+                call(bob, "GET", f"/api/learned-rules{query}")
+            other = made.replace(repo, "demo/repo2")
+            for method, path in (("GET", ""), ("PUT", ""), ("DELETE", ""), ("POST", "/approve")):
+                call(admin, method, other + path, learned if method == "PUT" else None)
+            call(ann, "DELETE", made)
+            call(admin, "DELETE", made)
+            call(admin, "GET", made)
+        call(admin, "GET", "/api/learned-rules")
+        call(ann, "POST", "/api/learned-rules/gone/repo", {"rule_text": "x"})
+    return seen
+
+
+def test_rules_answer_like_python(serve, history, clean, pages):  # noqa: F811
+    url, connect = history
+    app = clean[1]
+    theirs = rules_journey(connect, app)
+    app._exec("DELETE FROM users WHERE username <> 'admin'")
+    for table in ("learned_rules", "global_rules"):
+        app._exec(f"DELETE FROM {table}")
+    with serve(database=url, pages=pages) as sim:
+        ours = rules_journey(rust_client(sim), app)
+    for mine, python in zip(ours, theirs, strict=True):
+        assert mine == python
+
+
+SETTINGS = [
+    {"filter": {"max_comments": 7}, "review": {"pr_summary": False, "unknown": 1}},
+    {"filter": {"allowed_base_branch_overrides": {"demo/repo": ["main"]}}},
+    {"filter": {"max_comments": 0}},
+    {"filter": {"confidence_threshold": 1.5}},
+    {"filter": {"confidence_threshold": "high"}},
+    {"filter": {"blocked_authors": ["a", 1]}},
+    {"filter": {"category_confidence_thresholds": {"bug": 0.5, "style": "x"}}},
+    {"filter": []},
+    {"review": {"pr_summary": "perhaps"}},
+    {"review": {"custom_instructions": "x" * 4001}},
+    {"review": {"overlap": {"max_candidates": 0}}},
+    {"llm": {"model": "x"}},
+    {},
+]
+
+
+def test_settings_answer_like_python(serve, history, clean, pages, monkeypatch, tmp_path):  # noqa: F811
+    url, connect = history
+    app = clean[1]
+    app.create_user("ann", PASSWORD)
+    models = {"indexing_model": " tiny ", "review_model": "local/big"}
+    changes = [
+        models,
+        {**models, "security_model": "guard", "indexing_temperature": 0.5},
+        {**models, "review_thinking_mode": "high", "api_style": "responses"},
+        {**models, "indexing_temperature": "omit"},
+        {**models, "indexing_temperature": None},
+        {**models, "indexing_temperature": -1},
+        {**models, "indexing_temperature": "warm"},
+        {**models, "review_thinking_mode": "huge"},
+        {**models, "api_style": "soap"},
+        {"review_model": "x"},
+        {"indexing_model": "", "review_model": ""},
+    ]
+    monkeypatch.setenv("TEST_MODEL_KEY", "model-key")
+    llm = {"indexing_model": "indexer", "indexing_temperature": 0.25}
+    with serve(database=url, pages=pages, llm=llm, filters={"max_comments": 9}) as sim:
+        monkeypatch.setattr(config, "_global_defaults", {})
+        config.set_global_defaults(tmp_path / "deployment.yaml")
+        monkeypatch.chdir(pages)
+        with rust_client(sim)() as rust, rust_client(sim)() as member, connect() as python:
+            for client, name in ((rust, "admin"), (member, "ann"), (python, "admin")):
+                sign_in(client, name)
+
+            def both(method, path, body=None):
+                answers = [c.request(method, path, json=body) for c in (rust, python)]
+                ours, theirs = [(a.status_code, a.json()) for a in answers]
+                assert (ours[0], same_errors(*ours)) == (theirs[0], same_errors(*theirs)), body
+                return ours[1]
+
+            def settings():
+                ours, theirs = [c.get("/api/admin/settings").json() for c in (rust, python)]
+                assert ours["overrides"] == theirs["overrides"]
+                for section in ("filter", "review"):
+                    assert ours["effective"][section] == theirs["effective"][section]
+                return ours
+
+            assert settings()["effective"]["filter"]["max_comments"] == 9
+            for overrides in SETTINGS:
+                both("PUT", "/api/admin/settings", {"overrides": overrides})
+                settings()
+            both("PUT", "/api/admin/settings", {"overrides": 3})
+            # Python stores this, but reviews in Rust could not use it.
+            bad = {"filter": {"category_confidence_thresholds": {"bug": 2}}}
+            refused = rust.put("/api/admin/settings", json={"overrides": bad})
+            assert refused.status_code == 400 and refused.json()["detail"]["message"]
+
+            assert both("GET", "/api/settings/models")["review_options"][0]["label"] == "a big one"
+            for change in changes:
+                both("PUT", "/api/settings/models", change)
+                both("GET", "/api/settings/models")
+            assert app.get_setting("setup_complete") == "true"
+
+            assert member.get("/api/settings/models").status_code == 200
+            assert member.put("/api/settings/models", json=models).status_code == 403
+            assert member.get("/api/admin/settings").status_code == 403
+            assert member.put("/api/admin/settings", json={"overrides": {}}).status_code == 403
+
+
+def test_models_without_a_list(serve, history, pages, monkeypatch, tmp_path):  # noqa: F811
+    """Both fall back to the models Mira knows."""
+    url, connect = history
+    llm = {"base_url": "http://127.0.0.1:9/v1"}
+    with serve(database=url, pages=pages, llm=llm) as sim, rust_client(sim)() as rust:
+        sim.expected_error = "Mira could not list the models"
+        monkeypatch.setattr(config, "_global_defaults", {})
+        config.set_global_defaults(tmp_path / "deployment.yaml")
+        monkeypatch.chdir(pages)
+        with connect() as python:
+            sign_in(rust)
+            sign_in(python)
+            ours, theirs = [c.get("/api/settings/models").json() for c in (rust, python)]
+    assert ours == theirs
+    assert ours["review_options"][0]["recommended"]

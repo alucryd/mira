@@ -137,7 +137,7 @@ fn int(n: impl TryInto<i32>) -> i32 {
 }
 
 /// PostgreSQL text cannot hold NUL, which a model may return.
-fn text(s: &str) -> String {
+pub(crate) fn text(s: &str) -> String {
     s.replace('\0', "")
 }
 
@@ -176,7 +176,7 @@ impl Store {
             .await
             .map_err(failed)?;
         for check in [
-            "SELECT owner, repo, rule_text, source_signal, category, path_pattern, sample_count, active, status FROM learned_rules LIMIT 0",
+            "SELECT owner, repo, rule_text, source_signal, category, path_pattern, sample_count, active, status, created_by FROM learned_rules LIMIT 0",
             "SELECT owner, repo, title, content, updated_at FROM review_context LIMIT 0",
             "SELECT title, content, enabled, updated_at FROM global_rules LIMIT 0",
             "SELECT key, value FROM settings LIMIT 0",
