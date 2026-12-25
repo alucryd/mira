@@ -73,13 +73,16 @@ export function SetupModal({
       }
     }
 
-    load()
+    // The dialog has no close button, so it must not stay open without data.
+    load().catch(() => {
+      if (!cancelled) onComplete()
+    })
     interval = setInterval(load, 2000)
     return () => {
       cancelled = true
       if (interval) clearInterval(interval)
     }
-  }, [open])
+  }, [open, onComplete])
 
   const handleStart = async () => {
     setSubmitting(true)

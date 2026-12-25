@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { BrowserRouter, Navigate, Route, Routes } from "react-router"
 
 import { DashboardLayout } from "@/components/dashboard/layout"
@@ -90,6 +90,7 @@ function SetupGuard({ children }: { children: React.ReactNode }) {
 function AppShell() {
   const { user } = useAuth()
   const [showInstallPopup, setShowInstallPopup] = useState(false)
+  const closeInstallPopup = useCallback(() => setShowInstallPopup(false), [])
   const [pendingUninstall, setPendingUninstall] = useState<{
     installation_id: number
     owner: string
@@ -176,7 +177,7 @@ function AppShell() {
       )}
       <SetupModal
         open={showInstallPopup && !pendingUninstall}
-        onComplete={() => setShowInstallPopup(false)}
+        onComplete={closeInstallPopup}
       />
       <DashboardLayout />
     </>
