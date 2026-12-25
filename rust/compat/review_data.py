@@ -7,7 +7,7 @@ from pathlib import Path
 from mira.analysis import severity
 from mira.config import FilterConfig
 from mira.core import engine, file_filter, file_types, priority
-from mira.index import manifests
+from mira.index import indexer, manifests
 from mira.llm.prompts import footguns
 from mira.security import secrets_scan
 
@@ -38,6 +38,8 @@ def vocabulary():
         "security_skip": engine._SECURITY_PASS_SKIP_PATTERNS,
         "security_tests": engine._SECURITY_TEST_SUFFIXES,
         "style": severity._STYLE_KEYWORDS,
+        "index_skip": indexer._SKIP_PATTERNS,
+        "unindexed": sorted(file_types._NON_INDEXABLE_LANGUAGES),
     }
 
 

@@ -1,5 +1,6 @@
 //! An offline development tool. No network, database, or model client.
 mod config;
+mod index;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ struct Args {
 struct Scenario {
     events: Vec<Event>,
     findings: Vec<Findings>,
+    index: Option<index::Sample>,
 }
 
 #[derive(Serialize)]
@@ -36,6 +38,8 @@ struct Report {
     review: config::ReviewPolicy,
     steps: Vec<Vec<Action>>,
     verdicts: Vec<Verdict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<serde_json::Value>,
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -67,6 +71,7 @@ fn run(args: Args) -> Result<(), String> {
             .iter()
             .map(|f| f.evaluate(minimum))
             .collect(),
+        index: scenario.index.map(index::replay).transpose()?,
         review,
     };
     let mut out = io::stdout().lock();

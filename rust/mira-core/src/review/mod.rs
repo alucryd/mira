@@ -21,6 +21,8 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 pub use operator::instruct;
 pub use packages::Package;
 pub use prompt::{ChangedFile, release_notes, summarize};
+pub(crate) use prompt::{REVIEW, language};
+pub(crate) use select::globs;
 pub use select::is_lockfile;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -29,7 +31,7 @@ use std::sync::LazyLock;
 const CLEAN: &str = "No issues found.";
 
 #[derive(Deserialize)]
-struct Vocabulary {
+pub(crate) struct Vocabulary {
     extensions: HashMap<String, String>,
     filenames: HashMap<String, String>,
     prefixes: Vec<(String, String)>,
@@ -50,8 +52,11 @@ struct Vocabulary {
     security_skip: Vec<String>,
     security_tests: Vec<String>,
     style: Vec<String>,
+    /// Files and languages that are never indexed.
+    pub index_skip: Vec<String>,
+    pub unindexed: Vec<String>,
 }
-static DATA: LazyLock<Vocabulary> = LazyLock::new(|| {
+pub(crate) static DATA: LazyLock<Vocabulary> = LazyLock::new(|| {
     serde_json::from_str(include_str!("data.json")).expect("valid embedded vocabulary")
 });
 

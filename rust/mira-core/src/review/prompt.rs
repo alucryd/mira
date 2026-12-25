@@ -7,7 +7,7 @@ use minijinja::{Environment, context};
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-pub(super) static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
+pub(crate) static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
     let mut env = Environment::new();
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
@@ -46,10 +46,15 @@ pub(super) static REVIEW: LazyLock<Environment<'static>> = LazyLock::new(|| {
         include_str!("../../../../src/mira/llm/prompts/templates/synthesize_feedback.jinja2"),
     )
     .expect("valid learning template");
+    env.add_template(
+        "summarize",
+        include_str!("../../../../src/mira/llm/prompts/templates/summarize.jinja2"),
+    )
+    .expect("valid indexing template");
     env
 });
 
-fn language(path: &str) -> &'static str {
+pub(crate) fn language(path: &str) -> &'static str {
     let name = path.rsplit('/').next().unwrap().to_lowercase();
     DATA.filenames
         .get(&name)

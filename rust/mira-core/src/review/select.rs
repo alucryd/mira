@@ -1,4 +1,4 @@
-use globset::{GlobBuilder, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::{Regex, RegexSet};
 use std::{cmp::Reverse, sync::LazyLock};
 
@@ -59,6 +59,19 @@ fn manifest(file: &File) -> bool {
         && !is_lockfile(&file.path)
 }
 
+pub(crate) fn globs(patterns: &[String]) -> Result<GlobSet, &'static str> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        builder.add(
+            GlobBuilder::new(pattern)
+                .backslash_escape(false)
+                .build()
+                .map_err(|_| "invalid exclusion pattern")?,
+        );
+    }
+    builder.build().map_err(|_| "invalid exclusion patterns")
+}
+
 pub(super) struct Selection {
     pub files: Vec<File>,
     /// Every reviewable path, including those left out.
@@ -73,16 +86,7 @@ pub(super) fn select(
     skipped: &mut Vec<String>,
 ) -> Result<Selection, &'static str> {
     let filter = &config.filter;
-    let mut builder = GlobSetBuilder::new();
-    for pattern in &filter.exclude_patterns {
-        builder.add(
-            GlobBuilder::new(pattern)
-                .backslash_escape(false)
-                .build()
-                .map_err(|_| "invalid exclusion pattern")?,
-        );
-    }
-    let ignore = builder.build().map_err(|_| "invalid exclusion patterns")?;
+    let ignore = globs(&filter.exclude_patterns)?;
     files.retain(|f| {
         !f.binary
             && !(filter.exclude_deleted && f.change == Change::Deleted)

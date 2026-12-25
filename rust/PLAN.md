@@ -260,8 +260,25 @@ Round out CLI compatibility with `review --pr`, text output, dry runs and
 on `--trust-execution-settings`. Test Responses, Bedrock Converse and Codex CLI
 against recorded requests, including missing credentials and process cleanup.
 
-Port indexing, symbol search, cross-repository relationships, vulnerability
-scanning, rules, contributor backfill and the learning loop. Match learning
+Port indexing in these steps:
+
+1. **Done.** Decisions without I/O in `mira-core/src/index.rs`: which files to
+   index, how they are grouped, the prompts, reading replies, directory summaries
+   and team conventions. `compat/test_index.py` compares them with Python. A
+   malformed entry in a reply is dropped on its own, where Python loses the file.
+2. Storage: replace the rows of a file or directory, and remember an unfinished
+   run so that the next one repairs it. Only one server receives webhooks, so
+   Python and Rust never index at the same time and need no shared claims.
+3. Read from GitHub: branch head, file tree, single files and the archive, within
+   size limits.
+4. Update the index after a push, with the repository's status and skip reasons.
+5. Index a whole repository, with the dashboard's index, cancel and estimate
+   actions, the prompt for new repositories and `/api/events`.
+6. Store the full package inventory and the conventions.
+7. Give reviews the index as context, with symbol search.
+
+Then port cross-repository relationships, vulnerability scanning of the whole
+inventory, contributor backfill and the learning loop. Match learning
 feedback by comment text. Verify incremental indexing against full rebuilds on
 small fixture repositories. Preserve outgoing webhook payloads, retries and
 destination restrictions for completion, failure, high severity and indexing.
