@@ -2,6 +2,7 @@
 use crate::{
     Result,
     dashboard::{App, Reply, missing, store},
+    history::refresh,
     pages::{Period, not_found, read, rounded},
     store::{Store, now},
 };
@@ -307,7 +308,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/contributors/summary", get(missing))
         .route(
             "/api/contributors/{login}",
-            get(contributor).fallback(missing),
+            get(contributor).post(refresh).fallback(missing),
         )
         .route("/api/review-insights/summary", get(summary))
         .route("/api/review-insights/reviewers", get(reviewers))

@@ -7,6 +7,7 @@ mod delivery;
 mod dispatch;
 mod fetch;
 mod github;
+mod history;
 mod index;
 mod indexing;
 mod insights;
@@ -89,6 +90,7 @@ struct Shared {
     /// Index runs take turns.
     indexing: Semaphore,
     jobs: indexing::Jobs,
+    history: history::Queue,
     /// Work for the dispatcher.
     tx: mpsc::Sender<dispatch::Command>,
     /// Names and JSON data for open dashboards.
@@ -225,6 +227,7 @@ async fn listen(options: Options) -> Result<()> {
         answering: Semaphore::new(1),
         indexing: Semaphore::new(1),
         jobs: indexing::Jobs::default(),
+        history: history::Queue::default(),
         tx: tx.clone(),
         events: broadcast::channel(100).0,
         document,
@@ -277,6 +280,9 @@ async fn listen(options: Options) -> Result<()> {
     if options.publish && options.scan_interval > 0 {
         let every = Duration::from_secs(options.scan_interval);
         tokio::spawn(vulnerabilities::watch(shared.clone(), indexed, every));
+    }
+    if options.publish {
+        tokio::spawn(history::watch(shared.clone()));
     }
     let (stop, shutdown) = oneshot::channel();
     let dispatcher = tokio::spawn(dispatch::serve(shared, tx, rx, shutdown));

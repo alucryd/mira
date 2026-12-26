@@ -1,8 +1,12 @@
 //! What people did on GitHub, for the dashboard's contributor and review
 //! statistics. Every row has a key, so a repeated delivery changes nothing.
-use crate::{Result, Shared, github::Target, github::valid_name, store::Contribution};
+use crate::{
+    Result, Shared,
+    github::{ReviewComment, Target, valid_name},
+    store::{Contribution, Store},
+};
 use mira_core::scheduler::{Platform, PullRequest};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{sync::Arc, time::SystemTime};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -11,13 +15,13 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 }
 
 /// Seconds since 1970. None if absent or invalid.
-fn moment(value: &Value) -> Option<f64> {
+pub(crate) fn moment(value: &Value) -> Option<f64> {
     let time = OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok()?;
     #[allow(clippy::cast_precision_loss)]
     Some(time.unix_timestamp() as f64)
 }
 
-fn now() -> f64 {
+pub(crate) fn now() -> f64 {
     let elapsed = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     elapsed.unwrap_or_default().as_secs_f64()
 }
@@ -102,16 +106,28 @@ async fn pull_request(shared: &Shared, repo: &str, data: &Value, reviewed: bool)
     let reviewer = text(&data["requested_reviewer"], "login");
     match text(data, "action") {
         // A team has no login of its own.
-        "review_requested" if !reviewer.is_empty() => store.requested(&pr, reviewer, now).await?,
+        "review_requested" if !reviewer.is_empty() => {
+            store.requested(&pr, reviewer, now, false).await?
+        }
         "review_request_removed" if !reviewer.is_empty() => {
             store.unrequested(&pr, reviewer).await?;
         }
         _ => {}
     }
     let merged = data["action"] == "closed" && details["merged"] == true;
-    if !merged && !reviewed {
-        return Ok(());
+    if merged || reviewed {
+        authored(store, &pr, details, merged).await?;
     }
+    Ok(())
+}
+
+/// Count a pull request for its author, when opened or merged.
+pub(crate) async fn authored(
+    store: &Store,
+    pr: &PullRequest,
+    details: &Value,
+    merged: bool,
+) -> Result<()> {
     let (kind, prefix, at) = if merged {
         ("pr_merged", "prm", &details["merged_at"])
     } else {
@@ -119,12 +135,12 @@ async fn pull_request(shared: &Shared, repo: &str, data: &Value, reviewed: bool)
     };
     store
         .contribution(
-            repo,
+            &pr.repo,
             &details["user"],
             &Contribution {
                 kind,
                 key: format!("{prefix}:{}", pr.number),
-                at: moment(at).unwrap_or(now),
+                at: moment(at).unwrap_or_else(now),
                 number: pr.number.get(),
                 title: text(details, "title"),
                 size: ["additions", "deletions", "changed_files"]
@@ -136,27 +152,55 @@ async fn pull_request(shared: &Shared, repo: &str, data: &Value, reviewed: bool)
         .await
 }
 
+/// Whether a person reviewed someone else's work. Answering on one's own pull
+/// request is not a review.
+pub(crate) fn by_reviewer(review: &Value, details: &Value) -> bool {
+    let reviewer = text(&review["user"], "login");
+    !reviewer.is_empty() && !is_bot(&review["user"]) && reviewer != text(&details["user"], "login")
+}
+
+/// An approval whose text says nothing. Its comments on the diff still may.
+pub(crate) fn brief_approval(review: &Value) -> bool {
+    text(review, "state").eq_ignore_ascii_case("approved") && !substantive(text(review, "body"))
+}
+
+/// Whether the review came with a real comment on the diff.
+pub(crate) fn commented(review: &Value, comments: &[ReviewComment]) -> bool {
+    let id = review["id"].as_u64();
+    comments
+        .iter()
+        .any(|c| c.pull_request_review_id == id && substantive(&c.body))
+}
+
 async fn review(shared: &Shared, repo: &str, data: &Value) -> Result<()> {
     let store = shared.store.as_ref().ok_or("missing database")?;
     let (review, details) = (&data["review"], &data["pull_request"]);
-    let user = &review["user"];
-    let reviewer = text(user, "login");
-    // Answering on one's own pull request is not a review.
-    if reviewer.is_empty() || is_bot(user) || reviewer == text(&details["user"], "login") {
+    if !by_reviewer(review, details) {
         return Ok(());
     }
     let pr = pull(repo, data)?;
-    let now = now();
-    let at = moment(&review["submitted_at"]).unwrap_or(now);
+    let bare = brief_approval(review) && uncommented(shared, &pr, data).await;
+    store.lifecycle(&pr, details, moment, now()).await?;
+    reviewed(store, &pr, details, review, bare).await
+}
+
+/// Store a review, and count it for the reviewer.
+pub(crate) async fn reviewed(
+    store: &Store,
+    pr: &PullRequest,
+    details: &Value,
+    review: &Value,
+    bare: bool,
+) -> Result<()> {
+    let user = &review["user"];
+    let at = moment(&review["submitted_at"]).unwrap_or_else(now);
     let state = text(review, "state").to_lowercase();
-    let bare = state == "approved"
-        && !substantive(text(review, "body"))
-        && uncommented(shared, &pr, data).await;
-    store.lifecycle(&pr, details, moment, now).await?;
-    store.reviewed(&pr, reviewer, at, &state, bare).await?;
+    store
+        .reviewed(pr, text(user, "login"), at, &state, bare)
+        .await?;
     store
         .contribution(
-            repo,
+            &pr.repo,
             user,
             &Contribution {
                 kind: "review",
@@ -175,7 +219,6 @@ async fn review(shared: &Shared, repo: &str, data: &Value) -> Result<()> {
 /// Whether the review came without a real comment on the diff. If GitHub
 /// cannot tell, do not call it a rubber stamp.
 async fn uncommented(shared: &Shared, pr: &PullRequest, data: &Value) -> bool {
-    let id = data["review"]["id"].as_u64();
     let look = async {
         let token = shared
             .github
@@ -189,11 +232,8 @@ async fn uncommented(shared: &Shared, pr: &PullRequest, data: &Value) -> bool {
         };
         target.review_comments().await
     };
-    look.await.is_ok_and(|comments| {
-        !comments
-            .iter()
-            .any(|c| c.pull_request_review_id == id && substantive(&c.body))
-    })
+    look.await
+        .is_ok_and(|comments| !commented(&data["review"], &comments))
 }
 
 /// Commits that reach the default branch, as in GitHub's own graph.
@@ -208,32 +248,43 @@ async fn push(shared: &Shared, repo: &str, data: &Value) -> Result<()> {
         return Ok(());
     }
     for commit in data["commits"].as_array().into_iter().flatten() {
-        let (sha, login) = (text(commit, "id"), text(&commit["author"], "username"));
-        // Without a GitHub account there is nobody to count it for.
-        if sha.is_empty() || login.is_empty() {
-            continue;
-        }
-        let message = text(commit, "message").split('\n').next();
-        let title: String = message.unwrap_or_default().chars().take(200).collect();
-        let author = serde_json::json!({"login":login});
-        store
-            .contribution(
-                repo,
-                &author,
-                &Contribution {
-                    kind: "commit",
-                    key: format!("commit:{sha}"),
-                    at: moment(&commit["timestamp"]).unwrap_or_else(now),
-                    number: 0,
-                    title: &title,
-                    size: [0; 3],
-                    merged: false,
-                    bot: false,
-                },
-            )
-            .await?;
+        let author = json!({"login":commit["author"]["username"]});
+        let (sha, message, at) = (&commit["id"], &commit["message"], &commit["timestamp"]);
+        committed(store, repo, &author, sha, message, at).await?;
     }
     Ok(())
+}
+
+/// Count a commit. Without a GitHub account there is nobody to count it for.
+pub(crate) async fn committed(
+    store: &Store,
+    repo: &str,
+    author: &Value,
+    sha: &Value,
+    message: &Value,
+    at: &Value,
+) -> Result<()> {
+    let Some(sha) = sha.as_str().filter(|sha| !sha.is_empty()) else {
+        return Ok(());
+    };
+    let message = message.as_str().unwrap_or_default().split('\n').next();
+    let title: String = message.unwrap_or_default().chars().take(200).collect();
+    store
+        .contribution(
+            repo,
+            author,
+            &Contribution {
+                kind: "commit",
+                key: format!("commit:{sha}"),
+                at: moment(at).unwrap_or_else(now),
+                number: 0,
+                title: &title,
+                size: [0; 3],
+                merged: false,
+                bot: is_bot(author),
+            },
+        )
+        .await
 }
 
 #[cfg(test)]

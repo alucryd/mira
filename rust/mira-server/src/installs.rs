@@ -88,7 +88,9 @@ async fn apply(shared: &Arc<Shared>, change: Change) -> Result<()> {
         Change::Added(event, id, repos) => {
             let mut new = vec![];
             for (repo, private) in repos {
-                if store.register(&repo, id, private).await? {
+                let pending = store.register(&repo, id, private).await?;
+                shared.history.add(repo.clone(), u64::try_from(id).ok());
+                if pending {
                     new.push(repo);
                 }
             }

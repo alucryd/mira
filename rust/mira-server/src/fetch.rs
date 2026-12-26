@@ -33,7 +33,7 @@ fn text(bytes: Vec<u8>) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
+pub(crate) async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
     let response = response
         .error_for_status()
         .map_err(|_| "repository request failed")?;
@@ -42,7 +42,13 @@ async fn json<T: DeserializeOwned>(response: Response) -> Result<T> {
 }
 
 impl Github {
-    async fn read(&self, repo: &str, path: &[&str], query: &str, token: &str) -> Result<Response> {
+    pub(crate) async fn read(
+        &self,
+        repo: &str,
+        path: &[&str],
+        query: &str,
+        token: &str,
+    ) -> Result<Response> {
         let mut url = self.repo_url(repo)?;
         url.path_segments_mut()
             .map_err(|()| "invalid repository URL")?

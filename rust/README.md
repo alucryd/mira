@@ -281,7 +281,18 @@ requests**, **Pull request reviews** and **Pushes**.
 - Commits count once they are pushed to the default branch, unless
   `filter.allowed_authors` or `filter.blocked_authors` excludes who pushed them.
 - A repeated delivery is counted once. A failed write is logged on stderr.
-- Activity from before Mira was installed needs Python's backfill.
+
+Activity from before Mira was installed is read from GitHub when a repository is added,
+and for every repository when an admin presses **Refresh from GitHub** on the reviewers
+page. The App needs read access to **Contents** and **Pull requests**.
+
+- Repositories take turns in the background. Nothing shows the progress. If something could
+  not be read, stderr says that the history is incomplete.
+- Each pull request takes two or three requests to GitHub. Mira pauses when fewer than 200
+  are left in the hour, so large repositories can take hours.
+- A restart stops it. Refresh again to finish. Nothing is counted twice.
+- GitHub does not say when a pending review was requested, so the pull request's creation
+  counts. Unlike in Python, a time known from a webhook stays.
 
 ## Keep the index up to date
 
@@ -402,7 +413,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - With hundreds of large repositories, the relationships page can take many seconds.
 - The overview does not show indexing in progress on the Python server.
 - The reviewers page and each contributor's details work for admins. Refreshing them
-  from GitHub still needs Python.
+  from GitHub needs `--publish`.
 - Listing repositories from GitHub and following renamed ones still need Python.
 - With `--publish`, webhooks that Rust skips are listed under skipped webhooks with
   the same reasons as in Python.

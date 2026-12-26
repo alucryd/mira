@@ -673,20 +673,29 @@ impl Store {
         .map_err(failed)
     }
 
-    /// Someone was asked for a review. The first time counts.
-    pub async fn requested(&self, pr: &PullRequest, reviewer: &str, at: f64) -> Result<()> {
+    /// Someone was asked for a review. The first time counts, but an estimate
+    /// never replaces a known time.
+    pub async fn requested(
+        &self,
+        pr: &PullRequest,
+        reviewer: &str,
+        at: f64,
+        estimate: bool,
+    ) -> Result<()> {
         let (owner, repo, number) = coordinates(pr)?;
         sqlx::query(
             "INSERT INTO pr_reviewers (owner, repo, pr_number, reviewer, requested_at) \
              VALUES ($1,$2,$3,$4,$5) \
-             ON CONFLICT (owner, repo, pr_number, reviewer) DO UPDATE SET requested_at= \
-             LEAST(COALESCE(NULLIF(pr_reviewers.requested_at,0), excluded.requested_at), excluded.requested_at)",
+             ON CONFLICT (owner, repo, pr_number, reviewer) DO UPDATE SET \
+             requested_at=excluded.requested_at WHERE pr_reviewers.requested_at=0 \
+             OR (NOT $6 AND excluded.requested_at<pr_reviewers.requested_at)",
         )
         .bind(owner)
         .bind(repo)
         .bind(number)
         .bind(reviewer)
         .bind(at)
+        .bind(estimate)
         .execute(&self.pool)
         .await
         .map(|_| ())

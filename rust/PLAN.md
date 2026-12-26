@@ -158,8 +158,8 @@ one at a time.
   read is not half recorded. It uses the review model, not `indexing_model`, and
   the undocumented `MIRA_FEEDBACK_*` and `MIRA_HUMAN_SYNTH_*` variables are ignored.
 - Done. [Statistics](README.md#record-statistics) cover contributions, the pull
-  request lifecycle and human reviews, in the same rows as Python. The backfill
-  of older activity is part of milestone 6.
+  request lifecycle and human reviews, in the same rows as Python. Older
+  activity followed in milestone 6.
 - Done. [Dashboard settings](README.md#change-settings-in-the-dashboard) replace
   the YAML's at runtime, including the review model and each repository's branch
   policy. Intentional difference: a failed read keeps the last usable settings
@@ -319,9 +319,17 @@ repositories without an index, and tools to read and search the repository
     `compat/test_scans.py`. Intentional differences: `_` and `%` are not wildcards, and
     repositories off the dashboard's list are left out.
 
-Then port contributor backfill and the learning loop. Match learning
-feedback by comment text. Verify incremental indexing against full rebuilds on
-small fixture repositories. Preserve outgoing webhook payloads, retries and
+11. **Done.** Read older pull requests, reviews and commits from GitHub, for added
+    repositories and on request. `compat/test_history.py` compares the rows with Python.
+    Intentional differences: a request time from a webhook is kept, one unreadable pull
+    request does not stop the rest, tokens are renewed, an approval whose comments cannot
+    be read is no rubber stamp, and commits by bots mark their author as a bot, also
+    after a push. Not ported, because no page asks for them: refreshing one repository,
+    leaving out commits and `/api/contributors/backfill/status`. The `backfill-contributors`
+    command belongs to CLI compatibility.
+
+Then port the learning loop. Match learning feedback by comment text. Verify
+incremental indexing against full rebuilds on small fixture repositories. Preserve outgoing webhook payloads, retries and
 destination restrictions for completion, failure, high severity and indexing.
 
 **Done when** fixture repositories answer the same queries and supply equivalent

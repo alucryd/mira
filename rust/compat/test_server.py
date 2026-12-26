@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlencode
 
 import jwt
 import pytest
@@ -88,19 +88,48 @@ class Services(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send(self, code, payload):
+    def send(self, code, payload, headers=None):
         body = payload.encode() if isinstance(payload, str) else payload
         body = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+
+    def recorded(self, sim):
+        """Answer from `sim.records`, in pages like GitHub. False if it is not there."""
+        path, _, query = self.path.partition("?")
+        args = dict(parse_qsl(query))
+        found = sim.records.get(path)
+        if found is None and path.endswith(("/pulls", "/commits")):
+            found = []
+        if found is None:
+            return False
+        status, headers = sim.limits.pop(0) if sim.limits else (200, {})
+        if isinstance(found, int):
+            status = found
+        if isinstance(found, list):
+            size, page = int(args.get("per_page", 30)), int(args.get("page", 1))
+            last = max(1, -(-len(found) // size))
+            found = found[(page - 1) * size :][:size]
+            if page < last:
+                url = f"{sim.api}{path}?" + urlencode(args)
+                links = [
+                    f'<{url}&page={n}>; rel="{r}"' for n, r in ((page + 1, "next"), (last, "last"))
+                ]
+                headers = {**headers, "Link": ", ".join(links)}
+        self.send(status, found if status == 200 else {}, headers)
+        return True
 
     def do_GET(self):
         sim = self.server.sim
         sim.gets.append((self.path, self.headers.get("Authorization")))
         if self.path == "/app":
             return self.send(200, {"slug": "acme-reviewer"})
+        if self.recorded(sim):
+            return None
         if self.path == "/v1/models":
             return self.send(200, {"data": [{"id": "small"}, {"id": "Big", "name": "a big one"}]})
         if self.path.startswith("/v1/vulns/"):
@@ -257,6 +286,8 @@ class Simulation:
         self.gets = []
         self.writes = []
         self.graphql = []
+        self.records = {}
+        self.limits = []
         self.files = {}
         self.unreadable = set()
         self.branch_status = self.archive_status = 200
