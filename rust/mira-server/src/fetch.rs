@@ -26,7 +26,7 @@ const UNPACKED: u64 = 8 * 1024 * MIB as u64;
 #[derive(Debug, PartialEq)]
 pub(crate) struct Snapshot {
     pub commit: String,
-    tree: String,
+    pub tree: String,
 }
 
 fn text(bytes: Vec<u8>) -> Option<String> {

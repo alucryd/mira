@@ -7,6 +7,7 @@ use crate::{
     prepare, runtime,
     settings::{self, Settings},
     store::Store,
+    tools::{self, Tools},
     walkthrough,
 };
 use mira_core::{
@@ -194,13 +195,25 @@ async fn review_diff(
         }
     };
     let mut config = settings.config.clone();
-    config.conventions = branch.conventions;
+    config.conventions = branch.conventions.clone();
     config.bot_name = BOT.into();
     let plan = Plan::prepare(&branch.diff, config, |s| s.chars().count() / 4)?;
     let gated = settings.minimum.is_some();
+    // The files of a bare diff are unknown.
+    let tools = if branch.files.is_empty() {
+        None
+    } else {
+        Tools::new(tools::Source::Branch(&branch), &settings.config, &plan)
+    };
     let report = settings
         .model
-        .review(plan, settings.walkthrough, gated, Usage::default())
+        .review(
+            plan,
+            tools.as_ref(),
+            settings.walkthrough,
+            gated,
+            Usage::default(),
+        )
         .await?;
     let mut review = delivery::Review::prepare(&report, Some(&[]), settings.minimum);
     let mut errors = report.errors.clone();
@@ -228,7 +241,7 @@ pub fn review(mut options: Review) -> std::result::Result<Value, String> {
         Source::Diff(diff) => {
             let branch = Branch {
                 diff: diff.clone(),
-                conventions: String::new(),
+                ..Branch::default()
             };
             let document = document(&options)?;
             let work = review_diff(document, local, branch, options.database_url);

@@ -13,6 +13,7 @@ mod secrets;
 mod select;
 pub mod symbols;
 pub mod talk;
+pub mod tools;
 pub mod verify;
 
 use crate::confidence::Severity;
@@ -58,6 +59,7 @@ pub(crate) struct Vocabulary {
     /// Files and languages that are never indexed.
     pub index_skip: Vec<String>,
     pub unindexed: Vec<String>,
+    tools: tools::Texts,
 }
 pub(crate) static DATA: LazyLock<Vocabulary> = LazyLock::new(|| {
     serde_json::from_str(include_str!("data.json")).expect("valid embedded vocabulary")
@@ -116,6 +118,12 @@ pub struct Review {
     pub walkthrough_sequence_diagram: bool,
     /// List the repositories that depend on this one in the walkthrough.
     pub blast_radius: bool,
+    /// Let the model read and search the repository, which takes more requests.
+    pub agentic_tools: bool,
+    /// Also in the security pass.
+    pub security_agentic: bool,
+    /// How often it may ask for something before it has to submit.
+    pub agentic_max_hops: usize,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -138,6 +146,9 @@ impl Default for Review {
             show_unverified_findings: false,
             walkthrough_sequence_diagram: true,
             blast_radius: true,
+            agentic_tools: true,
+            security_agentic: true,
+            agentic_max_hops: 10,
             custom_instructions: None,
         }
     }
@@ -291,6 +302,9 @@ impl Plan {
         let filter = &config.filter;
         if !(1..=20).contains(&config.review.max_concurrent_chunks) {
             return Err("review.max_concurrent_chunks must be 1–20");
+        }
+        if !(1..=30).contains(&config.review.agentic_max_hops) {
+            return Err("review.agentic_max_hops must be 1–30");
         }
         if config.instructions().chars().count() > operator::MAX_CHARS {
             return Err("review.custom_instructions must be at most 4000 characters");

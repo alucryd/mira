@@ -27,6 +27,7 @@ mod settings;
 mod skips;
 mod stats;
 mod store;
+mod tools;
 mod vulnerabilities;
 mod walkthrough;
 mod webhook;

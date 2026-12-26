@@ -179,7 +179,7 @@ one at a time.
   author metadata, trusted instructions, global review capacity and the merge
   threshold under operator control.
 - Done. [The security pass](README.md#security-pass) uses Python's prompt, file
-  selection and fallback, in one request per chunk without repository tools.
+  selection and fallback. Repository tools came with milestone 6.
 - Done. [The secrets scan](README.md#secrets-scan) uses Python's patterns and runs
   before the model calls.
 - Done. [The dependency review](README.md#dependency-review) also covers
@@ -293,9 +293,8 @@ Port indexing in these steps:
    parameter list over several lines are not cut, methods in Rust's `impl` blocks are
    found, and a repository without an index gets no context.
 
-Python also gives reviews the commit history of each file, imported code for
-repositories without an index, and tools to read and search the repository
-(`review.agentic_tools`). None of these need the index, and they are not ported yet.
+Python also gives reviews the commit history of each file and imported code for
+repositories without an index. Neither needs the index, and they are not ported yet.
 
 8. **Done.** Links between repositories (`mira-core/src/links.rs`): the Relationships
    page and its edits, the blast radius, and dependent repositories in the prompt and the
@@ -346,12 +345,21 @@ repositories without an index, and tools to read and search the repository
 
 15. **Done.** [`mira review --base`](README.md#review-a-branch-before-pushing-it) for the
     committed changes of a local branch, with the conventions of the same commit.
-    `compat/test_cli.py` compares the prompts and output with Python. Not ported: reading
-    other files (`review.agentic_tools`) and `review.python_call_verification`.
+    `compat/test_cli.py` compares the prompts and output with Python. Not ported:
+    `review.python_call_verification`.
 
 16. **Done.** [`mira review --stdin`](README.md#review-any-diff) with a real model.
     `compat/test_cli.py` compares it with Python. Intentional difference: an unreadable
     database is an error, where Python goes on without its settings.
+
+17. **Done.** [Tools to read and search the repository](README.md#let-the-model-look-around)
+    during a review and the security pass. `compat/test_tools.py` compares whole
+    conversations with Python. Intentional differences: an endpoint that refuses tools gets
+    a single request instead of a failed review, a review written as text counts as
+    submitted, a broken one is asked for again, files only fill what is left of
+    `max_context_tokens`, credentials in them are masked, symbolic links are not listed,
+    and search patterns have no look-around or backreferences. Not ported:
+    `review.second_look` and `review.ensemble_runs`, which are off by default.
 
 The learning loop was finished with [the server's learning](README.md#learn-from-feedback).
 

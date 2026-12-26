@@ -793,6 +793,295 @@
     "trailing whitespace",
     "blank line"
   ],
+  "tools": {
+    "common": [
+      "async",
+      "await",
+      "class",
+      "const",
+      "default",
+      "export",
+      "extends",
+      "false",
+      "from",
+      "func",
+      "function",
+      "implements",
+      "import",
+      "interface",
+      "module",
+      "new",
+      "none",
+      "null",
+      "package",
+      "private",
+      "protected",
+      "public",
+      "require",
+      "return",
+      "self",
+      "static",
+      "struct",
+      "this",
+      "true",
+      "type",
+      "void"
+    ],
+    "definitions": [
+      {
+        "function": {
+          "description": "Read a file from the repository at the PR head. Use this to verify cross-file claims (does function X exist? what does the caller pass?) before filing a comment. Prefer reading specific files over guessing. Returns the file content with line numbers. Large files are returned as a window: pass `start_line`/`end_line` to read a specific region (for example the function a grep hit pointed at).",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "end_line": {
+                "description": "Last line to return (inclusive). Defaults to as much as fits in one window.",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "path": {
+                "description": "Repo-relative path of the file to read, e.g. `src/auth/middleware.py`.",
+                "type": "string"
+              },
+              "start_line": {
+                "description": "First line to return (1-based). Defaults to the file start.",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Search the repo for files whose path or content matches a pattern. Use this to find where a symbol is defined, implemented or called when you don't already know the file path. Content search scans the files most related to the PR first (same directories, same language, names mentioning the pattern) and returns up to 30 line-level hits; path search returns up to 30 matching paths. Narrow with `path_glob` when a search comes back empty.",
+          "name": "grep_repo",
+          "parameters": {
+            "properties": {
+              "path_glob": {
+                "description": "Optional glob to restrict the search, e.g. `**/*.java` or `src/auth/*`. Defaults to all files.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path_only": {
+                "description": "If true, only match paths (don't read file contents). Faster and cheaper. Use when you're hunting for a file by name.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "pattern": {
+                "description": "What to look for. Treated as a regex against file content unless `path_only` is true. Keep it specific — short or common patterns return too many matches and get capped.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "pattern"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      },
+      {
+        "function": {
+          "description": "Submit your code review findings including comments, key issues, and a summary.",
+          "name": "submit_review",
+          "parameters": {
+            "properties": {
+              "comments": {
+                "description": "List of review comments on specific lines of code.",
+                "items": {
+                  "properties": {
+                    "agent_prompt": {
+                      "description": "Concise imperative instruction for AI coding agents.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "body": {
+                      "description": "Detailed explanation of the issue. Use single backticks for inline code references. Do NOT use triple-backtick code blocks.",
+                      "type": "string"
+                    },
+                    "category": {
+                      "enum": [
+                        "bug",
+                        "security",
+                        "performance",
+                        "error-handling",
+                        "race-condition",
+                        "resource-leak",
+                        "maintainability",
+                        "clarity",
+                        "configuration",
+                        "other"
+                      ],
+                      "type": "string"
+                    },
+                    "confidence": {
+                      "maximum": 1.0,
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "end_line": {
+                      "description": "End line for multi-line comments, or null.",
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "existing_code": {
+                      "description": "Verbatim copy of the code from the diff that this comment targets. Must be an exact substring.",
+                      "type": "string"
+                    },
+                    "line": {
+                      "description": "Line number in the target file.",
+                      "type": "integer"
+                    },
+                    "path": {
+                      "description": "Relative file path.",
+                      "type": "string"
+                    },
+                    "severity": {
+                      "enum": [
+                        "blocker",
+                        "warning",
+                        "suggestion",
+                        "nitpick"
+                      ],
+                      "type": "string"
+                    },
+                    "suggestion": {
+                      "description": "Optional replacement code to fix the issue. Raw code only — do NOT wrap in backticks or markdown fences.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "title": {
+                      "description": "Short title (<80 chars).",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "line",
+                    "severity",
+                    "category",
+                    "title",
+                    "body",
+                    "confidence",
+                    "existing_code"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "key_issues": {
+                "description": "1-3 most critical findings a human reviewer MUST examine.",
+                "items": {
+                  "properties": {
+                    "issue": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "issue",
+                    "path",
+                    "line"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "metadata": {
+                "properties": {
+                  "reviewed_files": {
+                    "type": "integer"
+                  },
+                  "skipped_reason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "summary": {
+                "description": "Brief overall summary of the review.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "comments",
+              "summary"
+            ],
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ],
+    "instructions": "\n\n## Tools\n\nYou have two helpers for cross-file checks: `read_file(path, start_line?, end_line?)` and `grep_repo(pattern, path_glob?, path_only?)`. Use them to verify a cross-file claim before filing it (*does the called function actually raise X?*, *do all implementations of this interface take the new parameter?*, *does the consumer handle the new value?*). Fetch what you specifically need rather than browsing; `read_file` returns a window of the file, so pass `start_line`/`end_line` to read a specific function in a large file. Skip the tools entirely when the diff alone is enough. You have at most {turns} investigation turns; when they run out you will be asked to submit, so start filing once your evidence is in hand. Finish by calling `submit_review` with ALL your findings — findings written in prose and never submitted are lost.",
+    "skip_extensions": [
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".gif",
+      ".pdf",
+      ".zip",
+      ".gz",
+      ".tar",
+      ".woff",
+      ".woff2",
+      ".ttf",
+      ".eot",
+      ".ico",
+      ".svg",
+      ".map",
+      ".lock",
+      ".min.js",
+      ".min.css"
+    ],
+    "skip_folders": [
+      "node_modules/",
+      "vendor/",
+      "dist/",
+      "build/",
+      ".git/",
+      "__pycache__/"
+    ],
+    "submit": "Your investigation budget is spent; no further tool calls will be answered. Using everything already in this conversation — the diff plus every file and search result you fetched — call `submit_review` now with all the findings you can defend. Do not drop a finding merely because you could not fetch one more file: if the evidence you already have supports it, file it with a confidence that reflects the remaining uncertainty.",
+    "tests": [
+      "/test/",
+      "/tests/",
+      "/spec/",
+      "/__tests__/",
+      "_test.",
+      "_spec.",
+      ".test.",
+      ".spec."
+    ]
+  },
   "unindexed": [
     "asciidoc",
     "bibtex",

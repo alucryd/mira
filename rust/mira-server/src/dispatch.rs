@@ -14,6 +14,7 @@ use crate::{
     settings::Settings,
     shutdown_signal, skips,
     store::Record,
+    tools::{Source, Tools},
     vulnerabilities,
     walkthrough::{self, Mode},
     webhook::Trigger,
@@ -511,10 +512,12 @@ async fn analyze(
     } else {
         None
     };
+    let tools = Tools::new(Source::Github(target), &settings.config, &plan);
     let report = settings
         .model
         .review(
             plan,
+            tools.as_ref(),
             settings.walkthrough,
             settings.minimum.is_some(),
             usage,

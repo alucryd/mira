@@ -3,9 +3,12 @@ use crate::{
     Result,
     admin::{MODELS, temperature},
     base_url, limited_body,
+    tools::Tools,
 };
 use mira_core::confidence::Score;
-use mira_core::review::{ChangedFile, Message, Outcome, Pass, Plan, diagram, review_object};
+use mira_core::review::{
+    ChangedFile, Message, Outcome, Pass, Plan, diagram, review_object, tools as texts,
+};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,6 +92,8 @@ pub(crate) struct Model {
     provider: &'static Value,
     /// Models and efforts the endpoint refused, so each is only tried once.
     refused: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Models that refused "tools" or a forced "tool_choice".
+    lacks: Arc<Mutex<HashSet<(String, &'static str)>>>,
     /// Lower output budgets that endpoints asked for, by model.
     budgets: Arc<Mutex<HashMap<String, u32>>>,
     /// Models the endpoint offers and when we asked, for the dashboard.
@@ -256,6 +261,21 @@ fn extend(body: &mut Value, extra: &Value) {
     }
 }
 
+/// The JSON of a review, if this is one.
+fn submission(raw: &str) -> Option<String> {
+    review_object(raw)?["comments"]
+        .is_array()
+        .then(|| raw.to_owned())
+}
+
+/// What a tool was called with. Some servers send an object instead of text.
+fn arguments(call: &Value) -> String {
+    match &call["function"]["arguments"] {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 impl Usage {
     pub fn tokens(&self) -> u64 {
         self.prompt_tokens.load(Relaxed) + self.completion_tokens.load(Relaxed)
@@ -316,6 +336,7 @@ impl Model {
             http,
             provider,
             refused: Arc::default(),
+            lacks: Arc::default(),
             budgets: Arc::default(),
             catalog: Arc::default(),
         })
@@ -500,6 +521,18 @@ impl Model {
         Some(budget)
     }
 
+    /// Whether to mark what is worth caching, as Anthropic's models need it.
+    fn marks_cache(&self) -> bool {
+        self.settings.prompt_caching
+            && self.provider["prompt_caching"] == "anthropic"
+            && self.api_name().to_lowercase().starts_with("anthropic/")
+    }
+
+    fn lacks(&self, what: &'static str) -> bool {
+        let name = self.name().to_owned();
+        self.lacks.lock().unwrap().contains(&(name, what))
+    }
+
     /// The request without anything about thinking.
     fn body(&self, messages: &[Message], temperature: f64, json_mode: bool) -> Value {
         let mut body =
@@ -511,13 +544,11 @@ impl Model {
         if json_mode {
             body["response_format"] = json!({"type":"json_object"});
         }
-        // Anthropic caches up to a mark. Only a split prompt starts with a part
+        // Only a split prompt starts with a part
         // that is the same for every pull request.
         let split = messages.iter().filter(|m| m.role == "system").count() >= 2;
         if split
-            && self.settings.prompt_caching
-            && self.provider["prompt_caching"] == "anthropic"
-            && self.api_name().to_lowercase().starts_with("anthropic/")
+            && self.marks_cache()
             && let Some(first) = messages.iter().position(|m| m.role == "system")
         {
             body["messages"][first]["content"] = json!([{"type":"text",
@@ -560,6 +591,7 @@ impl Model {
     pub async fn review(
         &self,
         plan: Plan,
+        tools: Option<&Tools<'_>>,
         walkthrough: bool,
         gated: bool,
         usage: Usage,
@@ -572,6 +604,7 @@ impl Model {
         let critic = plan.critic();
         let passes = plan.passes();
         let (security, fallback) = self.security();
+        let guarded = tools.filter(|tools| tools.security);
         let reasons: Vec<OnceLock<String>> = passes.iter().map(|_| OnceLock::new()).collect();
         let mut outcome = plan
             .execute(
@@ -581,11 +614,13 @@ impl Model {
                     let (security, fallback) = (&security, &fallback);
                     async move {
                         let reply = match (pass, fallback) {
-                            (Pass::Review, _) => self.chunk(messages, usage, None).await,
+                            (Pass::Review, _) => self.examine(messages, tools, usage).await,
                             (Pass::Dependency, _) => self.chunk(messages, usage, Some(0.0)).await,
-                            (Pass::Security, None) => security.chunk(messages, usage, None).await,
+                            (Pass::Security, None) => {
+                                security.examine(messages, guarded, usage).await
+                            }
                             (Pass::Security, Some(fallback)) => {
-                                match security.chunk(messages.clone(), usage, None).await {
+                                match security.examine(messages.clone(), guarded, usage).await {
                                     Err(_) => fallback.chunk(messages, usage, None).await,
                                     reply => reply,
                                 }
@@ -701,6 +736,177 @@ impl Model {
         unreachable!()
     }
 
+    /// Review with tools if there are any and the model can use them. Otherwise,
+    /// or if the endpoint refuses, everything is in one request.
+    async fn examine(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<&Tools<'_>>,
+        usage: &Usage,
+    ) -> std::result::Result<String, String> {
+        let prompt: usize = messages.iter().map(|m| m.content.chars().count()).sum();
+        let room = tools.map_or(0, |tools| {
+            let instructions = texts::instructions(tools.turns).len();
+            let fixed = texts::definitions().to_string().len() + instructions;
+            tools.room.saturating_sub(prompt + fixed)
+        });
+        if let Some(tools) = tools
+            && room > 0
+            && !self.lacks("tools")
+        {
+            match self.investigate(messages.clone(), tools, room, usage).await {
+                Ok(review) => return Ok(review),
+                Err(refusal) if !refusal.definitive => return Err(refusal.reason),
+                Err(refusal) => eprintln!(
+                    "Mira reviews without tools, as the model failed with them: {}",
+                    refusal.reason
+                ),
+            }
+        }
+        self.chunk(messages, usage, None).await
+    }
+
+    /// The model asks for files until it submits its review or runs out of turns.
+    /// `room` is how many characters the conversation may still take.
+    async fn investigate(
+        &self,
+        mut messages: Vec<Message>,
+        tools: &Tools<'_>,
+        mut room: usize,
+        usage: &Usage,
+    ) -> std::result::Result<String, Refusal> {
+        if let Some(first) = messages.first_mut() {
+            first.content += &texts::instructions(tools.turns);
+        }
+        let mut left = texts::TOTAL;
+        let mut turns: Vec<Value> = vec![];
+        let mut answered = false;
+        let mut limit = true;
+        for _ in 0..tools.turns {
+            let message = match self.turn(&messages, &turns, false, usage).await {
+                Ok(message) => message,
+                Err(refusal) if !answered => return Err(refusal),
+                // What it has seen is still worth a review.
+                Err(_) => {
+                    limit = false;
+                    break;
+                }
+            };
+            let content = message["content"].as_str().unwrap_or_default();
+            let calls = message["tool_calls"].as_array().cloned();
+            let calls = calls.unwrap_or_default();
+            let mut turn = json!({"role":"assistant","content":content});
+            // Some providers need their own reasoning back unchanged.
+            for key in ["reasoning_content", "reasoning", "reasoning_details"] {
+                if !matches!(&message[key], Value::Null) {
+                    turn[key] = message[key].clone();
+                }
+            }
+            if calls.is_empty() {
+                // Some models write the review instead of submitting it.
+                if let Some(review) = submission(content) {
+                    return Ok(review);
+                }
+                if !content.trim().is_empty() {
+                    turns.push(turn);
+                }
+                limit = false;
+                break;
+            }
+            turn["tool_calls"] = json!(calls);
+            room = room.saturating_sub(turn.to_string().chars().count());
+            turns.push(turn);
+            for call in &calls {
+                let name = call["function"]["name"].as_str().unwrap_or_default();
+                let raw = arguments(call);
+                let answer = if name == "submit_review" {
+                    match submission(&raw) {
+                        Some(review) => return Ok(review),
+                        None => {
+                            "[error: the review was not valid JSON with a `comments` array]".into()
+                        }
+                    }
+                } else if left.min(room) == 0 {
+                    texts::SPENT.into()
+                } else {
+                    let args = serde_json::from_str(&raw).unwrap_or_default();
+                    let answer = tools.run(name, &args).await;
+                    let fits = answer.chars().take(left.min(room)).collect::<String>();
+                    left = left.saturating_sub(fits.chars().count());
+                    room = room.saturating_sub(fits.chars().count());
+                    answered = true;
+                    fits
+                };
+                turns.push(
+                    json!({"role":"tool","tool_call_id":call["id"].as_str().unwrap_or_default(),
+                    "content":answer}),
+                );
+            }
+        }
+        turns.push(json!({"role":"user","content":texts::submit(limit)}));
+        for _ in 0..2 {
+            let message = self.turn(&messages, &turns, true, usage).await?;
+            let calls = message["tool_calls"].as_array().into_iter().flatten();
+            let review = calls
+                .filter(|call| call["function"]["name"] == "submit_review")
+                .find_map(|call| submission(&arguments(call)))
+                .or_else(|| submission(message["content"].as_str().unwrap_or_default()));
+            if let Some(review) = review {
+                return Ok(review);
+            }
+            turns.push(json!({"role":"user","content":texts::PROSE}));
+        }
+        Err(Refusal {
+            reason: "no review submitted".into(),
+            definitive: true,
+        })
+    }
+
+    /// The next message of a conversation, from the fallback model if needed.
+    async fn turn(
+        &self,
+        messages: &[Message],
+        turns: &[Value],
+        submit: bool,
+        usage: &Usage,
+    ) -> std::result::Result<Value, Refusal> {
+        let first = match self.turn_once(messages, turns, submit, usage).await {
+            Err(refusal) if !refusal.definitive => refusal,
+            reply => return reply,
+        };
+        let Some(name) = self.fallback() else {
+            return Err(first);
+        };
+        eprintln!("Mira model failed ({}), trying the fallback", first.reason);
+        let mut other = self.clone();
+        other.settings.model = name.to_owned();
+        let reply = other.turn_once(messages, turns, submit, usage).await;
+        reply.map_err(|e| format!("{}, fallback: {}", first.reason, e.reason).into())
+    }
+
+    async fn turn_once(
+        &self,
+        messages: &[Message],
+        turns: &[Value],
+        submit: bool,
+        usage: &Usage,
+    ) -> std::result::Result<Value, Refusal> {
+        let mut body = self.body(messages, self.settings.temperature, false);
+        if let Some(all) = body["messages"].as_array_mut() {
+            all.extend_from_slice(turns);
+        }
+        body["tools"] = texts::definitions().clone();
+        body["tool_choice"] = if submit && !self.lacks("tool_choice") {
+            json!({"type":"function","function":{"name":"submit_review"}})
+        } else {
+            json!("auto")
+        };
+        if self.marks_cache() {
+            body["cache_control"] = json!({"type":"ephemeral"});
+        }
+        self.exchange(body, true, usage).await
+    }
+
     async fn chunk(
         &self,
         mut messages: Vec<Message>,
@@ -783,16 +989,30 @@ impl Model {
             last.content
                 .push_str("\n\nRespond with a JSON object only. No markdown fences, no prose.");
         }
+        let temperature_used = temperature.unwrap_or(settings.temperature);
+        let body = self.body(&messages, temperature_used, json_mode);
+        let message = self.exchange(body, temperature.is_none(), usage).await?;
+        let content = message["content"].as_str().ok_or("missing model content")?;
+        if content.trim().is_empty() {
+            return Err("empty model response".into());
+        }
+        Ok(content.to_owned())
+    }
+
+    /// Send a request until there is a reply, and return its message. `think` is
+    /// whether the model may, if the settings allow it.
+    async fn exchange(
+        &self,
+        mut base: Value,
+        think: bool,
+        usage: &Usage,
+    ) -> std::result::Result<Value, Refusal> {
+        let settings = &self.settings;
         let field = self.budget_field();
-        let mut base = self.body(
-            &messages,
-            temperature.unwrap_or(settings.temperature),
-            json_mode,
-        );
         let key = |effort: &str| (settings.model.clone(), effort.to_owned());
         let mut effort = self
             .effort()
-            .filter(|e| temperature.is_none() && !self.refused.lock().unwrap().contains(&key(e)));
+            .filter(|e| think && !self.refused.lock().unwrap().contains(&key(e)));
         let mut body = match effort {
             Some(effort) => self.thinking(&base, effort),
             None => self.plain(&base),
@@ -852,13 +1072,7 @@ impl Model {
                             definitive: reason == Some("content_filter"),
                         });
                     }
-                    let content = choice["message"]["content"]
-                        .as_str()
-                        .ok_or("missing model content")?;
-                    if content.trim().is_empty() {
-                        return Err("empty model response".into());
-                    }
-                    return Ok(content.to_owned());
+                    return Ok(choice["message"].clone());
                 }
                 Ok(response) => {
                     let status = response.status();
@@ -867,11 +1081,26 @@ impl Model {
                         reason,
                         definitive: true,
                     };
-                    if status == StatusCode::BAD_REQUEST {
+                    let tools = !base["tools"].is_null();
+                    if status == StatusCode::BAD_REQUEST
+                        // How OpenRouter and others say that a model has no tools.
+                        || (tools && matches!(status.as_u16(), 404 | 422))
+                    {
                         let bytes = limited_body(response, 1024 * 1024).await?;
                         let text = String::from_utf8_lossy(&bytes);
+                        let lower = text.to_lowercase();
+                        let lacks = |what| {
+                            let name = self.name().to_owned();
+                            self.lacks.lock().unwrap().insert((name, what));
+                        };
+                        if tools && base["tool_choice"] != "auto" && lower.contains("tool_choice") {
+                            lacks("tool_choice");
+                            base["tool_choice"] = json!("auto");
+                            body["tool_choice"] = json!("auto");
+                            continue;
+                        }
                         if let Some(refused) = effort
-                            && text.to_lowercase().contains("reasoning")
+                            && lower.contains("reasoning")
                         {
                             eprintln!("Mira model refused thinking mode, continuing without it");
                             self.refused.lock().unwrap().insert(key(refused));
@@ -890,6 +1119,10 @@ impl Model {
                             base[field] = json!(budget);
                             body[field] = json!(budget);
                             continue;
+                        }
+                        // Not if it is about the size of the conversation.
+                        if tools && lower.contains("tool") && !lower.contains("context") {
+                            lacks("tools");
                         }
                         return Err(refusal(failure));
                     }

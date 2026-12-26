@@ -488,6 +488,7 @@ def serve(mira, tmp_path):
                             "self_critique": False,
                             "security_pass": False,
                             "include_summary": False,
+                            "agentic_tools": False,
                             **(review or {}),
                         },
                         "filter": filters or {},

@@ -6,9 +6,11 @@ from pathlib import Path
 
 from mira.analysis import severity
 from mira.config import FilterConfig
-from mira.core import engine, file_filter, file_types, priority
+from mira.core import engine, file_filter, file_types, passes, priority
 from mira.index import indexer, manifests
+from mira.llm import agentic_tools
 from mira.llm.prompts import footguns
+from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
 from mira.security import secrets_scan
 
 DATA = Path(__file__).parents[1] / "mira-core/src/review/data.json"
@@ -39,6 +41,15 @@ def vocabulary():
         "security_tests": engine._SECURITY_TEST_SUFFIXES,
         "style": severity._STYLE_KEYWORDS,
         "index_skip": indexer._SKIP_PATTERNS,
+        "tools": {
+            "definitions": [*agentic_tools.AGENTIC_TOOLS, SUBMIT_REVIEW_TOOL],
+            "instructions": passes._tools_system_suffix("{turns}"),
+            "submit": passes._FORCED_SUBMIT_PROMPT,
+            "skip_extensions": agentic_tools._SKIP_EXTS,
+            "skip_folders": agentic_tools._SKIP_DIRS,
+            "tests": agentic_tools._TEST_HINTS,
+            "common": sorted(agentic_tools._RANK_STOPWORDS),
+        },
         "unindexed": sorted(file_types._NON_INDEXABLE_LANGUAGES),
     }
 

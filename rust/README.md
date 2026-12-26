@@ -339,6 +339,25 @@ local model therefore stay within the limit, though they **get longer and slower
 walkthrough do not get this context. If the index cannot be read, the review runs
 without it and stderr says so.
 
+### Let the model look around
+
+As in Python, the model can read and search files of the repository at the reviewed
+commit before it submits its review, for example to check who calls a function that
+changed. This needs no index, and works for `mira review --base` too. It is **on by
+default and takes several model requests** for each part of a diff, one after the other.
+
+- `review.agentic_max_hops` is how often the model may ask, 10 by default. After that it
+  has to submit what it has.
+- `review.security_agentic: false` turns this off for the security pass only, and
+  `review.agentic_tools: false` for all. So does `review.code_context: false`.
+- The files take up to 80,000 characters, but only what is left of
+  `llm.max_context_tokens`. Set that to what your model can take. If nothing is left, the
+  review is a single request.
+- The endpoint must support tool calls. With vLLM, that takes
+  `--enable-auto-tool-choice` and a `--tool-call-parser`. If it refuses tools, Mira says
+  so on stderr, reviews in a single request and does not try them again until it restarts.
+- Common credential patterns in the files are masked, as in the diff.
+
 ### Scan indexed packages for vulnerabilities
 
 With `--publish` and `DATABASE_URL`, Mira looks up the packages of every indexed
@@ -497,7 +516,8 @@ else changed. Findings join the review and go through the same filters.
   merge score is at most 3. `model_errors` has the reason. Use the `review`
   command to retry, because `review-rest` only covers failed review chunks.
 - The pass adds at least one model request to every review. These count towards
-  `max_concurrent_chunks`, so with a limit of one they run after the review.
+  `max_concurrent_chunks`, so with a limit of one they run after the review. More follow
+  if the model [looks around](#let-the-model-look-around).
 - Set `review.security_pass: false` in the YAML, or turn it off in the
   dashboard, to skip it.
 
@@ -658,9 +678,9 @@ are not committed are left out. The team conventions come from the same commit. 
 posted, and no Git token is needed. The settings, options and output are the same as above.
 
 As in Python, the server's database, rules and index are not used, even if `DATABASE_URL`
-is set, and packages are not looked up on OSV.dev. Python also lets the model read other
-files of the repository and checks calls between Python files. Rust does neither yet, so it
-can miss callers that the branch breaks.
+is set, and packages are not looked up on OSV.dev. The model can
+[look at other files](#let-the-model-look-around) of the same commit. Python can also check
+calls between Python files (`review.python_call_verification`), which is not ported yet.
 
 ### Review any diff
 
