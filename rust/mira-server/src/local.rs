@@ -1,14 +1,34 @@
 //! One review from the command line, through the same steps as the server's.
-use crate::{Options, Result, Shared, dispatch, github::valid_name, prepare, runtime, settings};
-use mira_core::scheduler::{Platform, PullRequest};
+use crate::{
+    Deployment, Options, Result, Shared, client, delivery, dispatch,
+    git::{self, Branch},
+    github::valid_name,
+    model::{Model, Report, Usage},
+    prepare, runtime,
+    settings::{self, Settings},
+    walkthrough,
+};
+use mira_core::{
+    links::Edge,
+    review::Plan,
+    scheduler::{Platform, PullRequest},
+};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const GITHUB: &str = "https://api.github.com";
+const BOT: &str = "miracodeai";
+
+pub enum Source {
+    /// An address, or `owner/repo#1`.
+    PullRequest { address: String, token: String },
+    /// The commits of the current branch since it left this one.
+    Base(String),
+}
 
 pub struct Review {
-    /// An address, or `owner/repo#1`.
-    pub pr: String,
+    pub source: Source,
     /// Without it, the closest `.mira.yaml` upwards from here is used.
     pub config: Option<PathBuf>,
     /// The file belongs to the operator and not to a repository.
@@ -17,7 +37,6 @@ pub struct Review {
     pub max_comments: Option<usize>,
     pub confidence: Option<f64>,
     pub walkthrough: bool,
-    pub token: String,
     pub github_api_url: String,
     pub osv_api_url: String,
     pub database_url: Option<String>,
@@ -133,16 +152,71 @@ fn document(options: &Review) -> Result<Value> {
     Ok(document)
 }
 
-/// The result of the review, for people or programs. Posts it if `publish` is set.
+/// Adds what only the command line prints.
+pub(crate) fn detail(
+    result: &mut Value,
+    settings: &Settings,
+    report: &Report,
+    review: &delivery::Review<'_>,
+    dependents: &[Edge],
+    bot: &str,
+) {
+    result["token_usage"]["total_tokens"] = json!(report.usage.tokens());
+    result["walkthrough"] = report.described.json();
+    result["walkthrough_comment"] = json!(walkthrough::render(
+        report,
+        review,
+        settings.minimum,
+        &settings.config.review,
+        dependents,
+        bot,
+    ));
+}
+
+/// Only the model is asked. GitHub, the database and OSV.dev are not, as in Python.
+async fn review_branch(document: Value, model: &str, branch: Branch) -> Result<Value> {
+    let deployment = Deployment::deserialize(&document).map_err(|_| "invalid configuration")?;
+    let model = Model::new(deployment.llm, client()?)?.with(model, "", "");
+    let settings = Settings::new(&document, model, true)?;
+    let mut config = settings.config.clone();
+    config.conventions = branch.conventions;
+    config.bot_name = BOT.into();
+    let plan = Plan::prepare(&branch.diff, config, |s| s.chars().count() / 4)?;
+    let gated = settings.minimum.is_some();
+    let report = settings
+        .model
+        .review(plan, settings.walkthrough, gated, Usage::default())
+        .await?;
+    let mut review = delivery::Review::prepare(&report, Some(&[]), settings.minimum);
+    let mut errors = report.errors.clone();
+    errors.extend(dispatch::resummarize(&settings, &report, &mut review, ("", "")).await);
+    let mut result = dispatch::result(&report, &review, errors);
+    result["comments"] = json!(report.outcome.comments);
+    result["summary"] = json!(review.summary);
+    detail(&mut result, &settings, &report, &review, &[], BOT);
+    Ok(result)
+}
+
+/// The result of the review, for people or programs. Posts that of a pull request
+/// if `publish` is set.
 pub fn review(options: Review) -> std::result::Result<Value, String> {
-    let pr = parse(&options.pr, &options.github_api_url)?;
+    let (address, token) = match &options.source {
+        Source::PullRequest { address, token } => (address, token),
+        Source::Base(base) => {
+            let branch = git::branch(base)?;
+            let document = document(&options)?;
+            let model = options.model.as_deref().unwrap_or_default().trim();
+            return Ok(runtime()?.block_on(review_branch(document, model, branch))?);
+        }
+    };
+    let pr = parse(address, &options.github_api_url)?;
     let document = document(&options)?;
     let local = Local {
         model: options.model.unwrap_or_default().trim().into(),
     };
     let server = Options {
-        token: Some(options.token),
-        bot_name: "miracodeai".into(),
+        token: Some(token.clone()),
+        bot_name: BOT.into(),
         github_api_url: options.github_api_url,
         osv_api_url: options.osv_api_url,
         database_url: options.database_url,

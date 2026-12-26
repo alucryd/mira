@@ -255,7 +255,7 @@ or the upgrade must include a tested restore procedure.
 
 ### 6 · Repository intelligence, integrations and CLI compatibility
 
-Round out CLI compatibility with `--base` using the committed snapshot. Keep the
+Round out CLI compatibility with `--stdin` and a real model. Keep the
 safeguards on `--trust-execution-settings`. Test Responses, Bedrock Converse and Codex CLI
 against recorded requests, including missing credentials and process cleanup.
 
@@ -344,7 +344,12 @@ repositories without an index, and tools to read and search the repository
     `compat/test_cli.py` compares the output with Python. Intentional differences: an
     untrusted file cannot choose the model's address or key, `--model` always wins, closed
     pull requests are only reviewed with `--dry-run`, and dry runs leave no history.
-    Next: `--base` with the committed snapshot, and `--stdin` with a real model.
+
+15. **Done.** [`mira review --base`](README.md#review-a-branch-before-pushing-it) for the
+    committed changes of a local branch, with the conventions of the same commit.
+    `compat/test_cli.py` compares the prompts and output with Python. Not ported: reading
+    other files (`review.agentic_tools`) and `review.python_call_verification`.
+    Next: `--stdin` with a real model.
 
 The learning loop was finished with [the server's learning](README.md#learn-from-feedback).
 

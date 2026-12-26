@@ -645,8 +645,23 @@ refused, because it could send your API key and code elsewhere. For your own fil
 
 Other differences from Python: `--model` also wins over `review_model` and the dashboard,
 a pull request that is not open can only be reviewed with `--dry-run`, a dry run is not
-added to the history, and `--verbose` does not exist. `--base`, and `--stdin` with a real
-model, are not ported yet.
+added to the history, and `--verbose` does not exist. `--stdin` with a real model is not
+ported yet.
+
+### Review a branch before pushing it
+
+```sh
+rust/target/release/mira review --base main
+```
+
+This reviews what is committed on the current branch since it left `main`. Changes that
+are not committed are left out. The team conventions come from the same commit. Nothing is
+posted, and no Git token is needed. The settings, options and output are the same as above.
+
+As in Python, the server's database, rules and index are not used, even if `DATABASE_URL`
+is set, and packages are not looked up on OSV.dev. Python also lets the model read other
+files of the repository and checks calls between Python files. Rust does neither yet, so it
+can miss callers that the branch breaks.
 
 ## Replay a single review
 

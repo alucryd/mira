@@ -6,8 +6,8 @@ use crate::{
     github::{State, Target},
     indexing::Job as Indexing,
     installs::{self, Change},
-    learn, links,
-    model::Usage,
+    learn, links, local,
+    model::{Report, Usage},
     notices,
     push::{self, Push, Update},
     resolve,
@@ -533,32 +533,9 @@ async fn analyze(
     };
     let mut review = Review::prepare(&report, threads.as_deref(), settings.minimum);
     let mut errors = report.errors.clone();
-    // Without this, the summary can mention findings that were dropped.
-    if settings.config.review.include_summary
-        && outcome.failed_chunks == 0
-        && !review.kept.is_empty()
-        && (shared.publish || shared.show_findings)
-    {
-        let messages = summarize(
-            &review.kept,
-            &state.title,
-            &description,
-            settings.config.instructions(),
-        );
-        let usage = &report.usage;
-        match settings
-            .model
-            .complete(messages, usage, Some(0.0), false)
-            .await
-        {
-            Ok(reply) => {
-                let text = cap(without_thoughts(&reply).unwrap_or_default());
-                if !text.is_empty() {
-                    review.summary = text;
-                }
-            }
-            Err(reason) => errors.push(json!({"stage":"summary","reason":reason})),
-        }
+    if shared.publish || shared.show_findings {
+        let about = (state.title.as_str(), description.as_str());
+        errors.extend(resummarize(settings, &report, &mut review, about).await);
     }
     let mut notes = String::new();
     // `review-rest` describes only the remaining files.
@@ -663,39 +640,83 @@ async fn analyze(
             }
         });
     let check = Check::evaluate(&report, &review, delivery, settings.walkthrough);
-    let status = if interrupted {
+    if interrupted {
         return Ok((json!({"status":"stale"}), check, record));
-    } else if outcome.failed_chunks + outcome.failed_security > 0 {
-        "incomplete"
-    } else if skipped {
-        "skipped"
-    } else {
-        "completed"
-    };
-    let mut result = json!({
-        "status":status,"sha":target.sha,"reviewed_files":outcome.reviewed_paths.len(),
-        "total_chunks":outcome.total_chunks,"failed_chunks":outcome.failed_chunks,"security_failed":outcome.failed_security > 0,
-        "skipped_files":outcome.skipped_paths.len(),"token_usage":report.usage,"model_errors":errors,
-        "findings":outcome.comments.len(),"has_blocker":outcome.has_blocker(),
-        "delivery":delivery,"confidence":review.verdict,"threads_available":threads.is_some(),
-        "thread_resolution":resolution,"walkthrough_published":described,
-    });
+    }
+    let mut result = result(&report, &review, errors);
+    result["sha"] = json!(target.sha);
+    result["delivery"] = json!(delivery);
+    result["threads_available"] = json!(threads.is_some());
+    result["thread_resolution"] = json!(resolution);
+    result["walkthrough_published"] = json!(described);
     if shared.show_findings {
         result["comments"] = json!(outcome.comments);
         result["summary"] = json!(review.summary);
         result["walkthrough"] = json!(report.described.summary);
     }
     if shared.local.is_some() {
-        result["token_usage"]["total_tokens"] = json!(report.usage.tokens());
-        result["walkthrough"] = report.described.json();
-        result["walkthrough_comment"] = json!(walkthrough::render(
+        local::detail(
+            &mut result,
+            settings,
             &report,
             &review,
-            settings.minimum,
-            &settings.config.review,
             &dependents,
             &shared.bot,
-        ));
+        );
     }
     Ok((result, check, record))
+}
+
+/// Without this, the summary can mention findings that were dropped. Returns the
+/// error for the diagnostics if the model fails.
+pub(crate) async fn resummarize(
+    settings: &Settings,
+    report: &Report,
+    review: &mut Review<'_>,
+    (title, description): (&str, &str),
+) -> Option<Value> {
+    if !settings.config.review.include_summary
+        || report.outcome.failed_chunks > 0
+        || review.kept.is_empty()
+    {
+        return None;
+    }
+    let messages = summarize(
+        &review.kept,
+        title,
+        description,
+        settings.config.instructions(),
+    );
+    match settings
+        .model
+        .complete(messages, &report.usage, Some(0.0), false)
+        .await
+    {
+        Ok(reply) => {
+            let text = cap(without_thoughts(&reply).unwrap_or_default());
+            if !text.is_empty() {
+                review.summary = text;
+            }
+            None
+        }
+        Err(reason) => Some(json!({"stage":"summary","reason":reason})),
+    }
+}
+
+/// What every review reports, wherever its diff came from.
+pub(crate) fn result(report: &Report, review: &Review<'_>, errors: Vec<Value>) -> Value {
+    let outcome = &report.outcome;
+    let status = if outcome.failed_chunks + outcome.failed_security > 0 {
+        "incomplete"
+    } else if outcome.skip_reason.is_some() {
+        "skipped"
+    } else {
+        "completed"
+    };
+    json!({
+        "status":status,"reviewed_files":outcome.reviewed_paths.len(),
+        "total_chunks":outcome.total_chunks,"failed_chunks":outcome.failed_chunks,"security_failed":outcome.failed_security > 0,
+        "skipped_files":outcome.skipped_paths.len(),"token_usage":report.usage,"model_errors":errors,
+        "findings":outcome.comments.len(),"has_blocker":outcome.has_blocker(),"confidence":review.verdict,
+    })
 }

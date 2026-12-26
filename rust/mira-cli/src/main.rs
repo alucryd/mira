@@ -66,11 +66,16 @@ enum Command {
             value_parser = ["off", "read-only", "read-write"])]
         mcp: String,
     },
-    /// Review a GitHub pull request and post the result, or replay a recorded review of a diff.
+    /// Review a GitHub pull request and post the result, review the current branch, or
+    /// replay a recorded review of a diff.
     Review {
         /// Address of the pull request, or owner/repo#1.
-        #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+        #[arg(long, required_unless_present_any = ["base", "stdin"], conflicts_with_all = ["base", "stdin"])]
         pr: Option<String>,
+        /// Review what is committed on the current branch since it left this one. Uncommitted
+        /// changes are not included and nothing is posted.
+        #[arg(long, conflicts_with = "stdin")]
+        base: Option<String>,
         /// Read a diff and use --recording instead of a model. No network access.
         #[arg(long)]
         stdin: bool,
@@ -80,7 +85,7 @@ enum Command {
         #[arg(long, value_enum, default_value = "text")]
         output: output::Format,
         /// Synthetic JSON recording. Required if the diff has reviewable files.
-        #[arg(long, conflicts_with = "pr")]
+        #[arg(long, conflicts_with_all = ["pr", "base"])]
         recording: Option<PathBuf>,
         /// Settings to use instead of the closest .mira.yaml. With --stdin, only the
         /// first-pass review and filter settings are read.
@@ -112,7 +117,8 @@ enum Command {
         github_api_url: String,
         #[arg(long, default_value = "https://api.osv.dev")]
         osv_api_url: String,
-        /// Database of the server, for its settings, rules and index. Not written with --dry-run.
+        /// Database of the server, for its settings, rules and index. Not written with --dry-run
+        /// and not used with --base.
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
     },
@@ -171,7 +177,9 @@ fn run(command: Command) -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::Review {
-            pr: Some(pr),
+            pr,
+            base,
+            stdin: false,
             dry_run,
             output,
             config,
@@ -187,20 +195,25 @@ fn run(command: Command) -> Result<ExitCode, String> {
             database_url,
             ..
         } => {
-            let token = [token, github_token]
-                .into_iter()
-                .flatten()
-                .find(|token| !token.trim().is_empty())
-                .ok_or("set MIRA_GIT_TOKEN or GITHUB_TOKEN")?;
+            let source = match base {
+                Some(base) => mira_server::Source::Base(base),
+                None => mira_server::Source::PullRequest {
+                    address: pr.unwrap_or_default(),
+                    token: [token, github_token]
+                        .into_iter()
+                        .flatten()
+                        .find(|token| !token.trim().is_empty())
+                        .ok_or("set MIRA_GIT_TOKEN or GITHUB_TOKEN")?,
+                },
+            };
             let result = mira_server::review(mira_server::Review {
-                pr,
+                source,
                 config,
                 trusted: trust_execution_settings,
                 model,
                 max_comments,
                 confidence,
                 walkthrough: !no_walkthrough,
-                token,
                 github_api_url,
                 osv_api_url,
                 database_url,

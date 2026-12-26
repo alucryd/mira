@@ -6,6 +6,7 @@ mod dashboard;
 mod delivery;
 mod dispatch;
 mod fetch;
+mod git;
 mod github;
 mod history;
 mod index;
@@ -30,7 +31,7 @@ mod vulnerabilities;
 mod walkthrough;
 mod webhook;
 
-pub use local::{Review, review};
+pub use local::{Review, Source, review};
 
 use axum::{
     Json, Router,
@@ -189,6 +190,16 @@ async fn limited_body(mut response: reqwest::Response, limit: usize) -> Result<V
     Ok(bytes)
 }
 
+fn client() -> Result<Client> {
+    Client::builder()
+        .user_agent("mira-rust-preview")
+        .redirect(redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| "could not create HTTP client")
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -211,13 +222,7 @@ async fn prepare(
     mpsc::UnboundedReceiver<String>,
 )> {
     let deployment = Deployment::deserialize(&document).map_err(|_| "invalid deployment config")?;
-    let http = Client::builder()
-        .user_agent("mira-rust-preview")
-        .redirect(redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|_| "could not create HTTP client")?;
+    let http = client()?;
     let mut model = Model::new(deployment.llm, http.clone())?;
     if let Some(local) = &local {
         model = model.with(&local.model, "", "");

@@ -1,4 +1,4 @@
-"""Review a pull request from the command line, with Python's `mira` as the reference."""
+"""Review a pull request or branch from the command line, with Python's `mira` as the reference."""
 
 import json
 import signal
@@ -70,7 +70,7 @@ def review(mira, github, tmp_path):
     """Starts a dry run, unless the arguments include `--post`."""
 
     @contextmanager
-    def launch(*args, config=None, trust=True, env=(), pr=URL, command=None):
+    def launch(*args, config=None, trust=True, env=(), pr=URL, base=None, cwd=".", command=None):
         document = {
             "llm": {
                 "model": "fallback",
@@ -90,7 +90,8 @@ def review(mira, github, tmp_path):
             "MIRA_INDEX_DIR": str(tmp_path / "index"),
             **dict(env),
         }
-        args = [*(command or [mira]), "review", "--pr", pr, "--config", str(path), *args]
+        source = ["--pr", pr] if base is None else [f"--base={base}"]
+        args = [*(command or [mira]), "review", *source, "--config", str(path), *args]
         if not command:
             args += ["--osv-api-url", github.api]
         if "--post" in args:
@@ -100,7 +101,12 @@ def review(mira, github, tmp_path):
         if trust:
             args.append("--trust-execution-settings")
         with subprocess.Popen(
-            args, env=env, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            args,
+            env=env,
+            cwd=tmp_path / cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         ) as process:
             try:
                 yield Run(process)
@@ -111,10 +117,12 @@ def review(mira, github, tmp_path):
 
 
 def answer(sim, reply=REPLY):
-    """The review and the walkthrough, in either order."""
+    """The review and the walkthrough, in either order. Returns their prompts."""
+    prompts = {}
     for _ in range(2):
         call = sim.call()
         walkthrough = "high-level walkthrough" in call.body["messages"][0]["content"]
+        prompts[walkthrough] = [m["content"] for m in call.body["messages"]]
         call.reply(WALKTHROUGH if walkthrough else reply)
         if tool := call.body.get("tool_choice"):  # Python only reads tool calls.
             status, body = call.response.get()
@@ -122,6 +130,7 @@ def answer(sim, reply=REPLY):
             function = {**tool["function"], "arguments": message.pop("content")}
             message["tool_calls"] = [{"id": "1", "type": "function", "function": function}]
             call.response.put((status, body))
+    return prompts
 
 
 @pytest.mark.parametrize("reply", [REPLY, BLOCKER, '{"comments": []}'])
@@ -262,3 +271,100 @@ def test_settings_and_history_of_the_server(review, github, database):
     finally:
         app.set_setting("review_model", "")
         app.set_global_review_overrides({})
+
+
+def git(repo, *args):
+    who = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+    command = ["git", *who, "-c", "commit.gpgsign=false", *args]
+    return subprocess.run(command, cwd=repo, capture_output=True, check=True, text=True).stdout
+
+
+@pytest.fixture
+def checkout(tmp_path):
+    """A branch, a base that moved on, and changes that are not committed."""
+    cart = tmp_path / "src/cart.rs"
+    rules = tmp_path / "AGENTS.md"
+
+    def commit(message):
+        git(tmp_path, "add", "src", "AGENTS.md")
+        git(tmp_path, "commit", "-m", message)
+
+    git(tmp_path, "init", "--initial-branch=main", "--template=")
+    cart.parent.mkdir()
+    lines = [f"// line {n}\n" for n in range(1, 13)]
+    cart.write_text("".join(lines))
+    rules.write_text("Prices are in cents.\n")
+    # Read as a file, this would be a rule.
+    (tmp_path / "STYLE.md").symlink_to("AGENTS.md")
+    git(tmp_path, "add", "STYLE.md")
+    commit("Add a cart")
+    git(tmp_path, "checkout", "-b", "change")
+    lines[8] = "let total = price + quantity;\n"
+    cart.write_text("".join(lines))
+    (tmp_path / "src/caf\u00e9.rs").write_text("fn open() {}\n")
+    commit("Add totals")
+    git(tmp_path, "checkout", "main")
+    (tmp_path / "src/base.rs").write_text("BASE_ONLY\n")
+    commit("Move on")
+    git(tmp_path, "checkout", "change")
+    cart.write_text("UNCOMMITTED\n")
+    rules.write_text("UNCOMMITTED\n")
+    git(tmp_path, "add", "AGENTS.md")
+    # Neither may change what the model reads.
+    git(tmp_path, "config", "diff.noprefix", "true")
+    git(tmp_path, "config", "diff.external", "false")
+    return tmp_path
+
+
+@pytest.mark.parametrize("reply", [REPLY, BLOCKER, '{"comments": []}'])
+def test_branch_like_python(review, github, checkout, reply):
+    python = [str(Path(sys.executable).with_name("mira"))]
+    code = int(reply == BLOCKER)
+    results, prompts = [], []
+    # Neither a token nor the database is needed.
+    env = {"MIRA_GIT_TOKEN": "", "DATABASE_URL": "postgresql://127.0.0.1:1/none"}
+    for command in (None, python):
+        own = env if command is None else {}
+        args = {"base": "main", "cwd": "src", "env": own, "command": command}
+        with review("--output", "json", **args) as run:
+            prompts.append(answer(github, reply)[False])
+            out, err = run.finish(code)
+        results.append(json.loads(out[out.index("{\n") :]))
+    rust, reference = results
+    assert rust["token_usage"].pop("attempts") == 2
+    assert rust == reference and rust["reviewed_files"] == 2
+    # Rust asks for JSON where Python offers a tool.
+    (system, guide, diff), (expected, expected_guide, expected_diff) = prompts
+    assert guide == expected_guide
+    assert system.partition("\nReturn a JSON")[0] == expected.partition("\nUse the `submit")[0]
+    assert diff.partition("\n\nRespond with a JSON")[0] == expected_diff
+    text = system + guide + diff
+    assert "price + quantity" in text and "src/caf\u00e9.rs" in text
+    assert text.count("Prices are in cents.") == 1
+    assert "UNCOMMITTED" not in text and "BASE_ONLY" not in text
+    assert github.gets == github.writes == github.lookups == []
+
+
+def test_branch_without_changes(review, github, checkout):
+    with review(base="change") as run:
+        assert "No files to review." in run.finish()[0]
+    assert github.calls.empty()
+
+
+@pytest.mark.parametrize("base", ["unknown", "--output=stolen", ""])
+def test_unknown_base(review, github, checkout, base):
+    with review(base=base) as run:
+        assert "could not read the branch" in run.finish(1)[1]
+    assert not (checkout / "stolen").exists() and github.calls.empty()
+
+
+def test_base_outside_a_repository(review, github):
+    with review(base="main") as run:
+        assert "not a git repository" in run.finish(1)[1]
+
+
+@pytest.mark.parametrize("other", [["--stdin"], ["--pr", URL], ["--recording", "x"]])
+def test_base_excludes_other_sources(mira, other):
+    command = [mira, "review", "--base", "main", *other]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2 and "cannot be used with" in result.stderr
