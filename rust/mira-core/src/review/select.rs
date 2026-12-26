@@ -52,10 +52,15 @@ pub fn is_lockfile(path: &str) -> bool {
     LOCKFILE.is_match(path)
 }
 
-fn manifest(file: &File) -> bool {
+/// Whether a file names packages, including lockfiles.
+pub fn is_manifest(path: &str) -> bool {
     static MANIFEST: LazyLock<RegexSet> = LazyLock::new(|| RegexSet::new(&DATA.manifests).unwrap());
+    MANIFEST.is_match(path)
+}
+
+fn manifest(file: &File) -> bool {
     matches!(file.change, Change::Added | Change::Modified)
-        && MANIFEST.is_match(&file.path)
+        && is_manifest(&file.path)
         && !is_lockfile(&file.path)
 }
 

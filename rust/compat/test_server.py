@@ -120,6 +120,8 @@ class Services(BaseHTTPRequestHandler):
         if "/contents/" in self.path:
             path, _, ref = self.path.partition("/contents/")[2].partition("?ref=")
             assert ref == sim.sha
+            if unquote(path) in sim.unreadable:
+                return self.send(500)
             content = sim.files.get(unquote(path))
             return self.send(404 if content is None else 200, content or "")
         if "/comments?" in self.path:
@@ -249,6 +251,7 @@ class Simulation:
         self.writes = []
         self.graphql = []
         self.files = {}
+        self.unreadable = set()
         self.branch_status = self.archive_status = 200
         self.lookups = []
         self.vulnerable = {}

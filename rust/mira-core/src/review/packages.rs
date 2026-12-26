@@ -8,9 +8,15 @@ use std::sync::LazyLock;
 
 const MAX_ADVISORIES: usize = 3;
 
-fn regex(source: &str) -> Regex {
+pub(crate) fn regex(source: &str) -> Regex {
     Regex::new(source).expect("valid pattern")
 }
+
+pub(crate) static NPM_NAME: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^(@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9~-][A-Za-z0-9._~-]*$"));
+/// "1.2.3" also accepts later releases, so only "=1.2.3" names a crate's version.
+pub(crate) static EXACT: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"^=\s*\d+\.\d+\.\d+[0-9A-Za-z.+-]*$"));
 
 /// A package version that was not in the file before.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,13 +31,16 @@ pub struct Package {
     range: bool,
 }
 
-struct Declared {
+pub(crate) struct Declared {
     ecosystem: &'static str,
-    name: String,
-    requirement: String,
+    pub name: String,
+    pub requirement: String,
 }
 
-fn entries<'a>(table: &'a Value, key: &str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+pub(crate) fn entries<'a>(
+    table: &'a Value,
+    key: &str,
+) -> impl Iterator<Item = (&'a String, &'a Value)> + use<'a> {
     table[key].as_object().into_iter().flatten()
 }
 
@@ -39,9 +48,6 @@ fn npm(data: &Value) -> Vec<Declared> {
     // Only exact versions. Tags, ranges, URLs and aliases do not name one.
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
         regex(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
-    });
-    static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        regex(r"^(@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9~-][A-Za-z0-9._~-]*$")
     });
     [
         "dependencies",
@@ -54,7 +60,7 @@ fn npm(data: &Value) -> Vec<Declared> {
     .filter_map(|(name, version)| Some((name, version.as_str()?.trim())))
     .filter(|(name, version)| {
         name.len() <= 214
-            && NAME.is_match(name)
+            && NPM_NAME.is_match(name)
             && version.len() <= 256
             && VERSION.is_match(version)
     })
@@ -82,7 +88,7 @@ fn composer(data: &Value) -> Vec<Declared> {
         .collect()
 }
 
-fn python(spec: &str) -> Option<Declared> {
+pub(crate) fn python(spec: &str) -> Option<Declared> {
     static SPEC: LazyLock<Regex> =
         LazyLock::new(|| regex(r"^([A-Za-z0-9][A-Za-z0-9\-_.]*)\s*(?:\[[^\]]*\])?\s*([^;#]*)"));
     let found = SPEC.captures(spec.trim())?;
@@ -117,14 +123,12 @@ fn pyproject(data: &Value) -> Vec<Declared> {
 }
 
 /// A version on its own or in a table with other options.
-fn requirement(spec: &Value) -> &str {
+pub(crate) fn requirement(spec: &Value) -> &str {
     let version = spec.as_str().or_else(|| spec["version"].as_str());
     version.unwrap_or_default().trim()
 }
 
 fn cargo(data: &Value) -> Vec<Declared> {
-    // "1.2.3" also accepts later releases, so only "=1.2.3" names a version.
-    static EXACT: LazyLock<Regex> = LazyLock::new(|| regex(r"^=\s*\d+\.\d+\.\d+[0-9A-Za-z.+-]*$"));
     let targets = entries(data, "target").map(|(_, table)| table);
     [data, &data["workspace"]]
         .into_iter()
@@ -169,19 +173,27 @@ fn go(content: &str) -> Vec<Declared> {
     found
 }
 
+/// The data in a manifest with this name. None if it is neither JSON nor TOML.
+pub(crate) fn parsed(name: &str, content: &str) -> Option<Value> {
+    if name.ends_with(".json") || name == "composer.lock" {
+        return serde_json::from_str(content).ok();
+    }
+    if !name.ends_with(".toml") && !name.ends_with(".lock") {
+        return None;
+    }
+    let table = toml::from_str::<Map<String, Value>>(content);
+    table.ok().map(Value::Object)
+}
+
 /// None if the file is invalid or not a kind OSV.dev knows, such as a Dockerfile.
 fn declared(path: &str, content: &str) -> Option<Vec<Declared>> {
-    let json = || serde_json::from_str::<Value>(content).ok();
-    let toml = || {
-        toml::from_str::<Map<String, Value>>(content)
-            .ok()
-            .map(Value::Object)
-    };
-    Some(match path.rsplit('/').next()? {
-        "package.json" => npm(&json()?),
-        "composer.json" => composer(&json()?),
-        "pyproject.toml" => pyproject(&toml()?),
-        "Cargo.toml" => cargo(&toml()?),
+    let name = path.rsplit('/').next()?;
+    let data = || parsed(name, content);
+    Some(match name {
+        "package.json" => npm(&data()?),
+        "composer.json" => composer(&data()?),
+        "pyproject.toml" => pyproject(&data()?),
+        "Cargo.toml" => cargo(&data()?),
         "go.mod" => go(content),
         name if name.starts_with("requirements") && name.ends_with(".txt") => content
             .lines()

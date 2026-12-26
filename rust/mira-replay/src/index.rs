@@ -1,7 +1,10 @@
 //! Indexing decisions, for comparison with Python.
-use mira_core::index::{
-    Folder, Scope, Source, batches, conventions, describe, descriptions, folders, summaries,
-    summarize,
+use mira_core::{
+    index::{
+        Folder, Scope, Source, batches, conventions, describe, descriptions, folders, summaries,
+        summarize,
+    },
+    inventory::packages,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -18,6 +21,8 @@ pub struct Sample {
     indexed: BTreeMap<String, String>,
     described: String,
     conventions: Vec<BTreeMap<String, String>>,
+    #[serde(default)]
+    manifests: Vec<(String, String)>,
 }
 
 pub fn replay(sample: Sample) -> Result<Value, String> {
@@ -60,6 +65,7 @@ pub fn replay(sample: Sample) -> Result<Value, String> {
         "folders": groups.iter().map(|g| prompt(describe(g))).collect::<Vec<_>>(),
         "descriptions": descriptions(&sample.described, &all),
         "conventions": sample.conventions.iter().map(conventions).collect::<Vec<_>>(),
+        "manifests": sample.manifests.iter().map(|(p, c)| packages(p, c)).collect::<Vec<_>>(),
         "batches": batches(files).iter()
             .map(|batch| batch.iter().map(|f| &f.path).collect::<Vec<_>>())
             .collect::<Vec<_>>(),

@@ -9,8 +9,13 @@ use crate::{
     skips::{self, From},
     store::Store,
 };
-use mira_core::index::{
-    Scope, Source, batches, describe, descriptions, folder, folders, summaries, summarize,
+use mira_core::{
+    index::{
+        CONVENTIONS, Scope, Source, batches, conventions, describe, descriptions, folder, folders,
+        summaries, summarize,
+    },
+    inventory::packages,
+    review::is_manifest,
 };
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +28,8 @@ use tokio::{sync::watch, task::JoinSet};
 /// Pushes with more changes check every file, from one download.
 const SMALL: usize = 50;
 pub(crate) const READS: usize = 10;
+/// For manifests and conventions. Lockfiles are often larger than source files.
+const LARGEST: usize = 16 * MIB;
 /// The repository has no commits yet.
 const EMPTY: &str = "default branch not found";
 
@@ -251,6 +258,17 @@ impl Run {
         } else {
             update.changed.clone()
         };
+        let rules = |path: &str| CONVENTIONS.contains(&path);
+        // They are stored as one text, so one change needs all of them.
+        let ruled = all || wanted.iter().any(|path| rules(path));
+        let mut others: BTreeSet<String> = wanted
+            .iter()
+            .filter(|path| is_manifest(path) || rules(path))
+            .cloned()
+            .collect();
+        if ruled && !all {
+            others.extend(CONVENTIONS.map(String::from));
+        }
         wanted.retain(|path| scope.contains(path));
         let candidates = if all {
             known.keys().collect()
@@ -263,13 +281,48 @@ impl Run {
             .cloned()
             .collect();
 
-        let (contents, unread) = self.read(&at, wanted, all, size, &token).await?;
+        let mut limits: BTreeMap<_, _> = wanted.into_iter().map(|path| (path, size)).collect();
+        limits.extend(others.iter().map(|path| (path.clone(), size.max(LARGEST))));
+        let (contents, unread) = self.read(&at, limits, all, &token).await?;
+        // Without one of them, the stored text is the better one.
+        if ruled && !CONVENTIONS.iter().any(|path| unread.contains(*path)) {
+            let rules = CONVENTIONS.iter().filter_map(|path| {
+                let content = contents.get(*path)?.clone()?;
+                Some((path.to_string(), content))
+            });
+            let rules = conventions(&rules.collect());
+            store.save_conventions(repo, &rules).await?;
+        }
+        let manifests: Vec<_> = contents
+            .iter()
+            .filter(|(path, _)| is_manifest(path))
+            .map(|(path, content)| (path.clone(), content.clone().unwrap_or_default()))
+            .collect();
+        // Large lockfiles take a while.
+        let manifests = tokio::task::spawn_blocking(|| {
+            let parsed = manifests.into_iter().map(|(path, content)| {
+                let packages = packages(&path, &content);
+                (path, packages)
+            });
+            parsed.collect::<Vec<_>>()
+        });
+        let manifests = manifests
+            .await
+            .map_err(|_| "could not read the manifests")?;
+        let listed: Vec<_> = others.into_iter().collect();
+        store
+            .save_packages(repo, &manifests, all.then_some(&listed))
+            .await?;
+
         let mut files = vec![];
         let same = |path: &str, content: &str| {
             !update.again && known.get(path).is_some_and(|k| k.hash == hash(content))
         };
         for (path, content) in contents {
-            match content {
+            if !scope.contains(&path) {
+                continue;
+            }
+            match content.filter(|content| content.len() <= size) {
                 // Absent now, or no longer something to index.
                 None => {
                     gone.insert(path);
@@ -298,7 +351,7 @@ impl Run {
         self.progress(small.len());
         let saved = each(batches(files), limit, |batch| self.clone().summarize(batch)).await?;
         let updated = small.len() + saved.into_iter().sum::<usize>();
-        let missing = total - updated + unread;
+        let missing = total - updated + unread.len();
 
         if repair {
             // The last run may have stopped before its folders.
@@ -306,7 +359,7 @@ impl Run {
         }
         let described = self.clone().describe(store, &touched, limit).await?;
         if missing == 0 {
-            let changed = updated > 0 || repair || self.job.is_some();
+            let changed = updated > 0 || !manifests.is_empty() || repair || self.job.is_some();
             store.finish_index(repo, changed).await?;
         }
         let record = json!({"repo":repo,"index":{
@@ -325,20 +378,19 @@ impl Run {
         }
     }
 
-    /// Contents by path, and how many could not be read. None if the file is
-    /// absent, too large or not text.
+    /// Contents by path, and the files that could not be read. `wanted` has the
+    /// size limit of each. None if the file is absent, too large or not text.
     async fn read(
         self: &Arc<Self>,
         at: &Arc<Snapshot>,
-        wanted: BTreeSet<String>,
+        wanted: BTreeMap<String, usize>,
         all: bool,
-        size: usize,
         token: &str,
-    ) -> Result<(BTreeMap<String, Option<String>>, usize)> {
+    ) -> Result<(BTreeMap<String, Option<String>>, BTreeSet<String>)> {
         let mut contents = BTreeMap::new();
         if all && !wanted.is_empty() {
             let github = &self.shared.github;
-            let archive = github.archive(&self.repo, at, wanted.clone(), size, token);
+            let archive = github.archive(&self.repo, at, wanted.clone(), token);
             match archive.await {
                 Ok(found) => contents = found,
                 Err(reason) => {
@@ -348,10 +400,10 @@ impl Run {
         }
         let rest: Vec<_> = wanted
             .into_iter()
-            .filter(|path| !contents.contains_key(path))
+            .filter(|(path, _)| !contents.contains_key(path))
             .collect();
         let token: Arc<str> = token.into();
-        let read = each(rest, READS, |path| {
+        let read = each(rest, READS, |(path, size)| {
             let (run, at, token) = (self.clone(), at.clone(), token.clone());
             async move {
                 let github = &run.shared.github;
@@ -359,13 +411,15 @@ impl Run {
                 (content.await, path)
             }
         });
-        let mut unread = 0;
+        let mut unread = BTreeSet::new();
         for (content, path) in read.await? {
             match content {
                 Ok(content) => {
                     contents.insert(path, content);
                 }
-                Err(_) => unread += 1,
+                Err(_) => {
+                    unread.insert(path);
+                }
             }
         }
         Ok((contents, unread))

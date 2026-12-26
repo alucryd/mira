@@ -12,7 +12,8 @@ from test_parity import binary, replay  # noqa: F401
 from mira.core.file_types import EXTENSION_LANGUAGES
 from mira.index import indexer
 from mira.index.conventions import extract_conventions
-from mira.index.store import FileSummary
+from mira.index.manifests import is_manifest, parse_manifest
+from mira.index.store import FileSummary, _manifest_packages_for_write
 
 PATHS = [
     *(f"src/file{extension}" for extension in sorted(EXTENSION_LANGUAGES)),
@@ -93,6 +94,157 @@ CONVENTIONS = [
     {"AGENTS.md": "# Pull Requests\nx\n#### Deep\ny\n# Pull requesting\nz", "OTHER.md": "no"},
 ]
 
+CRATES = "registry+https://github.com/rust-lang/crates.io-index"
+NPM = "https://registry.npmjs.org"
+LOCKED = {
+    "": {"name": "app", "version": "0.0.0"},
+    "node_modules/a": {"version": "1.0.0", "resolved": f"{NPM}/a/-/a-1.0.0.tgz", "dev": True},
+    "node_modules/b/node_modules/a": {"version": "2.0.0-beta.1"},
+    # The same version once from a folder and once from the registry.
+    "node_modules/c/node_modules/a": {"version": "1.0.0", "resolved": "file:../a"},
+    "node_modules/d/node_modules/a": {"version": "3.0.0", "resolved": "file:../a"},
+    "node_modules/@x/y": {"version": "1.0.0", "resolved": f"{NPM}/@x/y/-/y-1.0.0.tgz?k=/z#h"},
+    "node_modules/@node_modules/z": {"version": "5.0.0"},
+    "node_modules/git": {"version": "1.0.0", "resolved": "git+ssh://git@example.com/git.git"},
+    "node_modules/nohost": {"version": "1.0.0", "resolved": "https:///nohost/-/nohost-1.0.0.tgz"},
+    "node_modules/other": {"version": "1.0.0", "resolved": f"{NPM}/a/-/a-1.0.0.tgz"},
+    "node_modules/short": {"version": "1.0.0", "resolved": "short/-/short-1.0.0.tgz"},
+    "node_modules/alias": {"version": "1.0.0", "name": "real"},
+    "node_modules/link": {"version": "1.0.0", "link": True},
+    "node_modules/bundled": {"version": "1.0.0", "inBundle": True},
+    "node_modules/range": {"version": "^4.0.0"},
+    "node_modules/zero": {"version": "01.0.0"},
+    "node_modules/dist/lib": {"version": "6.0.0"},
+    "node_modules/none": {},
+    "packages/own": {"version": "1.0.0"},
+}
+OLD = {
+    "a": {"version": "1.0.0", "dependencies": {"a": {"version": "2.0.0", "bundled": True}}},
+    "p": {"dependencies": {"c": {"version": "3.0.0", "dev": True, "resolved": "c/-/c-3.0.0.tgz"}}},
+    "bad": "text",
+}
+REQUIREMENTS = """# comment
+-r other.txt
+./local
+/abs
+requests[security,socks]==2.31.0 --hash=sha256:abc
+django>=4.2,<5.0
+numpy ~= 1.26  # why
+exact===1.0
+bare
+twice==1
+twice==2
+marker>=1; python_version < "3.9"
+direct @ https://example.com/x.whl
+?
+"""
+PYPROJECT = """
+[project]
+dependencies = ["requests[socks]>=2.31, <3", "click==8.1.7; python_version > '3'", "bare", 3, "?"]
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+Docs = ["sphinx"]
+extra = ["redis"]
+[tool.poetry.dependencies]
+python = "^3.11"
+httpx = "^0.27"
+table = { version = "1.0", extras = ["x"] }
+git = { git = "https://example.com/x" }
+[tool.poetry.group.lint.dependencies]
+ruff = "*"
+[tool.poetry.group.main.dependencies]
+attrs = "23"
+"""
+CARGO = """
+[dependencies]
+serde = "1"
+exact = "=1.2.3"
+renamed = { package = "real-name", version = "= 0.4.0" }
+local = { path = "../local", version = "1" }
+shared.workspace = true
+forked = { git = "https://example.com/forked", version = "=1.0.0" }
+private = { registry = "corp", version = "=1.0.0" }
+[dev-dependencies]
+tempfile = "3"
+[build-dependencies]
+cc = "1"
+[target.'cfg(unix)'.dependencies]
+nix = "0.29"
+[workspace.dependencies]
+shared = { version = "2", features = ["x"] }
+"""
+CARGO_LOCK = f"""
+[[package]]
+name = "own"
+version = "0.1.0"
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "{CRATES}"
+[[package]]
+name = "private"
+version = "1.0.0"
+source = "registry+https://example.com/index"
+"""
+GO = """module example.com/app
+go 1.21
+require example.com/single v0.1.0
+require (
+    // example.com/no v1.0.0
+    example.com/a v1.9.1
+    example.com/b v1.7.0 // indirect
+)
+replace example.com/a => ../a
+"""
+DOCKER = f"""FROM python:3.12 AS build
+  from\t--platform=$BUILDPLATFORM alpine
+FROM --platform=linux/amd64
+FROM --platform=$BUILDPLATFORM AS builder
+FROM registry.example:5000/team/app
+FROM localhost:5000/team/app:1.2
+FROM $BASE:1
+FROM ubuntu:24.04@sha256:{"a" * 64}
+RUN echo FROM no
+"""
+PIP_LOCK = """
+[[package]]
+name = "a"
+version = "1.0"
+[[package]]
+name = "no-version"
+"""
+COMPOSER = {"require": {"php": ">=8.1", "a/b": " ^10.0 ", "c/d": 1}, "require-dev": {"e/f": "*"}}
+COMPOSER_LOCK = {
+    "packages": [{"name": "a/b", "version": "10.1"}, {"name": "c/d"}, "text"],
+    "packages-dev": [{"name": "e/f", "version": "1"}],
+}
+PACKAGE = {
+    "dependencies": {"a": " ^1 ", "twice": "1", "bad": 1},
+    "devDependencies": {"b": "2", "twice": "2"},
+    "peerDependencies": {"c": ">=3"},
+    "optionalDependencies": {"@x/y": "file:../y"},
+}
+MANIFESTS = [
+    ("web/package.json", json.dumps(PACKAGE)),
+    ("package-lock.json", json.dumps({"packages": LOCKED})),
+    ("old/package-lock.json", json.dumps({"dependencies": OLD})),
+    ("requirements.txt", REQUIREMENTS),
+    ("tests/requirements-ci.txt", "pytest==8\n"),
+    ("pyproject.toml", PYPROJECT),
+    ("Cargo.toml", CARGO),
+    ("Cargo.lock", CARGO_LOCK),
+    ("go.mod", GO),
+    ("Dockerfile", DOCKER),
+    ("a/web.Dockerfile", "FROM scratch"),
+    ("uv.lock", PIP_LOCK),
+    ("poetry.lock", PIP_LOCK),
+    ("composer.json", json.dumps(COMPOSER)),
+    ("composer.lock", json.dumps(COMPOSER_LOCK)),
+    ("README.md", REQUIREMENTS),
+    *((path, "[") for path in ("package.json", "package-lock.json", "Cargo.toml", "uv.lock")),
+    *((path, "[]") for path in ("package.json", "composer.lock", "a/package-lock.json")),
+]
+
 
 class Model:
     """Answers every request alike and keeps what it was asked."""
@@ -145,6 +297,23 @@ def directories():
     return model.asked, stored
 
 
+def inventory(path, content):
+    """What Python stores, in the order Rust reads it: tables sorted by key."""
+    if path.endswith((".json", "composer.lock")) and content[0] == "{":
+        content = json.dumps(json.loads(content), sort_keys=True)
+    found = [vars(p) for p in parse_manifest(path, content, for_inventory=True)]
+    return [
+        {
+            "name": p["name"],
+            "kind": p["kind"],
+            "version": p["version"],
+            "dev": p["is_dev"],
+            "scan": p["scan_eligible"],
+        }
+        for p in _manifest_packages_for_write(path, found, replace_order=True)
+    ]
+
+
 def test_indexing_matches_python(binary):  # noqa: F811
     sample = {
         "paths": PATHS,
@@ -154,6 +323,7 @@ def test_indexing_matches_python(binary):  # noqa: F811
         "indexed": INDEXED,
         "described": json.dumps(DESCRIBED),
         "conventions": CONVENTIONS,
+        "manifests": MANIFESTS,
     }
     report = replay(binary, {"index": sample})["index"]
     assert report["wanted"] == [p for p in PATHS if indexer._should_index(p, EXCLUDE)]
@@ -175,6 +345,13 @@ def test_indexing_matches_python(binary):  # noqa: F811
     asked, stored = directories()
     assert report["folders"] == asked
     assert report["descriptions"] == stored
+    for (path, content), found in zip(MANIFESTS, report["manifests"], strict=True):
+        expected = inventory(path, content)
+        if not path.endswith("package-lock.json"):
+            # Only there does the order decide which version the dashboard shows.
+            found, expected = (sorted(rows, key=lambda p: p["name"]) for rows in (found, expected))
+        assert found == expected, path
+        assert bool(found) == (is_manifest(path) and len(content) > 2), path
     assert report["conventions"] == [extract_conventions(files) for files in CONVENTIONS]
 
 

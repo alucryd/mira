@@ -191,8 +191,8 @@ impl Store {
             "SELECT owner, repo, title, content, updated_at FROM review_context LIMIT 0",
             "SELECT title, content, enabled, updated_at FROM global_rules LIMIT 0",
             "SELECT key, value FROM settings LIMIT 0",
-            "SELECT id, owner, repo, name, kind, version, file_path, is_dev FROM package_manifests LIMIT 0",
-            "SELECT platform, owner, repo, status, index_mode, files_indexed, file_count_estimate, installation_id, error, last_indexed_at, private, base_branch_policy FROM repos LIMIT 0",
+            "SELECT id, owner, repo, name, kind, version, file_path, is_dev, updated_at, scan_eligible FROM package_manifests LIMIT 0",
+            "SELECT platform, owner, repo, status, index_mode, files_indexed, file_count_estimate, installation_id, error, last_indexed_at, private, base_branch_policy, conventions FROM repos LIMIT 0",
             "SELECT owner, repo, path, language, summary, content_hash, loc, updated_at FROM files LIMIT 0",
             "SELECT owner, repo, file_path, name, kind, signature, description FROM symbols LIMIT 0",
             "SELECT owner, repo, source_path, target_path FROM imports LIMIT 0",
@@ -302,7 +302,7 @@ impl Store {
         })
     }
 
-    /// Names of the packages the Python indexer found in the repository.
+    /// Names of the packages in the repository's index.
     pub async fn packages(&self, pr: &PullRequest) -> Result<Vec<String>> {
         let (owner, repo, _) = coordinates(pr)?;
         let query = sqlx::query_scalar(

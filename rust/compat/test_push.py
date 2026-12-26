@@ -23,7 +23,14 @@ def code(name, size=1):
 @pytest.fixture
 def repo(database):
     url, app, _ = database
-    for table in ("files", "symbols", "imports", "directories", "webhook_skips"):
+    for table in (
+        "files",
+        "symbols",
+        "imports",
+        "directories",
+        "package_manifests",
+        "webhook_skips",
+    ):
         app._exec(f"DELETE FROM {table}")
     app._exec("DROP TABLE IF EXISTS index_runs")
     app._exec("DELETE FROM repos")
@@ -136,6 +143,69 @@ def test_a_push_updates_only_what_changed(serve, repo):  # noqa: F811
         # Now the index is what a full run would give.
         push(sim, forced=True)
         assert finish(sim, 0)[1]["updated"] == 0
+
+
+def test_a_push_updates_packages_and_conventions(serve, repo):  # noqa: F811
+    url, app, index = repo
+
+    def packages():
+        found = index.list_manifest_packages()
+        return sorted((p.file_path, p.name, p.version, p.is_dev, p.scan_eligible) for p in found)
+
+    old = {"kind": "npm", "version": "1", "is_dev": False}
+    for path in ("package.json", "gone/package.json", "never/package.json"):
+        index.replace_manifest_packages(path, [old | {"name": "old", "file_path": path}])
+    index._commit()
+    app.set_repo_conventions("demo", "repo", "Old rules")
+    lock = {"node_modules/a": {"version": "1.0.0"}, "node_modules/b/node_modules/a": {}}
+    lock["node_modules/b/node_modules/a"] = {"version": "2.0.0", "resolved": "file:../a"}
+    with serve(publish=True, database=url, index={"max_file_size": 100}) as sim:
+        sim.files = {path: code(path)[:90] for path in ("a/app.py", "a/old.py", "b/same.py")}
+        sim.files |= {
+            "package.json": json.dumps({"devDependencies": {"new": "^1", "x" * 3000: "1"}}),
+            "package-lock.json": json.dumps({"packages": lock}),
+            "AGENTS.md": "Be kind",
+            "STYLE.md": "Be brief",
+        }
+        # Larger than source files may be, and nothing here is one.
+        push(
+            sim,
+            {"modified": ["package.json", "package-lock.json"], "removed": ["gone/package.json"]},
+        )
+        assert finish(sim, 0)[1]["missing"] == 0
+        new = [
+            ("package-lock.json", "a", "1.0.0", False, True),
+            ("package-lock.json", "a", "2.0.0", False, False),
+            ("package.json", "new", "^1", True, True),
+        ]
+        never = ("never/package.json", "old", "1", False, True)
+        assert packages() == [never, *new]
+        assert app.get_repo("demo", "repo").last_indexed_at
+        assert app.get_repo("demo", "repo").conventions == "Old rules"
+
+        # One changed file brings the others along.
+        push(sim, {"modified": ["STYLE.md"]})
+        finish(sim, 0)
+        rules = app.get_repo("demo", "repo").conventions
+        assert "Be kind" in rules and "Be brief" in rules
+
+        # A file that cannot be read keeps what is known, until the next push.
+        sim.unreadable = {"package.json", "AGENTS.md"}
+        push(sim, {"modified": ["package.json", "AGENTS.md"]})
+        assert finish(sim, 0)[1]["missing"] == 2
+        assert packages() == [never, *new]
+        assert app.get_repo("demo", "repo").conventions == rules
+        assert pending(app) == [(True,)]
+
+        # That one looks at everything, and also finds what no push mentioned.
+        sim.unreadable = set()
+        del sim.files["AGENTS.md"], sim.files["STYLE.md"]
+        sim.files["package.json"] = "{"
+        push(sim, {"modified": ["README.md"]})
+        assert finish(sim, 0)[1]["missing"] == 0
+        assert packages() == new[:2]
+        assert app.get_repo("demo", "repo").conventions == ""
+        assert pending(app) == [(False,)]
 
 
 def test_many_changes_come_from_one_download(serve, repo):  # noqa: F811

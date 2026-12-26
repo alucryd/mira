@@ -281,7 +281,12 @@ Port indexing in these steps:
    on a first index, files are counted before the prompt opens, and the estimate leaves
    out skipped repositories. Not ported: `/api/repos/sync`, which finds repositories
    added while Mira was stopped, and renamed repositories.
-6. Store the full package inventory and the conventions.
+6. **Done.** Store the full package inventory (`mira-core/src/inventory.rs`) and the
+   conventions. `compat/test_index.py` compares the parsers with Python, and
+   `compat/test_push.py` covers storage and unreadable files. Intentional differences:
+   a push that changes a conventions file updates them, removing the last such file
+   clears them, and manifests over 16 MiB are left out. The parsers for review comments
+   stay separate, as those only take packages OSV.dev can look up.
 7. Give reviews the index as context, with symbol search.
 
 Then port cross-repository relationships, vulnerability scanning of the whole

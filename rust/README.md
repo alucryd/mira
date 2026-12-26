@@ -296,7 +296,11 @@ needs read access to **Contents**. Admins start the first index
   `llm.indexing_model`, then `llm.model`. `index.max_file_size` and
   `filter.exclude_patterns` apply too.
 - Each run prints one JSON line with the numbers of updated, removed and missing files.
-- Package lists and team conventions are not updated yet. Python's stay as they were.
+- Mira lists the packages in manifests and lockfiles of up to 16 MiB, whatever
+  `filter.exclude_patterns` says. This needs no model request.
+- Team conventions come from `AGENTS.md`, `CONTRIBUTING.md`, `CONVENTIONS.md`,
+  `STYLE.md`, `STYLEGUIDE.md`, `.github/copilot-instructions.md` and `.cursorrules`.
+  Reviews do not use them yet.
 
 ### Index repositories from the dashboard
 

@@ -135,15 +135,14 @@ impl Github {
             .collect())
     }
 
-    /// These files from one download. The value is None for a file that is not
-    /// text or has more than `limit` bytes. GitHub leaves out files marked
+    /// These files from one download, each with its size limit. The value is
+    /// None for a file that is not text or exceeds it. GitHub leaves out files marked
     /// `export-ignore`, so read absent ones separately.
     pub async fn archive(
         &self,
         repo: &str,
         at: &Snapshot,
-        wanted: BTreeSet<String>,
-        limit: usize,
+        wanted: BTreeMap<String, usize>,
         token: &str,
     ) -> Result<BTreeMap<String, Option<String>>> {
         let mut response = self.read(repo, &["tarball", &at.commit], "", token).await?;
@@ -169,7 +168,7 @@ impl Github {
             return Err("archive request failed");
         }
         let packed = limited_body(response, ARCHIVE).await?;
-        tokio::task::spawn_blocking(move || unpack(&packed, &wanted, limit, UNPACKED))
+        tokio::task::spawn_blocking(move || unpack(&packed, &wanted, UNPACKED))
             .await
             .map_err(|_| "could not unpack the archive")?
     }
@@ -212,8 +211,7 @@ impl Github {
 
 fn unpack(
     packed: &[u8],
-    wanted: &BTreeSet<String>,
-    limit: usize,
+    wanted: &BTreeMap<String, usize>,
     total: u64,
 ) -> Result<BTreeMap<String, Option<String>>> {
     const INVALID: &str = "could not unpack the archive";
@@ -228,12 +226,12 @@ fn unpack(
         // GitHub puts everything in one folder.
         let path = text(entry.path_bytes().into_owned())
             .and_then(|path| path.split_once('/').map(|(_, path)| path.to_owned()))
-            .filter(|path| wanted.contains(path));
-        let Some(path) = path else {
+            .and_then(|path| Some((wanted.get(&path)?, path)));
+        let Some((limit, path)) = path else {
             continue;
         };
         let mut content = None;
-        if entry.size() <= limit as u64 {
+        if entry.size() <= *limit as u64 {
             let mut bytes = vec![];
             entry.read_to_end(&mut bytes).map_err(|_| INVALID)?;
             // A cut archive ends early without an error.
@@ -264,8 +262,8 @@ mod tests {
         tar.append_data(&mut header, "top/a.py", &[b'a'; 5000][..])
             .unwrap();
         let packed = tar.into_inner().unwrap().finish().unwrap();
-        let wanted = BTreeSet::from(["a.py".to_owned()]);
-        let unpack = |packed: &[u8], total| unpack(packed, &wanted, 5000, total);
+        let wanted = BTreeMap::from([("a.py".to_owned(), 5000)]);
+        let unpack = |packed: &[u8], total| unpack(packed, &wanted, total);
         assert_eq!(
             unpack(&packed, UNPACKED).unwrap()["a.py"]
                 .as_ref()
@@ -295,9 +293,8 @@ mod tests {
                     return Ok(serde_json::json!({"branch": branch}));
                 };
                 let files = github.files(repo, &at, "key").await?;
-                let archive = github
-                    .archive(repo, &at, files.clone(), 1000, "key")
-                    .await?;
+                let wanted = files.iter().map(|path| (path.clone(), 1000)).collect();
+                let archive = github.archive(repo, &at, wanted, "key").await?;
                 let mut single = BTreeMap::new();
                 for path in files.iter().map(|p| &**p).chain(["absent.py"]) {
                     let file = github.file(repo, &at.commit, path, 1000, "key").await?;

@@ -5,7 +5,10 @@ use crate::{
     Result,
     store::{PLATFORM, Store, failed, int, now, text},
 };
-use mira_core::index::{Folder, Source, Summary};
+use mira_core::{
+    index::{Folder, Source, Summary},
+    inventory::Package,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -271,6 +274,84 @@ impl Store {
                 .map_err(failed)?;
         }
         tx.commit().await.map_err(failed)
+    }
+
+    /// Replace the packages of these files, or nothing on failure. `listed` has
+    /// every manifest in the repository, if known, and removes all others.
+    pub async fn save_packages(
+        &self,
+        repo: &str,
+        files: &[(String, Vec<Package>)],
+        listed: Option<&Vec<String>>,
+    ) -> Result<()> {
+        let (owner, repo) = names(repo)?;
+        let now = now()?;
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        if let Some(listed) = listed {
+            sqlx::query(
+                "DELETE FROM package_manifests WHERE owner=$1 AND repo=$2 AND file_path<>ALL($3)",
+            )
+            .bind(owner)
+            .bind(repo)
+            .bind(listed)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
+        for (path, packages) in files {
+            sqlx::query(
+                "DELETE FROM package_manifests WHERE owner=$1 AND repo=$2 AND file_path=$3",
+            )
+            .bind(owner)
+            .bind(repo)
+            .bind(path)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+            let packages: Vec<_> = packages.iter().filter(|p| fits(&[&p.name])).collect();
+            let flags = |flag: fn(&Package) -> bool| -> Vec<i32> {
+                packages.iter().map(|p| i32::from(flag(p))).collect()
+            };
+            let [names, kinds, versions] = columns(
+                packages
+                    .iter()
+                    .map(|p| [&*p.name, p.kind, &*p.version].map(text)),
+            );
+            // In this order, as the dashboard shows the last version in a lockfile.
+            sqlx::query(
+                "INSERT INTO package_manifests \
+                 (owner, repo, file_path, updated_at, name, kind, version, is_dev, scan_eligible) \
+                 SELECT $1, $2, $3, $4, name, kind, version, dev, scan \
+                 FROM UNNEST($5::text[], $6::text[], $7::text[], $8::int[], $9::int[]) \
+                 WITH ORDINALITY AS p (name, kind, version, dev, scan, n) ORDER BY n",
+            )
+            .bind(owner)
+            .bind(repo)
+            .bind(path)
+            .bind(now)
+            .bind(names)
+            .bind(kinds)
+            .bind(versions)
+            .bind(flags(|p| p.dev))
+            .bind(flags(|p| p.scan))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
+        tx.commit().await.map_err(failed)
+    }
+
+    pub async fn save_conventions(&self, repo: &str, rules: &str) -> Result<()> {
+        let (owner, repo) = names(repo)?;
+        sqlx::query("UPDATE repos SET conventions=$4 WHERE platform=$1 AND owner=$2 AND repo=$3")
+            .bind(PLATFORM)
+            .bind(owner)
+            .bind(repo)
+            .bind(text(rules))
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
     }
 
     /// Store descriptions by path. Folders without one keep what they had.
