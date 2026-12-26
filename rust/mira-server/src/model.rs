@@ -1146,14 +1146,9 @@ impl Model {
                         delay = delay.max(retry);
                     }
                 }
-                Err(error) if error.is_connect() || error.is_timeout() => {
-                    failure = if error.is_timeout() {
-                        "model timeout"
-                    } else {
-                        "model connection failed"
-                    }
-                    .into();
-                }
+                Err(error) if error.is_connect() => failure = "model connection failed".into(),
+                // The same request would most likely take as long again.
+                Err(error) if error.is_timeout() => return Err("model timeout".into()),
                 Err(_) => return Err("model request failed".into()),
             }
             attempt += 1;

@@ -659,7 +659,7 @@ def test_stale_head_and_nonretryable_model_error(serve):
 
 def test_chunk_capacity_timeout_and_shutdown(serve):
     with serve(
-        llm={"max_context_tokens": 2027, "request_timeout": 1, "max_retries": 1},
+        llm={"max_context_tokens": 2027, "request_timeout": 1, "max_retries": 3},
         review={"max_concurrent_chunks": 1},
     ) as sim:
         sim.diff = DIFF + "--- a/b.go\n+++ b/b.go\n@@ -1 +1 @@\n-old\n+new\n"
@@ -667,7 +667,9 @@ def test_chunk_capacity_timeout_and_shutdown(serve):
         first = sim.call()
         assert sim.calls.empty()
         assert first.disconnected.wait(3)
-        sim.call().reply('{"comments":[]}')
+        second = sim.call()
+        assert second.body != first.body  # a timeout is not retried
+        second.reply('{"comments":[]}')
         result = sim.result()["result"]
         assert result["total_chunks"] == 2 and result["failed_chunks"] == 1
         assert result["reviewed_files"] == 1

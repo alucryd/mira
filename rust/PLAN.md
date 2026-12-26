@@ -170,7 +170,8 @@ one at a time.
   prompt and keep rule. Local JSON mode replaces the tool call.
 - Done. [Hosted and fallback models](README.md#hosted-and-fallback-models) follow
   Python's provider table, including `fallback_model` and a refused output budget.
-  Intentional difference: neither the endpoint nor the key variable has a default.
+  Intentional differences: neither the endpoint nor the key variable has a default,
+  and [a timed-out request](README.md#slow-local-models) is not sent again.
   `MIRA_PROVIDERS_JSON_PATH` is not read yet.
 - Decided on 2026-12-25: do not read `.mira.yaml` from reviewed repositories, as in
   Python. The root README used to claim otherwise and is corrected. If this

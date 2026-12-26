@@ -591,8 +591,8 @@ the self-check, thread replies and rule learning never ask for thinking.
 - If the endpoint answers 400 and mentions reasoning, Mira logs it and continues
   without thinking for that model and mode until it restarts.
 - Thinking uses up `llm.max_tokens` and `llm.request_timeout`. A reply cut off by
-  a budget below 16,384 tokens is retried once at 16,384. Raise both for slow
-  local models, or set the mode to `off`.
+  a budget below 16,384 tokens is retried once at 16,384. For slow local
+  models, [raise the timeout](#slow-local-models) or set the mode to `off`.
 
 ### Hosted and fallback models
 
@@ -614,14 +614,31 @@ key only comes from the variable named in `llm.api_key_env`.
 - The Responses API, Bedrock, Codex CLI and `MIRA_PROVIDERS_JSON_PATH` are not
   supported yet.
 
+### Slow local models
+
+`llm.request_timeout` is in seconds, 120 by default. A whole answer must arrive within
+it, including thinking. To allow for the longest one, divide `llm.max_tokens` by the
+tokens per second your model writes, and add some room for reading the prompt. At 25
+tokens per second, the default 16,384 tokens take about 11 minutes:
+
+```yaml
+llm:
+  request_timeout: 900
+```
+
+If the time runs out, the diagnostics say `model timeout`. Unlike Python, Mira does not
+send the same request again, as it would most likely take as long. It asks
+`llm.fallback_model` if there is one. Failed connections and server errors are still
+retried, up to `llm.max_retries` attempts.
+
 ### Controlling load
 
 The example permits **one review and one chunk at a time**. With both limits
 positive, the model can receive up to their product in simultaneous requests.
 An omitted or zero `max_concurrent_reviews` means unlimited reviews. The
-default chunk cap is five. `max_retries` counts total attempts per chunk.
-Timeouts are in seconds. A model must support JSON object responses and return
-a `comments` array. Failed chunks yield an incomplete review.
+default chunk cap is five. `max_retries` counts total attempts per request.
+A model must support JSON object responses and return a `comments` array. Failed
+chunks yield an incomplete review.
 
 Open and reopen events request a review. A changed head cancels the previous
 worker even with `review_on_synchronize: false`. Closing the HTTP request frees
