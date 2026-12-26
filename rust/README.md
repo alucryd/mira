@@ -523,6 +523,9 @@ Rust continues from Python's progress in the same way. Back up the database firs
   `relationship_overrides` and `custom_edges` when an admin first edits a link. It refuses
   to start if they are missing or outdated. Start the current Python server on the
   database once to fix that.
+- With `--publish`, both servers must use the same GitHub App. Opening the dashboard takes
+  repositories off the list that the App cannot see. For a trial with another App, use
+  [a copy](packaging/arch/TRIAL.md).
 - Without `--publish` the database is only read, so a trial cannot change the
   progress Python relies on.
 - An unset `DATABASE_URL` disables history. SQLite is not supported yet and a

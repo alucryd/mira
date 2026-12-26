@@ -107,7 +107,8 @@ threads and threshold enforcement.
    beside the Python one. Startup, health, publishing, logging, restart after a
    crash and shutdown were smoke-tested in a systemd container with simulated
    GitHub and model services.
-2. Route a private test repository exclusively to Rust. Start read-only with
+2. Follow the [checklist](packaging/arch/TRIAL.md). Route a private test repository
+   exclusively to Rust. Start read-only with
    one review and one chunk at a time. Verify the configured model returns
    usable findings and a walkthrough. Check model load after cancellation.
 3. Enable publishing on that repository. Verify inline anchors, suggestions

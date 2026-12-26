@@ -59,6 +59,9 @@ sudo journalctl -u mira-rust.service -o cat -f
 Each finished review is one JSON line in the journal. Startup and check errors
 are plain text.
 
+To try it beside your Python server on one repository, and then switch, follow the
+[checklist](TRIAL.md).
+
 ## Stop and roll back
 
 Pause webhook delivery and wait for active reviews to reach the journal if you
