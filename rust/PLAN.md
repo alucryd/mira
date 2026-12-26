@@ -245,7 +245,8 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   admin and a member. Intentional differences: it answers one request at a time, and
   also signs out when it is terminated.
 - Done. `/api/events` announces new and uninstalled repositories (milestone 6).
-- The [Arch package](packaging/arch/README.md) does not install the built pages yet.
+- Done. The binary can [contain the pages](README.md#try-the-dashboard), as the
+  [Arch package](packaging/arch/README.md) does.
 
 **Done when** the unmodified dashboard passes login, settings, review history
 and live progress tests on both backends. Test dashboard and MCP operations

@@ -58,7 +58,8 @@ enum Command {
         /// PostgreSQL database shared with the Python server. Written only with --publish.
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
-        /// Directory of the built dashboard. Serves it with its accounts.
+        /// Directory of the built dashboard. Serves it with its accounts. A binary that
+        /// contains the pages serves those without this, if it has DATABASE_URL.
         #[arg(long, env = "MIRA_UI_DIST")]
         ui_dist: Option<PathBuf>,
         /// Serve tools for coding agents at /mcp. Needs DATABASE_URL.

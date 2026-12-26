@@ -12,7 +12,7 @@ the same `DATABASE_URL`.
 Run as a regular user from the root of your fork.
 
 ```bash
-sudo pacman -S --needed base-devel git rust
+sudo pacman -S --needed base-devel git nodejs npm rust
 cd rust/packaging/arch
 makepkg -C
 sudo pacman -U "$(makepkg --packagelist)"
@@ -38,6 +38,11 @@ Keep both files owned by root with mode 0600. Pacman preserves local edits.
 ```bash
 sudo install -o root -g mira-rust -m 0640 github.pem /etc/mira-rust/github.pem
 ```
+
+The binary contains the dashboard and serves it on the same port once
+`DATABASE_URL` is set. Give people access through your HTTPS reverse proxy.
+[What the dashboard can do](../../README.md#try-the-dashboard) also depends on
+`--publish`.
 
 The service is read-only on GitHub by default. Set `MIRA_ARGS=--publish` to post
 reviews and checks. HTTPS uses certificate roots built into the binary, so a

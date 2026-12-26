@@ -28,6 +28,8 @@ mod skips;
 mod stats;
 mod store;
 mod tools;
+#[cfg(feature = "ui")]
+mod ui;
 mod vulnerabilities;
 mod walkthrough;
 mod webhook;
@@ -51,6 +53,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use tower_http::services::{ServeDir, ServeFile};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -309,7 +312,16 @@ async fn listen(mut options: Options) -> Result<()> {
         app = app.merge(mcp::routes(shared.clone(), api.clone(), writes));
     }
     if let Some(pages) = pages {
-        app = app.merge(dashboard::with_pages(api, pages, mcp.is_none()));
+        app = app.merge(dashboard::with_pages(api, mcp.is_none(), |api| {
+            // Other paths are pages that the browser draws itself.
+            let index = ServeFile::new(pages.join("index.html"));
+            api.fallback_service(ServeDir::new(pages).fallback(index))
+        }));
+    } else {
+        #[cfg(feature = "ui")]
+        if shared.store.is_some() {
+            app = app.merge(dashboard::with_pages(api, mcp.is_none(), ui::serve));
+        }
     }
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

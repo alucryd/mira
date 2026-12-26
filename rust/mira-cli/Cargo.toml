@@ -12,6 +12,9 @@ workspace = true
 name = "mira"
 path = "src/main.rs"
 
+[features]
+ui = ["mira-server/ui"]
+
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env"] }
 mira-core = { path = "../mira-core" }

@@ -6,6 +6,7 @@ on:
     paths: &inputs
       - "rust/**"
       - "src/mira/**"
+      - "ui/mira/**"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/rust.yml"
@@ -30,6 +31,12 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
+      - name: Check the pages inside the binary
+        run: |
+          (cd ui/mira && npm ci --no-audit --no-fund && npm run build)
+          cd rust
+          cargo clippy --locked --workspace --all-targets --features ui -- -D warnings
+          cargo test --locked -p mira-server --features ui
       - name: Compare with the Python reference
         run: |
           uv sync --frozen --extra dev --extra serve --extra bedrock --extra mcp

@@ -429,13 +429,18 @@ Teams get a message, and others get JSON. Python's webhooks keep working.
 The Rust server can serve the built dashboard, sign people in and show
 repositories, reviews, activity, statistics and reviewers. Admins can change
 settings, models, rules, branch policies and outgoing webhooks, index repositories and
-edit relationships. Set `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared
-database.
+edit relationships. Build the pages first, then put them into the binary with the `ui`
+feature. It serves them whenever `DATABASE_URL` is set.
 
 ```bash
 (cd ui/mira && npm ci && npm run build)
-MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/preview.yaml
+cargo build --release --locked --manifest-path rust/Cargo.toml -p mira-cli --features ui
+DATABASE_URL=... rust/target/release/mira serve --config /path/to/preview.yaml
 ```
+
+- The binary holds the pages as they were when it was compiled. After a change in
+  `ui/mira`, run both commands again.
+- `MIRA_UI_DIST` serves the pages from a directory instead, with or without the feature.
 
 - Signing in, sessions, themes, password changes, user management and MCP keys work
   and share Python's rows. Someone signed in to one server is signed in to the other
@@ -465,9 +470,8 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   the same reasons as in Python.
 - Everything else under `/api/` answers 501. The pages do not
   always show that as an error. **They can look empty.**
-- Without `MIRA_UI_DIST` the server only takes webhooks, so an existing deployment
-  does not start to offer a sign-in page. Unlike Python, it does not look for the
-  pages elsewhere.
+- Built without the feature and started without `MIRA_UI_DIST`, the server only takes
+  webhooks. Unlike Python, it does not look for the pages elsewhere.
 - Signing in and everything people change in the dashboard write to the database
   even without `--publish`.
 - Python creates the first admin and its password.

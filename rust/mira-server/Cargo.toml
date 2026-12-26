@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Puts the dashboard's pages into the binary. Build them in ui/mira first.
+ui = ["dep:rust-embed"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -21,6 +25,7 @@ mira-core = { path = "../mira-core" }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rust-embed = { version = "8.14", features = ["debug-embed", "mime-guess"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

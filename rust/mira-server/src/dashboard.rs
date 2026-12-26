@@ -15,10 +15,9 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
-use tower_http::services::{ServeDir, ServeFile};
 
 pub(crate) const COOKIE: &str = "mira_session";
 const WEEK: u32 = 7 * 86400;
@@ -489,15 +488,17 @@ pub(crate) fn api(app: App) -> Router {
         .with_state(app)
 }
 
-/// The API and the built pages in this directory.
-pub(crate) fn with_pages(mut api: Router, dist: PathBuf, without_mcp: bool) -> Router {
+/// The API and the pages that this adds.
+pub(crate) fn with_pages(
+    mut api: Router,
+    without_mcp: bool,
+    pages: impl FnOnce(Router) -> Router,
+) -> Router {
     if without_mcp {
         // The pages must not answer in its place.
         api = api.route("/mcp", any(|| async { StatusCode::NOT_FOUND }));
     }
-    // Other paths are pages that the browser draws itself.
-    let index = ServeFile::new(dist.join("index.html"));
-    api.fallback_service(ServeDir::new(dist).fallback(index))
+    pages(api)
 }
 
 #[cfg(test)]
