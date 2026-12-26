@@ -377,13 +377,32 @@ does not offer it.
   in Python, deleting takes the repositories off the list and clears their skipped
   webhooks. **Their reviews and index stay in the database.**
 
+## Send webhooks
+
+With `--publish` and the shared database, Mira tells other services when a review
+completes, fails or finds a blocker or warning, and when an admin's index finishes. Add the
+addresses under **Settings › Webhooks**. Slack, Discord's `/slack` addresses and Microsoft
+Teams get a message, and others get JSON. Python's webhooks keep working.
+
+- Mira only connects to public addresses. List internal hosts, such as a chat server, in
+  `MIRA_WEBHOOK_ALLOWED_HOSTS`, separated by commas. IP addresses and `localhost` cannot be
+  listed. Unlike Python, this also applies to `100.64.0.0/10`, which some VPNs use.
+- Proxy settings are ignored, because a proxy would look the host up again.
+- Reviews started with a comment count too, which they do not in Python.
+- The JSON is the same as in Python without `outcome.diagnostics`, which holds model names,
+  file paths and errors.
+- If the connection fails or the server answers with a 5xx error, Mira tries once more. If
+  there is no answer within 10 seconds, it does not, as the message may have arrived.
+- A failure is logged on stderr. A restart loses messages that are under way.
+- **Send test** also works without `--publish`.
+
 ## Try the dashboard
 
 The Rust server can serve the built dashboard, sign people in and show
 repositories, reviews, activity, statistics and reviewers. Admins can change
-settings, models, rules and branch policies, index repositories and edit relationships.
-**Outgoing webhooks do not work yet.** Keep the Python server running for them. Set
-`MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
+settings, models, rules, branch policies and outgoing webhooks, index repositories and
+edit relationships. Set `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared
+database.
 
 ```bash
 (cd ui/mira && npm ci && npm run build)

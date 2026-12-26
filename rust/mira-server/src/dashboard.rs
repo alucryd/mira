@@ -1,6 +1,6 @@
 //! The dashboard's pages and its accounts, on the same rows as Python.
 use crate::{
-    Result, Shared, admin, indexing, insights, installs, links, pages, rules,
+    Result, Shared, admin, indexing, insights, installs, links, notices, pages, rules,
     store::{Store, User},
     vulnerabilities,
 };
@@ -80,7 +80,7 @@ pub(crate) fn store(app: &App) -> Result<&Store> {
     app.store.as_ref().ok_or("missing database")
 }
 
-fn random<const N: usize>() -> Result<String> {
+pub(crate) fn random<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
     getrandom::getrandom(&mut bytes).map_err(|_| "no random numbers")?;
     Ok(hex::encode(bytes))
@@ -464,6 +464,7 @@ pub(crate) fn api(app: App) -> Router {
         .merge(admin::routes())
         .merge(indexing::admin_routes())
         .merge(installs::admin_routes())
+        .merge(notices::admin_routes())
         .route_layer(axum::middleware::from_fn(admins));
     Router::new()
         .route("/api/auth/logout", post(logout))

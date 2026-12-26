@@ -458,6 +458,7 @@ def serve(mira, tmp_path):
         mcp=None,
         index=None,
         interval=None,
+        hosts=None,
         **state,
     ):
         sim = Simulation()
@@ -519,6 +520,8 @@ def serve(mira, tmp_path):
                 env["MIRA_UI_DIST"] = str(pages)
             if interval is not None:
                 env["MIRA_VULN_POLL_INTERVAL"] = str(interval)
+            if hosts:
+                env["MIRA_WEBHOOK_ALLOWED_HOSTS"] = hosts
             if mcp:
                 env["MIRA_MCP"] = mcp
             args = [mira, "serve", "--port", "0", "--github-api-url", api, "--osv-api-url", api]

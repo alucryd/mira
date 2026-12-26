@@ -118,6 +118,7 @@ pub(crate) struct Record {
     pub author: String,
     pub avatar: String,
     pub comments: Vec<Comment>,
+    pub key_issues: usize,
     pub total_paths: Vec<String>,
     pub reviewed_paths: Vec<String>,
     pub skipped_paths: Vec<String>,

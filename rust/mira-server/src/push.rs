@@ -5,6 +5,7 @@ use crate::{
     index::hash,
     indexing::Job,
     model::{Model, Usage},
+    notices,
     settings::Settings,
     skips::{self, From},
     store::Store,
@@ -167,6 +168,10 @@ pub(crate) async fn index(
         _ = job.stop.notified() => None,
         result = work => Some(result),
     };
+    let complete = match result {
+        Some(Ok((updated, 0))) => Some(updated),
+        _ => None,
+    };
     // The status to show if this was the first index, and how the job ended.
     let (status, end, reason) = match result {
         None => ("pending", "cancelled", String::new()),
@@ -187,6 +192,9 @@ pub(crate) async fn index(
     }
     // Last, because this allows the next job.
     job.finish(end, reason);
+    if let Some(files) = complete {
+        notices::indexed(&shared, repo, files);
+    }
 }
 
 /// Wait for a turn and update. Returns how many files were updated and how

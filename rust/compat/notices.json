@@ -1,0 +1,360 @@
+{
+ "messages": [
+  {
+   "event": "review.completed",
+   "data": {
+    "repo": "acme/app",
+    "pr_url": "https://github.com/acme/app/pull/7",
+    "number": 7,
+    "comments": 3,
+    "key_issues": 1
+   },
+   "slack": {
+    "text": "✅ Mira reviewed acme/app #7",
+    "blocks": [
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "*✅ Mira reviewed acme/app #7*\n*<https://github.com/acme/app/pull/7|acme/app #7>* — 3 comment(s), 1 key issue(s)"
+      }
+     }
+    ]
+   },
+   "teams": {
+    "@type": "MessageCard",
+    "@context": "http://schema.org/extensions",
+    "summary": "✅ Mira reviewed acme/app #7",
+    "themeColor": "2EB67D",
+    "title": "✅ Mira reviewed acme/app #7",
+    "text": "*<https://github.com/acme/app/pull/7|acme/app #7>* — 3 comment(s), 1 key issue(s)"
+   }
+  },
+  {
+   "event": "review.completed",
+   "data": {
+    "repo": "acme/app",
+    "pr_url": "https://github.com/acme/app/pull/7",
+    "number": 7,
+    "comments": 3,
+    "outcome": {
+     "retained": 3,
+     "delivered": 3,
+     "failed": 0,
+     "unknown": 0,
+     "status": "complete",
+     "coverage": "complete"
+    }
+   },
+   "slack": {
+    "text": "✅ Mira reviewed acme/app #7",
+    "blocks": [
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "*✅ Mira reviewed acme/app #7*\n*<https://github.com/acme/app/pull/7|acme/app #7>* — 3 retained, 3 confirmed delivered, 0 not delivered, 0 unconfirmed. Review complete; finding delivery complete."
+      }
+     }
+    ]
+   },
+   "teams": {
+    "@type": "MessageCard",
+    "@context": "http://schema.org/extensions",
+    "summary": "✅ Mira reviewed acme/app #7",
+    "themeColor": "2EB67D",
+    "title": "✅ Mira reviewed acme/app #7",
+    "text": "*<https://github.com/acme/app/pull/7|acme/app #7>* — 3 retained, 3 confirmed delivered, 0 not delivered, 0 unconfirmed. Review complete; finding delivery complete."
+   }
+  },
+  {
+   "event": "review.completed",
+   "data": {
+    "repo": "acme/app",
+    "pr_url": "https://github.com/acme/app/pull/7",
+    "number": 7,
+    "comments": 3,
+    "outcome": {
+     "retained": 3,
+     "delivered": 1,
+     "failed": 2,
+     "unknown": 0,
+     "status": "partial",
+     "coverage": "complete"
+    }
+   },
+   "slack": {
+    "text": "⚠️ Mira reviewed acme/app #7",
+    "blocks": [
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "*⚠️ Mira reviewed acme/app #7*\n*<https://github.com/acme/app/pull/7|acme/app #7>* — 3 retained, 1 confirmed delivered, 2 not delivered, 0 unconfirmed. Review complete; finding delivery partial."
+      }
+     }
+    ]
+   },
+   "teams": {
+    "@type": "MessageCard",
+    "@context": "http://schema.org/extensions",
+    "summary": "⚠️ Mira reviewed acme/app #7",
+    "themeColor": "ECB22E",
+    "title": "⚠️ Mira reviewed acme/app #7",
+    "text": "*<https://github.com/acme/app/pull/7|acme/app #7>* — 3 retained, 1 confirmed delivered, 2 not delivered, 0 unconfirmed. Review complete; finding delivery partial."
+   }
+  },
+  {
+   "event": "review.completed",
+   "data": {
+    "repo": "acme/app",
+    "pr_url": "https://github.com/acme/app/pull/7",
+    "number": 7,
+    "comments": 0,
+    "outcome": {
+     "retained": 0,
+     "delivered": 0,
+     "failed": 0,
+     "unknown": 0,
+     "status": "complete",
+     "coverage": "skipped"
+    }
+   },
+   "slack": {
+    "text": "⚠️ Mira reviewed acme/app #7",
+    "blocks": [
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "*⚠️ Mira reviewed acme/app #7*\n*<https://github.com/acme/app/pull/7|acme/app #7>* — 0 retained, 0 confirmed delivered, 0 not delivered, 0 unconfirmed. Review skipped; finding delivery complete."
+      }
+     }
+    ]
+   },
+   "teams": {
+    "@type": "MessageCard",
+    "@context": "http://schema.org/extensions",
+    "summary": "⚠️ Mira reviewed acme/app #7",
+    "themeColor": "ECB22E",
+    "title": "⚠️ Mira reviewed acme/app #7",
+    "text": "*<https://github.com/acme/app/pull/7|acme/app #7>* — 0 retained, 0 confirmed delivered, 0 not delivered, 0 unconfirmed. Review skipped; finding delivery complete."
+   }
+  },
+  {
+   "event": "review.high_severity",
+   "data": {
+    "repo": "acme/app",
+    "pr_url": "https://github.com/acme/app/pull/7",
+    "number": 7,
+    "severities": {
+     "blocker": 1,
+     "warning": 2,
+     "nitpick": 4
+    }
+   },
+   "slack": {
+    "text": "🛑 Mira found high-severity issues in acme/app #7",
+    "blocks": [
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "*🛑 Mira found high-severity issues in acme/app #7*\n*<https://github.com/acme/app/pull/7|acme/app #7>* — 1 blocker, 2 warning, 4 nitpick"
+      }
+     }
+    ]
+   },
+   "teams": {
+    "@type": "MessageCard",
+    "@context": "http://schema.org/extensions",
+    "summary": "🛑 Mira found high-severity issues in acme/app #7",
+    "themeColor": "E01E5A",
+    "title": "🛑 Mira found high-severity issues in acme/app #7",
+    "text": "*<https://github.com/acme/app/pull/7|acme/app #7>* — 1 blocker, 2 warning, 4 nitpick"
+   }
+  },
+  {
+   "event": "review.failed",
+   "data": {
+    "repo": "acme/app",
+    "pr_url": "https://github.com/acme/app/pull/7",
+    "number": 7,
+    "error": "model request failed"
+   },
+   "slack": {
+    "text": "❌ Mira review failed for acme/app #7",
+    "blocks": [
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "*❌ Mira review failed for acme/app #7*\n*<https://github.com/acme/app/pull/7|acme/app #7>* — review failed: model request failed"
+      }
+     }
+    ]
+   },
+   "teams": {
+    "@type": "MessageCard",
+    "@context": "http://schema.org/extensions",
+    "summary": "❌ Mira review failed for acme/app #7",
+    "themeColor": "E01E5A",
+    "title": "❌ Mira review failed for acme/app #7",
+    "text": "*<https://github.com/acme/app/pull/7|acme/app #7>* — review failed: model request failed"
+   }
+  },
+  {
+   "event": "indexing.completed",
+   "data": {
+    "repo": "acme/app",
+    "files_indexed": 128
+   },
+   "slack": {
+    "text": "📚 Mira finished indexing acme/app",
+    "blocks": [
+     {
+      "type": "section",
+      "text": {
+       "type": "mrkdwn",
+       "text": "*📚 Mira finished indexing acme/app*\n*acme/app* is indexed — 128 file(s) ready for cross-repo context."
+      }
+     }
+    ]
+   },
+   "teams": {
+    "@type": "MessageCard",
+    "@context": "http://schema.org/extensions",
+    "summary": "📚 Mira finished indexing acme/app",
+    "themeColor": "2EB67D",
+    "title": "📚 Mira finished indexing acme/app",
+    "text": "*acme/app* is indexed — 128 file(s) ready for cross-repo context."
+   }
+  }
+ ],
+ "urls": [
+  {
+   "url": "https://hooks.slack.com/services/T0/B0/SECRET",
+   "format": "slack",
+   "masked": "https://hooks.slack.com/…CRET"
+  },
+  {
+   "url": "https://HOOKS.slack.com/x",
+   "format": "slack",
+   "masked": "https://hooks.slack.com/…om/x"
+  },
+  {
+   "url": "https://evilhooks.slack.com/x",
+   "format": "generic",
+   "masked": "https://evilhooks.slack.com/…om/x"
+  },
+  {
+   "url": "https://discord.com/api/webhooks/1/t/slack/",
+   "format": "slack",
+   "masked": "https://discord.com/…ack/"
+  },
+  {
+   "url": "https://discord.com/api/webhooks/1/t",
+   "format": "generic",
+   "masked": "https://discord.com/…/1/t"
+  },
+  {
+   "url": "https://discord.com.evil.test/a/slack",
+   "format": "generic",
+   "masked": "https://discord.com.evil.test/…lack"
+  },
+  {
+   "url": "https://acme.webhook.office.com/a",
+   "format": "teams",
+   "masked": "https://acme.webhook.office.com/…om/a"
+  },
+  {
+   "url": "https://evilwebhook.office.com/a",
+   "format": "generic",
+   "masked": "https://evilwebhook.office.com/…om/a"
+  },
+  {
+   "url": "https://prod-1.logic.azure.com:443/workflows/a",
+   "format": "teams",
+   "masked": "https://prod-1.logic.azure.com/…ws/a"
+  },
+  {
+   "url": "http://user:pass@chat.internal:8065/hooks/abcd",
+   "format": "generic",
+   "masked": "http://chat.internal/…abcd"
+  },
+  {
+   "url": "http://a.test/é",
+   "format": "generic",
+   "masked": "http://a.test/…st/é"
+  },
+  {
+   "url": "ftp://a.test/x",
+   "format": "generic",
+   "masked": "(invalid URL)"
+  },
+  {
+   "url": "not a url",
+   "format": "generic",
+   "masked": "(invalid URL)"
+  },
+  {
+   "url": "https://a.test/\nx",
+   "format": "generic",
+   "masked": "(invalid URL)"
+  },
+  {
+   "url": "https://a.test:99999/x",
+   "format": "generic",
+   "masked": "(invalid URL)"
+  },
+  {
+   "url": "",
+   "format": "generic",
+   "masked": "(invalid URL)"
+  }
+ ],
+ "public": [
+  "8.8.8.8",
+  "93.184.216.34",
+  "172.15.0.1",
+  "172.32.0.1",
+  "192.169.0.1",
+  "198.17.0.1",
+  "100.63.0.1",
+  "100.128.0.1",
+  "223.255.255.255",
+  "2606:4700::1111",
+  "2a00:1450::1"
+ ],
+ "private": [
+  "0.0.0.0",
+  "10.1.2.3",
+  "127.0.0.1",
+  "100.100.100.200",
+  "169.254.169.254",
+  "172.16.0.1",
+  "172.31.255.255",
+  "192.168.1.1",
+  "192.0.0.1",
+  "192.0.2.1",
+  "198.18.0.1",
+  "198.19.0.1",
+  "198.51.100.1",
+  "203.0.113.1",
+  "224.0.0.1",
+  "240.0.0.1",
+  "255.255.255.255",
+  "::",
+  "::1",
+  "::ffff:10.0.0.1",
+  "64:ff9b::a00:1",
+  "fc00::1",
+  "fd00:ec2::254",
+  "fe80::1",
+  "ff02::1",
+  "2001:db8::1",
+  "2001::1",
+  "2002:a00:1::1",
+  "3fff::1"
+ ]
+}

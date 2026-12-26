@@ -16,6 +16,7 @@ mod learn;
 mod links;
 mod mcp;
 mod model;
+mod notices;
 mod pages;
 mod push;
 mod resolve;
@@ -60,6 +61,8 @@ pub struct Options {
     pub osv_api_url: String,
     /// Seconds between vulnerability scans, or zero for none.
     pub scan_interval: u64,
+    /// Internal hosts that outgoing webhooks may reach.
+    pub webhook_hosts: Vec<String>,
     pub show_findings: bool,
     pub publish: bool,
     pub database_url: Option<String>,
@@ -99,6 +102,7 @@ struct Shared {
     osv: vulnerabilities::Osv,
     /// Repositories whose packages may have changed.
     scans: mpsc::UnboundedSender<String>,
+    webhook_hosts: Vec<String>,
     show_findings: bool,
     publish: bool,
 }
@@ -244,6 +248,11 @@ async fn listen(options: Options) -> Result<()> {
         )?,
         access: deployment.commands,
         bot: options.bot_name,
+        webhook_hosts: options
+            .webhook_hosts
+            .iter()
+            .map(|host| host.trim().to_lowercase())
+            .collect(),
         show_findings: options.show_findings,
     });
     let endpoint = webhook::Endpoint {

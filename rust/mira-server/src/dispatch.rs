@@ -8,6 +8,7 @@ use crate::{
     installs::{self, Change},
     learn, links,
     model::Usage,
+    notices,
     push::{self, Push, Update},
     resolve,
     settings::Settings,
@@ -242,6 +243,10 @@ impl Dispatcher {
         };
         if worker.stop.is_some() {
             let result = result.unwrap_or_else(|reason| json!({"status":"failed","reason":reason}));
+            if result["status"] == "failed" {
+                let reason = result["reason"].as_str().unwrap_or_default();
+                notices::failed(&self.shared, &worker.pr, reason);
+            }
             let record = json!({"pr":worker.pr,"run":worker.run,"result":result});
             if writeln!(std::io::stdout().lock(), "{record}").is_err() {
                 eprintln!("Could not write review result");
@@ -410,6 +415,9 @@ async fn review(
         };
         if let Err(reason) = result {
             eprintln!("Mira {what} for {}#{}: {reason}", pr.repo, pr.number);
+        }
+        if output["status"] != "stale" {
+            notices::reviewed(&shared, &pr, &record);
         }
     }
     Ok(output)
@@ -627,6 +635,7 @@ async fn analyze(
                 author: author.login,
                 avatar: author.avatar_url,
                 comments: review.kept.iter().map(|&c| c.clone()).collect(),
+                key_issues: review.key_issues.len(),
                 total_paths: outcome.total_paths.clone(),
                 reviewed_paths: outcome.reviewed_paths.clone(),
                 skipped_paths: outcome.skipped_paths.clone(),

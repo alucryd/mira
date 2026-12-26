@@ -234,8 +234,8 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   policies, compared with Python. Rust checks settings against
   [a copy](mira-server/src/options.json) of Python's defaults and limits, and a test
   fails when they differ. Not ported, because no page asks for it:
-  `/api/repos/{owner}/{repo}/learned-rules`. Outgoing webhooks follow once Rust sends
-  them.
+  `/api/repos/{owner}/{repo}/learned-rules`. Outgoing webhooks followed in
+  milestone 6.
 - Done. Skipped webhooks are recorded with Python's reasons.
 - Done. [`/mcp`](README.md#connect-coding-agents-over-mcp) serves all 11 tools through
   the dashboard's routes. Python's own client checks each one against both servers.
@@ -328,10 +328,14 @@ repositories without an index, and tools to read and search the repository
     leaving out commits and `/api/contributors/backfill/status`. The `backfill-contributors`
     command belongs to CLI compatibility.
 
+12. **Done.** [Outgoing webhooks](README.md#send-webhooks) for completion, failure, high
+    severity and indexing. `compat/test_notices.py` compares messages, addresses, delivery
+    and the pages with Python. Intentional differences: manual reviews are announced,
+    diagnostics are left out, a delivery without an answer is not repeated,
+    `100.64.0.0/10` counts as internal, and proxies are ignored.
+
 The learning loop was finished with [the server's learning](README.md#learn-from-feedback).
-Next, port outgoing webhooks. Verify incremental indexing against full rebuilds on
-small fixture repositories. Preserve outgoing webhook payloads, retries and
-destination restrictions for completion, failure, high severity and indexing.
+Next, verify incremental indexing against full rebuilds on small fixture repositories.
 
 **Done when** fixture repositories answer the same queries and supply equivalent
 review context, historical feedback still applies, and notification tests show

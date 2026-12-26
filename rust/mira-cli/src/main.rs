@@ -44,6 +44,9 @@ enum Command {
         /// They need --publish and DATABASE_URL.
         #[arg(long, env = "MIRA_VULN_POLL_INTERVAL", default_value_t = 3600)]
         scan_interval: u64,
+        /// Internal hosts that outgoing webhooks may reach, separated by commas.
+        #[arg(long, env = "MIRA_WEBHOOK_ALLOWED_HOSTS", value_delimiter = ',')]
+        webhook_allowed_hosts: Vec<String>,
         /// Include private review text in the local JSON output.
         #[arg(long)]
         show_findings: bool,
@@ -112,6 +115,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             github_api_url,
             osv_api_url,
             scan_interval,
+            webhook_allowed_hosts,
             show_findings,
             publish,
             database_url,
@@ -130,6 +134,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
                 github_api_url,
                 osv_api_url,
                 scan_interval,
+                webhook_hosts: webhook_allowed_hosts,
                 show_findings,
                 publish,
                 database_url,
