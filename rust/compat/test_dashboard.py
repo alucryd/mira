@@ -466,8 +466,6 @@ def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F81
         for view in ("files", "blast-radius", "learned-rules"):
             assert rust.get(f"{repo}/{view}").status_code == 501
         assert rust.post("/api/repos/sync").status_code == 501
-        # The page asks to keep or delete data, which only Python can do.
-        assert rust.get("/api/uninstalls/pending").status_code == 501
 
 
 @pytest.fixture

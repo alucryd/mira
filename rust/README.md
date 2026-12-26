@@ -280,7 +280,8 @@ requests**, **Pull request reviews** and **Pushes**.
 
 With `--publish` and the shared database, a push to the default branch updates the
 code index of a repository that was indexed before. Subscribe to **Pushes**. The App
-needs read access to **Contents**. The first index of a repository still needs Python.
+needs read access to **Contents**. Admins start the first index
+[in the dashboard](#index-repositories-from-the-dashboard).
 
 - Mira reads the changed files at the branch's latest commit, asks the model for
   summaries and describes their folders again. Files without changes, or with less
@@ -297,12 +298,33 @@ needs read access to **Contents**. The first index of a repository still needs P
 - Each run prints one JSON line with the numbers of updated, removed and missing files.
 - Package lists and team conventions are not updated yet. Python's stay as they were.
 
+### Index repositories from the dashboard
+
+This needs `--publish` too. Without it, indexing stays with Python and the dashboard
+does not offer it.
+
+- When the App is installed or gets more repositories, open dashboards ask admins
+  whether to index them and show an estimated cost. GitHub sends these events to
+  every App. Repositories added while Mira was stopped are missed, because
+  listing them from GitHub is not ported yet.
+- A repository's page can update its index, or summarize every file again. Until a new
+  summary is stored, the old one stays.
+- Cancelling keeps the finished files. If it was the first index, the repository counts
+  as skipped until someone indexes it from its page.
+- If some files fail, the page says how many. The next push or update adds them. If all
+  of them fail, the repository is marked as failed and pushes do not index it.
+- After a restart during a first index, the repository still shows as indexing. The next
+  push or update continues it.
+- When the App is uninstalled, the dashboard asks whether to keep or delete the data. As
+  in Python, deleting takes the repositories off the list and clears their skipped
+  webhooks. **Their reviews and index stay in the database.**
+
 ## Try the dashboard
 
 The Rust server can serve the built dashboard, sign people in and show
 repositories, reviews, activity, statistics and reviewers. Admins can change
-settings, models, rules and branch policies. **Indexing new repositories, packages
-across repositories, relationships and outgoing webhooks do not work yet.** Keep the
+settings, models, rules and branch policies, and index repositories. **Packages across
+repositories, relationships and outgoing webhooks do not work yet.** Keep the
 Python server running for them. Set
 `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
 
@@ -315,7 +337,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   and share Python's rows. Someone signed in to one server is signed in to the other
   if both use the same host name.
 - The overview, the activity page, the list of repositories and each repository's
-  details read the database. Starting an index and the blast radius still need Python.
+  details read the database. The blast radius still needs Python.
 - Settings, models, global and repository rules, learned rules and branch policies
   can be changed by admins. Anyone signed in can suggest a learned rule, which waits
   for an admin. Give both servers the same `filter`, `review` and `llm` settings in
@@ -329,7 +351,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   compute them yet. It does not show indexing in progress on the Python server.
 - The reviewers page and each contributor's details work for admins. Refreshing them
   from GitHub still needs Python.
-- New and uninstalled repositories do not ask what to do. Python still does.
+- Listing repositories from GitHub and following renamed ones still need Python.
 - With `--publish`, webhooks that Rust skips are listed under skipped webhooks with
   the same reasons as in Python.
 - Everything else under `/api/` answers 501. The pages do not

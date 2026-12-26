@@ -7,7 +7,9 @@ mod dispatch;
 mod fetch;
 mod github;
 mod index;
+mod indexing;
 mod insights;
+mod installs;
 mod learn;
 mod mcp;
 mod model;
@@ -38,7 +40,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -82,6 +84,11 @@ struct Shared {
     answering: Semaphore,
     /// Index runs take turns.
     indexing: Semaphore,
+    jobs: indexing::Jobs,
+    /// Work for the dispatcher.
+    tx: mpsc::Sender<dispatch::Command>,
+    /// Names and JSON data for open dashboards.
+    events: broadcast::Sender<(&'static str, String)>,
     github: github::Github,
     osv: vulnerabilities::Osv,
     show_findings: bool,
@@ -204,10 +211,14 @@ async fn listen(options: Options) -> Result<()> {
             return Err("MIRA_UI_DIST has no index.html");
         }
     }
+    let (tx, rx) = mpsc::channel(256);
     let shared = Arc::new(Shared {
         store,
         answering: Semaphore::new(1),
         indexing: Semaphore::new(1),
+        jobs: indexing::Jobs::default(),
+        tx: tx.clone(),
+        events: broadcast::channel(100).0,
         document,
         model,
         current: Mutex::new(settings),
@@ -224,10 +235,8 @@ async fn listen(options: Options) -> Result<()> {
         bot: options.bot_name,
         show_findings: options.show_findings,
     });
-    let (tx, rx) = mpsc::channel(256);
     let endpoint = webhook::Endpoint {
         shared: shared.clone(),
-        tx: tx.clone(),
         secret: options.webhook_secret.into(),
     };
     let mut app = Router::new()

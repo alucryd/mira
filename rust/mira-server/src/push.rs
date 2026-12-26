@@ -1,9 +1,11 @@
-//! Updates a repository's index after a push to its default branch.
+//! Updates a repository's index, after a push or when an admin asks for it.
 use crate::{
     Result, Shared,
     fetch::{MIB, Snapshot},
     index::hash,
+    indexing::Job,
     model::{Model, Usage},
+    settings::Settings,
     skips::{self, From},
     store::Store,
 };
@@ -14,22 +16,31 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::Relaxed},
 };
 use tokio::{sync::watch, task::JoinSet};
 
 /// Pushes with more changes check every file, from one download.
 const SMALL: usize = 50;
-const READS: usize = 10;
+pub(crate) const READS: usize = 10;
+/// The repository has no commits yet.
+const EMPTY: &str = "default branch not found";
+
+pub(crate) struct Update {
+    pub repo: String,
+    /// None to look up the default branch.
+    pub branch: Option<String>,
+    pub installation: Option<u64>,
+    pub changed: BTreeSet<String>,
+    /// Check every file, not only the changed ones.
+    pub all: bool,
+    /// Summarize unchanged files again too.
+    pub again: bool,
+}
 
 pub(crate) struct Push {
-    repo: String,
-    branch: String,
+    update: Update,
     sender: String,
-    installation: Option<u64>,
-    changed: BTreeSet<String>,
-    /// The old commits are gone, and GitHub does not say what was in them.
-    forced: bool,
 }
 
 impl Push {
@@ -46,18 +57,22 @@ impl Push {
             .filter_map(|path| path.as_str().map(Into::into))
             .collect();
         Some(Self {
-            repo: format!("{owner}/{name}"),
-            branch: repo["default_branch"].as_str().unwrap_or("main").into(),
+            update: Update {
+                repo: format!("{owner}/{name}"),
+                branch: Some(repo["default_branch"].as_str().unwrap_or("main").into()),
+                installation: data["installation"]["id"].as_u64().filter(|id| *id != 0),
+                changed,
+                // The old commits are gone, and GitHub does not say what was in them.
+                all: data["forced"] == true,
+                again: false,
+            },
             sender: data["sender"]["login"].as_str().unwrap_or_default().into(),
-            installation: data["installation"]["id"].as_u64().filter(|id| *id != 0),
-            changed,
-            forced: data["forced"] == true,
         })
     }
 }
 
 /// Run up to `limit` at once. Dropping this stops them.
-async fn each<T, R: Send + 'static, F: Future<Output = R> + Send + 'static>(
+pub(crate) async fn each<T, R: Send + 'static, F: Future<Output = R> + Send + 'static>(
     items: impl IntoIterator<Item = T>,
     limit: usize,
     work: impl Fn(T) -> F,
@@ -87,56 +102,113 @@ pub(crate) async fn run(
     let Some(store) = &shared.store else {
         return;
     };
+    let Push { update, sender } = push;
     let work = async {
-        let settings = shared.settings(&push.repo).await;
-        let skip = if let Some(reason) = settings.policy.sender(&push.sender) {
+        let settings = shared.settings(&update.repo).await;
+        let skip = if let Some(reason) = settings.policy.sender(&sender) {
             Some(reason)
-        } else if !store.is_indexed(&push.repo).await? {
+        } else if !store.is_indexed(&update.repo).await? {
             Some(skips::INDEX_STATUS)
-        } else if push.changed.is_empty() && !push.forced {
+        } else if update.changed.is_empty() && !update.all {
             Some(skips::NO_CHANGES)
         } else {
             None
         };
         if let Some(reason) = skip {
             skips::record(&origin, reason);
-            return Ok(None);
+            return Ok(());
         }
-        // shortcut: one repository at a time, so a long run delays the others.
-        // Lock per repository when that hurts.
-        let turn = shared.indexing.acquire().await;
-        let _turn = turn.map_err(|_| "indexing stopped")?;
-        let run = Arc::new(Run {
-            shared: shared.clone(),
-            model: settings.model.indexing(),
-            usage: Usage::default(),
-            repo: push.repo.clone(),
-        });
-        let scope = Scope::new(&settings.config.filter.exclude_patterns)?;
-        let size = match settings.index.max_file_size {
-            0 => 64 * MIB,
-            size => size,
-        };
-        run.update(store, &push, &scope, size, settings.index.llm_concurrency)
+        turn(&shared, store, &settings, &update, None)
             .await
-            .map(Some)
+            .map(|_| ())
     };
     let result = tokio::select! {
         biased;
         // Mark the run as unfinished even if it still waited for its turn.
-        _ = alive.changed() => store.begin_index(&push.repo).await.map(|_| None),
+        _ = alive.changed() => store.begin_index(&update.repo).await.map(|_| ()),
         result = work => result,
     };
-    match result {
-        Ok(None) => {}
-        Ok(Some(report)) => {
-            let record = json!({"repo":push.repo,"index":report});
-            if writeln!(std::io::stdout().lock(), "{record}").is_err() {
-                eprintln!("Could not write indexing result");
-            }
-        }
-        Err(reason) => eprintln!("Mira index not updated for {}: {reason}", push.repo),
+    if let Err(reason) = result {
+        eprintln!("Mira index not updated for {}: {reason}", update.repo);
     }
+}
+
+/// Index a repository because an admin asked for it.
+pub(crate) async fn index(
+    shared: Arc<Shared>,
+    update: Update,
+    job: Arc<Job>,
+    mut alive: watch::Receiver<()>,
+) {
+    let Some(store) = &shared.store else {
+        return;
+    };
+    let repo = &update.repo;
+    let work = async {
+        let settings = shared.settings(repo).await;
+        turn(&shared, store, &settings, &update, Some(job.clone())).await
+    };
+    let result = tokio::select! {
+        biased;
+        // The next push or request continues, as the repository's status stays.
+        _ = alive.changed() => {
+            if let Err(reason) = store.begin_index(repo).await {
+                eprintln!("Mira index not updated for {repo}: {reason}");
+            }
+            return;
+        }
+        _ = job.stop.notified() => None,
+        result = work => Some(result),
+    };
+    // The status to show if this was the first index, and how the job ended.
+    let (status, end, reason) = match result {
+        None => ("pending", "cancelled", String::new()),
+        Some(Ok((_, 0))) => ("ready", "completed", String::new()),
+        Some(Ok((updated, missing))) => {
+            let status = if updated > 0 { "ready" } else { "failed" };
+            let reason = format!("{missing} files could not be indexed. Update the index to retry");
+            (status, "failed", reason)
+        }
+        Some(Err(EMPTY)) => ("empty", "completed", "Repository is empty".into()),
+        Some(Err(reason)) => {
+            eprintln!("Mira index not updated for {repo}: {reason}");
+            ("failed", "failed", reason.into())
+        }
+    };
+    if let Err(reason) = store.stop_index(repo, status, &reason).await {
+        eprintln!("Mira index status not saved for {repo}: {reason}");
+    }
+    // Last, because this allows the next job.
+    job.finish(end, reason);
+}
+
+/// Wait for a turn and update. Returns how many files were updated and how
+/// many are missing.
+async fn turn(
+    shared: &Arc<Shared>,
+    store: &Store,
+    settings: &Settings,
+    update: &Update,
+    job: Option<Arc<Job>>,
+) -> Result<(usize, usize)> {
+    // shortcut: one repository at a time, so a long run delays the others.
+    // Lock per repository when that hurts.
+    let turn = shared.indexing.acquire().await;
+    let _turn = turn.map_err(|_| "indexing stopped")?;
+    let run = Arc::new(Run {
+        shared: shared.clone(),
+        model: settings.model.indexing(),
+        usage: Usage::default(),
+        repo: update.repo.clone(),
+        job,
+    });
+    let scope = Scope::new(&settings.config.filter.exclude_patterns)?;
+    let size = match settings.index.max_file_size {
+        0 => 64 * MIB,
+        size => size,
+    };
+    run.update(store, update, &scope, size, settings.index.llm_concurrency)
+        .await
 }
 
 struct Run {
@@ -144,6 +216,8 @@ struct Run {
     model: Model,
     usage: Usage,
     repo: String,
+    /// Follows the progress if an admin started this.
+    job: Option<Arc<Job>>,
 }
 
 impl Run {
@@ -154,30 +228,34 @@ impl Run {
     async fn update(
         self: Arc<Self>,
         store: &Store,
-        push: &Push,
+        update: &Update,
         scope: &Scope,
         size: usize,
         limit: usize,
-    ) -> Result<Value> {
+    ) -> Result<(usize, usize)> {
         let repo = &self.repo;
         let github = &self.shared.github;
         // First, so that the next push repairs whatever fails below.
         let repair = store.begin_index(repo).await?;
-        let token = github.token(push.installation).await?;
-        let at = github.snapshot(repo, &push.branch, &token).await?;
-        let at = Arc::new(at.ok_or("default branch not found")?);
+        let token = github.token(update.installation).await?;
+        let branch = match &update.branch {
+            Some(branch) => branch.clone(),
+            None => github.default_branch(repo, &token).await?,
+        };
+        let at = github.snapshot(repo, &branch, &token).await?;
+        let at = Arc::new(at.ok_or(EMPTY)?);
         let known = store.indexed(repo).await?;
-        let all = repair || push.forced || push.changed.len() > SMALL;
+        let all = repair || update.all || update.changed.len() > SMALL;
         let mut wanted = if all {
             github.files(repo, &at, &token).await?
         } else {
-            push.changed.clone()
+            update.changed.clone()
         };
         wanted.retain(|path| scope.contains(path));
         let candidates = if all {
             known.keys().collect()
         } else {
-            push.changed.iter().collect::<Vec<_>>()
+            update.changed.iter().collect::<Vec<_>>()
         };
         let mut gone: BTreeSet<String> = candidates
             .into_iter()
@@ -187,13 +265,16 @@ impl Run {
 
         let (contents, unread) = self.read(&at, wanted, all, size, &token).await?;
         let mut files = vec![];
+        let same = |path: &str, content: &str| {
+            !update.again && known.get(path).is_some_and(|k| k.hash == hash(content))
+        };
         for (path, content) in contents {
             match content {
                 // Absent now, or no longer something to index.
                 None => {
                     gone.insert(path);
                 }
-                Some(content) if known.get(&path).is_some_and(|k| k.hash == hash(&content)) => {}
+                Some(content) if same(&path, &content) => {}
                 Some(content) => files.push(Source { path, content }),
             }
         }
@@ -214,6 +295,7 @@ impl Run {
             .map(|file| (file.clone(), file.without_summary()))
             .collect();
         store.save_files(repo, &small).await?;
+        self.progress(small.len());
         let saved = each(batches(files), limit, |batch| self.clone().summarize(batch)).await?;
         let updated = small.len() + saved.into_iter().sum::<usize>();
         let missing = total - updated + unread;
@@ -224,12 +306,23 @@ impl Run {
         }
         let described = self.clone().describe(store, &touched, limit).await?;
         if missing == 0 {
-            store.finish_index(repo, updated > 0 || repair).await?;
+            let changed = updated > 0 || repair || self.job.is_some();
+            store.finish_index(repo, changed).await?;
         }
-        Ok(json!({
+        let record = json!({"repo":repo,"index":{
             "sha":at.commit,"updated":updated,"removed":gone.len(),"missing":missing,
             "folders":described,"token_usage":self.usage,
-        }))
+        }});
+        if writeln!(std::io::stdout().lock(), "{record}").is_err() {
+            eprintln!("Could not write indexing result");
+        }
+        Ok((updated, missing))
+    }
+
+    fn progress(&self, files: usize) {
+        if let Some(job) = &self.job {
+            job.done.fetch_add(files, Relaxed);
+        }
     }
 
     /// Contents by path, and how many could not be read. None if the file is
@@ -304,7 +397,10 @@ impl Run {
             .collect();
         let saved = async { self.store()?.save_files(&self.repo, &files).await };
         match saved.await {
-            Ok(()) => files.len(),
+            Ok(()) => {
+                self.progress(files.len());
+                files.len()
+            }
             Err(reason) => {
                 eprintln!("Mira summaries not saved for {}: {reason}", self.repo);
                 0

@@ -57,10 +57,6 @@ impl Github {
             .map_err(|_| "repository request failed")
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "needed to index a new repository")
-    )]
     pub async fn default_branch(&self, repo: &str, token: &str) -> Result<String> {
         #[derive(Deserialize)]
         struct Repository {

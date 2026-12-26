@@ -3,6 +3,7 @@
 use crate::{
     Result,
     dashboard::{App, Body, Failure, Reply, done, missing, store},
+    indexing::{self, Extent},
     pages::{not_found, policy, read, registered},
     store::{Store, User, now, text},
     webhook::patterns,
@@ -78,8 +79,13 @@ pub(crate) async fn create(
     State(app): State<App>,
     Extension(user): Extension<User>,
     Path(path): Path<String>,
+    Query(extent): Query<Extent>,
     body: Checked<Body<Rule>>,
 ) -> Reply {
+    if let Some((owner, repo)) = indexing::split(&path) {
+        admin(&user)?;
+        return indexing::index(&app, owner, repo, extent.full).await;
+    }
     let parts: Vec<_> = path.rsplitn(3, '/').collect();
     let [kind @ ("context" | "rules"), repo, owner] = parts[..] else {
         return Err(missing().await);
@@ -152,6 +158,10 @@ pub(crate) async fn remove(
     Extension(user): Extension<User>,
     Path(path): Path<String>,
 ) -> Reply {
+    if let Some((owner, repo)) = indexing::split(&path) {
+        admin(&user)?;
+        return indexing::cancel(&app, owner, repo);
+    }
     let parts: Vec<_> = path.rsplitn(4, '/').collect();
     let [id, "context" | "rules", repo, owner] = parts[..] else {
         return Err(missing().await);

@@ -239,8 +239,7 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
 - Done. [`/mcp`](README.md#connect-coding-agents-over-mcp) serves all 11 tools through
   the dashboard's routes. Python's own client checks each one against both servers.
   The `mira mcp` command for stdio is not ported.
-- `/api/events` waits for indexing. It only announces new and removed repositories,
-  and the dialogs it opens index or delete their data.
+- Done. `/api/events` announces new and uninstalled repositories (milestone 6).
 - Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
   Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
   streaming. Keep API errors out of the SPA fallback. Verify admin-only
@@ -275,8 +274,13 @@ Port indexing in these steps:
    status and skip reasons. Unlike Python, each run reads the branch's latest commit,
    skips files whose hash is unchanged, and checks every file after a forced push.
    `compat/test_push.py` covers failures, restarts and simultaneous pushes.
-5. Index a whole repository, with the dashboard's index, cancel and estimate
-   actions, the prompt for new repositories and `/api/events`.
+5. **Done.** Index a whole repository, with the dashboard's index, cancel and estimate
+   actions, the prompts for new and uninstalled repositories and `/api/events`.
+   `compat/test_indexing.py` covers them. Intentional differences: a full index
+   replaces summaries one by one instead of deleting them first, cancelling also works
+   on a first index, files are counted before the prompt opens, and the estimate leaves
+   out skipped repositories. Not ported: `/api/repos/sync`, which finds repositories
+   added while Mira was stopped, and renamed repositories.
 6. Store the full package inventory and the conventions.
 7. Give reviews the index as context, with symbol search.
 

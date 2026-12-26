@@ -10,7 +10,7 @@ use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::IntoResponse,
     routing::get,
 };
 use mira_core::review::is_lockfile;
@@ -637,11 +637,6 @@ async fn timeseries(State(app): State<App>, Query(period): Query<Period>) -> Rep
     Ok(Json(totals(store(&app)?, format, None).await?).into_response())
 }
 
-/// Only Python indexes repositories, and only it knows how far it got.
-async fn indexing() -> Response {
-    Json(json!([])).into_response()
-}
-
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/repos", get(repos))
@@ -658,7 +653,6 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/activity/{owner}/{repo}/{number}", get(pull_request))
         .route("/api/stats", get(stats))
         .route("/api/stats/timeseries", get(timeseries))
-        .route("/api/indexing/status", get(indexing))
 }
 
 #[cfg(test)]

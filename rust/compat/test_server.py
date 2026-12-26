@@ -107,6 +107,8 @@ class Services(BaseHTTPRequestHandler):
             assert self.headers.get("Authorization") is None
             advisory = sim.advisories.get(self.path.rsplit("/", 1)[1])
             return self.send(200 if advisory else 500, advisory or "private-canary")
+        if re.fullmatch(r"/repos/[^/]+/[^/]+", self.path):
+            return self.send(200, {"default_branch": "main"})
         if self.path.endswith("/branches/main"):
             commit = {"sha": sim.sha, "commit": {"tree": {"sha": "b" * 40}}}
             return self.send(sim.branch_status, {"commit": commit})

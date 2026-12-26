@@ -166,7 +166,7 @@ async fn save_settings(State(app): State<App>, Body(body): Body<Overrides>) -> R
     done()
 }
 
-async fn save(store: &Store, values: &[(&str, String)]) -> Result<()> {
+pub(crate) async fn save(store: &Store, values: &[(&str, String)]) -> Result<()> {
     let (keys, values): (Vec<_>, Vec<_>) = values
         .iter()
         // PostgreSQL text cannot hold NUL.

@@ -3,6 +3,7 @@ use crate::{
     command::{Actor, Inline, PAUSE_LABEL, Verb, addressed, ignores, parse, parse_inline},
     dispatch::Command,
     github::{Branch, Head, Label, valid_name, valid_sha},
+    installs::Change,
     push::Push,
     skips::{self, Reason},
     stats,
@@ -22,7 +23,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 use std::{collections::HashMap, num::NonZeroU64, sync::Arc};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -231,7 +232,6 @@ impl From<StatusCode> for Rejected {
 #[derive(Clone)]
 pub(crate) struct Endpoint {
     pub shared: Arc<Shared>,
-    pub tx: mpsc::Sender<Command>,
     pub secret: Arc<str>,
 }
 
@@ -294,6 +294,7 @@ pub(crate) async fn receive(
                 if event == "push"
                     && let Some(push) = Push::read(&body)
                     && endpoint
+                        .shared
                         .tx
                         .try_send(Command::Index(Box::new(push), origin))
                         .is_err()
@@ -306,6 +307,20 @@ pub(crate) async fn receive(
         }
         "issue_comment" | "pull_request_review_comment" => {
             comment(&endpoint.shared, &headers, &body).await
+        }
+        "installation" | "installation_repositories" => {
+            let shared = &endpoint.shared;
+            let Some(change) = Change::read(&body) else {
+                return ignored(Some(skips::EVENT));
+            };
+            // A read-only trial must not change the list of repositories.
+            if !shared.publish || shared.store.is_none() {
+                return ignored(None);
+            }
+            return match shared.tx.try_send(Command::Installed(change)) {
+                Ok(()) => status("processing"),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
         }
         _ => return ignored(Some(skips::EVENT)),
     };
@@ -323,6 +338,7 @@ pub(crate) async fn receive(
     trigger.origin = origin;
     let (respond, answer) = oneshot::channel();
     if endpoint
+        .shared
         .tx
         .try_send(Command::Delivery(Box::new(trigger), respond))
         .is_err()

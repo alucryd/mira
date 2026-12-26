@@ -4,9 +4,11 @@ use crate::{
     Result, Shared, command,
     delivery::{Check, Delivery, Receipt, Review},
     github::{State, Target},
+    indexing::Job as Indexing,
+    installs::{self, Change},
     learn,
     model::Usage,
-    push::{self, Push},
+    push::{self, Push, Update},
     resolve,
     settings::Settings,
     skips,
@@ -38,6 +40,9 @@ pub(crate) enum Command {
     /// The flag limits it to files earlier reviews left out.
     Review(PullRequest, Option<u64>, bool, skips::From),
     Index(Box<Push>, skips::From),
+    /// An admin asked to index this repository.
+    Update(Box<Update>, Arc<Indexing>),
+    Installed(Change),
 }
 
 #[derive(Clone, Default)]
@@ -100,6 +105,18 @@ struct Dispatcher {
 }
 
 impl Dispatcher {
+    /// Shares the review tasks' set so shutdown waits for its writes.
+    fn background<F: Future<Output = ()> + Send + 'static>(
+        &mut self,
+        work: impl FnOnce(Arc<Shared>, watch::Receiver<()>) -> F,
+    ) {
+        let work = work(self.shared.clone(), self.alive.subscribe());
+        self.tasks.spawn(async {
+            work.await;
+            Ok(Value::Null)
+        });
+    }
+
     fn delivery(&mut self, trigger: Trigger) -> &'static str {
         if self.seen.duplicate(trigger.delivery) {
             return "ignored";
@@ -260,10 +277,9 @@ pub(crate) async fn serve(
                 Command::Delivery(trigger,respond)=>{let _=respond.send(dispatcher.delivery(*trigger));}
                 Command::Head(run,sha)=>dispatcher.apply(Event::Head{run,sha},Job::default()),
                 Command::Review(pr,installation,rest,origin)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true,rest,origin}),
-                Command::Index(push,origin)=>{
-                    let work=push::run(dispatcher.shared.clone(),*push,origin,dispatcher.alive.subscribe());
-                    dispatcher.tasks.spawn(async{work.await;Ok(Value::Null)});
-                }
+                Command::Index(push,origin)=>dispatcher.background(|shared,alive|push::run(shared,*push,origin,alive)),
+                Command::Update(update,job)=>dispatcher.background(|shared,alive|push::index(shared,*update,job,alive)),
+                Command::Installed(change)=>dispatcher.background(|shared,alive|installs::run(shared,change,alive)),
             },
             Some(joined)=dispatcher.tasks.join_next_with_id(),if !dispatcher.tasks.is_empty()=>match joined{
                 Ok((id,result))=>dispatcher.finished(id,result),

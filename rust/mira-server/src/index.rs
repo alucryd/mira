@@ -103,6 +103,43 @@ impl Store {
         tx.commit().await.map_err(failed)
     }
 
+    /// The first index of a repository ended without covering every file. An
+    /// index that was complete once stays usable, and so does its status.
+    pub async fn stop_index(&self, repo: &str, status: &str, error: &str) -> Result<()> {
+        let (owner, repo) = names(repo)?;
+        sqlx::query(
+            "UPDATE repos SET status=$4, error=$5, updated_at=NOW(), \
+             files_indexed=(SELECT COUNT(*) FROM files WHERE owner=$2 AND repo=$3), \
+             index_mode=CASE WHEN $4='pending' THEN 'none' ELSE index_mode END \
+             WHERE platform=$1 AND owner=$2 AND repo=$3 AND status='indexing'",
+        )
+        .bind(PLATFORM)
+        .bind(owner)
+        .bind(repo)
+        .bind(status)
+        .bind(error)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+    }
+
+    /// Show that a repository is being indexed, unless it has an index already.
+    /// Returns its installation, or None if it is not a registered GitHub one.
+    pub async fn show_indexing(&self, owner: &str, repo: &str) -> Result<Option<i32>> {
+        sqlx::query_scalar(
+            "UPDATE repos SET status=CASE status WHEN 'ready' THEN status ELSE 'indexing' END, \
+             error='', updated_at=NOW() WHERE platform=$1 AND owner=$2 AND repo=$3 \
+             RETURNING installation_id",
+        )
+        .bind(PLATFORM)
+        .bind(owner)
+        .bind(repo)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)
+    }
+
     /// Whether someone had this repository indexed. Pushes only update.
     pub async fn is_indexed(&self, repo: &str) -> Result<bool> {
         let (owner, repo) = names(repo)?;
