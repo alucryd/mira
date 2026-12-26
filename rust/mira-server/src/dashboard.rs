@@ -20,7 +20,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tower_http::services::{ServeDir, ServeFile};
 
-const COOKIE: &str = "mira_session";
+pub(crate) const COOKIE: &str = "mira_session";
 const WEEK: u32 = 7 * 86400;
 const ROUNDS: u32 = 600_000;
 /// Checked when the user does not exist, so that this takes as long.

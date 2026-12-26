@@ -1,4 +1,4 @@
-//! Reviews from the terminal, the GitHub server and an offline compatibility driver.
+//! Reviews from the terminal, the GitHub server, tools for agents and an offline compatibility driver.
 mod output;
 
 use clap::{Parser, Subcommand};
@@ -65,6 +65,16 @@ enum Command {
         #[arg(long, env = "MIRA_MCP", default_value = "off",
             value_parser = ["off", "read-only", "read-write"])]
         mcp: String,
+    },
+    /// Serve tools for coding agents over standard input and output. Signs in to a dashboard
+    /// with MIRA_SESSION, or with MIRA_USERNAME and MIRA_PASSWORD.
+    Mcp {
+        /// Address of the dashboard.
+        #[arg(long, env = "MIRA_URL", default_value = "http://127.0.0.1:8000")]
+        url: String,
+        /// Include the tools that change learnings, settings and models.
+        #[arg(long)]
+        allow_writes: bool,
     },
     /// Review a GitHub pull request and post the result, or review the current branch or a diff.
     Review {
@@ -177,6 +187,20 @@ fn run(command: Command) -> Result<ExitCode, String> {
                 ui_dist,
                 mcp: (mcp != "off").then(|| mcp == "read-write"),
             })?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Mcp { url, allow_writes } => {
+            let set = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+            let login = match (
+                set("MIRA_SESSION"),
+                set("MIRA_USERNAME"),
+                set("MIRA_PASSWORD"),
+            ) {
+                (Some(session), ..) => mira_server::Login::Session(session),
+                (_, Some(name), Some(password)) => mira_server::Login::Password(name, password),
+                _ => return Err("set MIRA_SESSION or both MIRA_USERNAME and MIRA_PASSWORD".into()),
+            };
+            mira_server::mcp(&url, login, allow_writes)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Review {

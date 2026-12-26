@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,7 +14,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from mcp import ClientSession
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from test_server import SECRET, serve  # noqa: F401
 
@@ -870,6 +872,17 @@ async def agent(url, key, work, **options):
         return await work(session)
 
 
+async def local_agent(command, url, work, *args, **env):
+    """Run `work` with a `mira mcp` process."""
+    options = {"command": str(command), "args": ["mcp", "--url", url, *args], "env": env}
+    async with (
+        stdio_client(StdioServerParameters(**options)) as (read, write),
+        ClientSession(read, write) as session,
+    ):
+        assert (await session.initialize()).instructions
+        return await work(session)
+
+
 def tool_calls(rule):
     """Every tool, with what it accepts and what it refuses."""
     repo = {"owner": "demo", "repo": "repo"}
@@ -929,7 +942,7 @@ def tool_calls(rule):
     ]
 
 
-def test_mcp_answers_like_python(serve, history, clean, pages, monkeypatch, tmp_path):  # noqa: F811
+def test_mcp_answers_like_python(mira, serve, history, clean, pages, monkeypatch, tmp_path):  # noqa: F811
     url, _ = history
     app = clean[1]
     index = PgIndexStore("demo", "repo", url)
@@ -1052,6 +1065,22 @@ def test_mcp_answers_like_python(serve, history, clean, pages, monkeypatch, tmp_
 
         assert asyncio.run(local())[1]["result"]
 
+        # Both commands show the same, whoever signs in.
+        both = (mira, Path(sys.executable).with_name("mira"))
+        for args in ((), ("--allow-writes",)):
+            for session in (keys["session"], app.create_session(1)):
+                found = []
+                for command in both:
+                    reset()
+                    talk = local_agent(
+                        command, f"http://{sim.host}", conversation, *args, MIRA_SESSION=session
+                    )
+                    found.append(timeless(asyncio.run(talk)))
+                assert found[0][0] == found[1][0]
+                for mine, other in zip(found[0][1], found[1][1], strict=True):
+                    assert mine == other
+                assert len(found[0][0]) == (11 if args else 7)
+
 
 def test_mcp_needs_a_valid_key(serve, history, clean, pages):  # noqa: F811
     url, _ = history
@@ -1096,3 +1125,49 @@ def test_mcp_needs_a_valid_key(serve, history, clean, pages):  # noqa: F811
             assert answer.status_code == 401
         app._exec("DELETE FROM mcp_api_keys")
         assert post(sim, key).status_code == 401
+
+
+def test_local_mcp_signs_in_and_out(mira, serve, history, clean, pages):  # noqa: F811
+    url, _ = history
+    app = clean[1]
+    listing = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+    account = {"MIRA_USERNAME": "admin", "MIRA_PASSWORD": PASSWORD}
+
+    def start(base, **env):
+        command = [mira, "mcp", "--url", base]
+        pipes = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.PIPE)
+        return subprocess.Popen(command, env=env, **pipes)
+
+    def sessions():
+        return app._rows("SELECT count(*) FROM sessions")[0][0]
+
+    # `/mcp` itself is off.
+    with serve(database=url, pages=pages) as sim:
+        base = f"http://{sim.host}"
+        before = sessions()
+        for stop in ("close", "signal"):
+            with start(base + "/", **account) as run:
+                run.stdin.write(b"\nnot json\n" + listing)
+                run.stdin.flush()
+                assert json.loads(run.stdout.readline())["error"]["code"] == -32700
+                assert json.loads(run.stdout.readline())["result"]["tools"]
+                assert sessions() == before + 1
+                if stop == "signal":
+                    run.terminate()
+                    assert run.wait(5) == 0
+                assert run.communicate(timeout=5) == (b"", b"") and run.returncode == 0
+            assert sessions() == before
+
+        for env, reason in [
+            ({}, "set MIRA_SESSION or both"),
+            ({"MIRA_USERNAME": "admin"}, "set MIRA_SESSION or both"),
+            ({**account, "MIRA_PASSWORD": "wrong-canary"}, "HTTP 401"),
+        ]:
+            out, err = start(base, **env).communicate(timeout=5)
+            assert out == b"" and reason in err.decode() and "canary" not in err.decode()
+
+        call = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_models"}}\n'
+        out, _ = start(base, MIRA_SESSION="expired").communicate(call, timeout=5)
+        assert "Check Mira credentials or renew MIRA_SESSION" in out.decode()
+    out, err = start(base, **account).communicate(timeout=5)
+    assert out == b"" and "Could not reach" in err.decode()

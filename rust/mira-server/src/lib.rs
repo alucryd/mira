@@ -33,6 +33,7 @@ mod walkthrough;
 mod webhook;
 
 pub use local::{Review, Source, review};
+pub use mcp::{Login, mcp};
 
 use axum::{
     Json, Router,

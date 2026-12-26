@@ -479,8 +479,26 @@ It needs `DATABASE_URL`, but not the dashboard pages.
   that send an `Origin` header need this.
 - `list_review_logs` shows no hops for reviews made by Rust, because it does not
   record them.
-- Rust has no `mira mcp` command for local stdio. Python's works with a Rust server
-  that serves the dashboard.
+
+### Over standard input and output
+
+`mira mcp` serves the same tools to one local agent, by calling a dashboard at `--url`
+or `MIRA_URL` (`http://127.0.0.1:8000` by default). The dashboard can be Rust or
+Python, and `/mcp` can stay off. Options and variables are the same as
+[in Python](../README.md#local-stdio).
+
+```toml
+[mcp_servers.mira]
+command = "/path/to/rust/target/release/mira"
+args = ["mcp", "--url", "http://127.0.0.1:8000"]
+env_vars = ["MIRA_SESSION"]
+```
+
+- Set `MIRA_SESSION` to the value of the dashboard's `mira_session` cookie, or set
+  `MIRA_USERNAME` and `MIRA_PASSWORD` to sign in at the start and out at the end. MCP
+  API keys only work with `/mcp`.
+- `--allow-writes` adds the tools that change learnings, settings and models.
+- It answers one request at a time.
 
 ## Share review history with Python
 

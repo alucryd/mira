@@ -240,14 +240,15 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
 - Done. Skipped webhooks are recorded with Python's reasons.
 - Done. [`/mcp`](README.md#connect-coding-agents-over-mcp) serves all 11 tools through
   the dashboard's routes. Python's own client checks each one against both servers.
-  The `mira mcp` command for stdio is not ported.
+- Done. [`mira mcp`](README.md#over-standard-input-and-output) serves the same tools over
+  stdio. Python's own client compares both commands, read-only and with writes, as an
+  admin and a member. Intentional differences: it answers one request at a time, and
+  also signs out when it is terminated.
 - Done. `/api/events` announces new and uninstalled repositories (milestone 6).
 - Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
   Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
   streaming. Keep API errors out of the SPA fallback. Verify admin-only
   diagnostics, session expiry, password checks and revocable API keys.
-- Exercise `mira mcp` over real client sessions. Compare tool
-  schemas and structured results, including authorization and write opt-in.
 
 **Done when** the unmodified dashboard passes login, settings, review history
 and live progress tests on both backends. Test dashboard and MCP operations
@@ -258,6 +259,7 @@ or the upgrade must include a tested restore procedure.
 
 Keep the safeguards on `--trust-execution-settings`. Test Responses, Bedrock Converse and
 Codex CLI against recorded requests, including missing credentials and process cleanup.
+Decided on 2026-12-26: Bedrock and Codex CLI can wait, as this fork does not use them.
 
 Port indexing in these steps:
 
