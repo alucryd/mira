@@ -27,7 +27,7 @@ use std::{
 
 // shortcut: GitHub only. Other platforms prefix the owner in review_events
 // with `_{platform}/`, needed once their adapters land.
-const PLATFORM: &str = "github";
+pub(crate) const PLATFORM: &str = "github";
 
 pub(crate) struct Store {
     pub pool: PgPool,
@@ -276,6 +276,8 @@ impl Store {
              (SELECT value FROM settings WHERE key='review_model'), \
              (SELECT value FROM settings WHERE key='security_model'), \
              (SELECT value FROM settings WHERE key='review_thinking_mode'), \
+             (SELECT value FROM settings WHERE key='indexing_model'), \
+             (SELECT value FROM settings WHERE key='indexing_temperature'), \
              (SELECT base_branch_policy FROM repos WHERE platform=$1 AND owner=$2 AND repo=$3)",
         )
         .bind(PLATFORM)
@@ -283,7 +285,7 @@ impl Store {
         .bind(name)
         .fetch_one(&self.pool);
         // Webhooks wait for this and GitHub gives up after 10 seconds.
-        let (overrides, model, security, thinking, branches) =
+        let (overrides, model, security, thinking, indexing, temperature, branches) =
             tokio::time::timeout(Duration::from_secs(3), query)
                 .await
                 .map_err(|_| "database timed out")?
@@ -293,6 +295,8 @@ impl Store {
             model,
             security,
             thinking,
+            indexing,
+            temperature,
             branches,
         })
     }

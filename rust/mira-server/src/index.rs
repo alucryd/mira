@@ -1,13 +1,9 @@
 //! Stores the code index in the tables Python uses.
 // The caller must not index one repository twice at the same time. Python's
 // claims are left out because only one server receives webhooks.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pushes do not update the index yet")
-)]
 use crate::{
     Result,
-    store::{Store, failed, int, now, text},
+    store::{PLATFORM, Store, failed, int, now, text},
 };
 use mira_core::index::{Folder, Source, Summary};
 use sha2::{Digest, Sha256};
@@ -80,15 +76,46 @@ impl Store {
         Ok(unfinished.unwrap_or(false))
     }
 
-    pub async fn finish_index(&self, repo: &str) -> Result<()> {
+    /// The index matches the repository. `changed` moves the time the dashboard
+    /// shows.
+    pub async fn finish_index(&self, repo: &str, changed: bool) -> Result<()> {
         let (owner, repo) = names(repo)?;
+        let mut tx = self.pool.begin().await.map_err(failed)?;
         sqlx::query("UPDATE index_runs SET pending=FALSE WHERE owner=$1 AND repo=$2")
             .bind(owner)
             .bind(repo)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
-            .map(|_| ())
-            .map_err(failed)
+            .map_err(failed)?;
+        sqlx::query(
+            "UPDATE repos SET status='ready', error='', updated_at=NOW(), \
+             files_indexed=(SELECT COUNT(*) FROM files WHERE owner=$2 AND repo=$3), \
+             last_indexed_at=CASE WHEN $4 THEN NOW() ELSE last_indexed_at END \
+             WHERE platform=$1 AND owner=$2 AND repo=$3",
+        )
+        .bind(PLATFORM)
+        .bind(owner)
+        .bind(repo)
+        .bind(changed)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)
+    }
+
+    /// Whether someone had this repository indexed. Pushes only update.
+    pub async fn is_indexed(&self, repo: &str) -> Result<bool> {
+        let (owner, repo) = names(repo)?;
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM repos WHERE platform=$1 AND owner=$2 AND repo=$3",
+        )
+        .bind(PLATFORM)
+        .bind(owner)
+        .bind(repo)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(matches!(status.as_deref(), Some("ready" | "indexing")))
     }
 
     /// Every file in the index, by path.
@@ -261,7 +288,7 @@ mod tests {
 
         // Python left its last run unfinished.
         assert!(store.begin_index(repo).await.unwrap());
-        store.finish_index(repo).await.unwrap();
+        store.finish_index(repo, false).await.unwrap();
         assert!(!store.begin_index(repo).await.unwrap());
         assert!(store.begin_index(repo).await.unwrap());
 
@@ -293,6 +320,6 @@ mod tests {
             .save_folders(repo, &groups[0], &described)
             .await
             .unwrap();
-        store.finish_index(repo).await.unwrap();
+        store.finish_index(repo, false).await.unwrap();
     }
 }

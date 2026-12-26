@@ -10,6 +10,7 @@ llm:
   max_tokens: 2048
   # review_reasoning_effort: medium  # Or low, high, xhigh, max, off. Uses up max_tokens.
   # security_model: other-model  # For the security pass. Defaults to the review model.
+  # indexing_model: other-model  # For the code index. Defaults to model.
   request_timeout: 120
   max_retries: 2
   retry_min_wait: 2
@@ -20,5 +21,7 @@ review:
   review_on_synchronize: true
   min_merge_confidence: 0  # Set to 1–5 for a minimum passing score.
   # walkthrough: true    # Defaults on for --publish or an enabled gate.
+index:
+  llm_concurrency: 1  # Model requests at once while indexing. Defaults to 8.
 filter:
   allowed_base_branches: [main]

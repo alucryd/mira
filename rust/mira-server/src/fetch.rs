@@ -1,8 +1,4 @@
 //! Reads whole repositories from GitHub for the index.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "pushes do not update the index yet")
-)]
 use crate::{
     Result, TOO_LARGE,
     github::{Github, valid_sha},
@@ -17,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-const MIB: usize = 1024 * 1024;
+pub(crate) const MIB: usize = 1024 * 1024;
 // shortcut: an archive is held in memory, so larger repositories fail. Unpack
 // it while it downloads when someone needs that.
 const ARCHIVE: usize = 256 * MIB;
@@ -61,6 +57,10 @@ impl Github {
             .map_err(|_| "repository request failed")
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "needed to index a new repository")
+    )]
     pub async fn default_branch(&self, repo: &str, token: &str) -> Result<String> {
         #[derive(Deserialize)]
         struct Repository {

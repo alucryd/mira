@@ -276,12 +276,33 @@ requests**, **Pull request reviews** and **Pushes**.
 - A repeated delivery is counted once. A failed write is logged on stderr.
 - Activity from before Mira was installed needs Python's backfill.
 
+## Keep the index up to date
+
+With `--publish` and the shared database, a push to the default branch updates the
+code index of a repository that was indexed before. Subscribe to **Pushes**. The App
+needs read access to **Contents**. The first index of a repository still needs Python.
+
+- Mira reads the changed files at the branch's latest commit, asks the model for
+  summaries and describes their folders again. Files without changes, or with less
+  than 600 characters, need no model request.
+- More than 50 changed files, or a forced push, compare the whole repository, from
+  one download.
+- After a failure or a restart, the next push checks every file and adds what is
+  missing. Until then the old entries stay.
+- Repositories take turns. Summaries can run next to reviews and add up to
+  `index.llm_concurrency` model requests, 8 by default. **Lower it for a local model.**
+- Requests use the dashboard's indexing model and temperature, then
+  `llm.indexing_model`, then `llm.model`. `index.max_file_size` and
+  `filter.exclude_patterns` apply too.
+- Each run prints one JSON line with the numbers of updated, removed and missing files.
+- Package lists and team conventions are not updated yet. Python's stay as they were.
+
 ## Try the dashboard
 
 The Rust server can serve the built dashboard, sign people in and show
 repositories, reviews, activity, statistics and reviewers. Admins can change
-settings, models, rules and branch policies. **Indexing, packages across
-repositories, relationships and outgoing webhooks do not work yet.** Keep the
+settings, models, rules and branch policies. **Indexing new repositories, packages
+across repositories, relationships and outgoing webhooks do not work yet.** Keep the
 Python server running for them. Set
 `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
 
@@ -294,7 +315,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   and share Python's rows. Someone signed in to one server is signed in to the other
   if both use the same host name.
 - The overview, the activity page, the list of repositories and each repository's
-  details read the database. Indexing and the blast radius still need Python.
+  details read the database. Starting an index and the blast radius still need Python.
 - Settings, models, global and repository rules, learned rules and branch policies
   can be changed by admins. Anyone signed in can suggest a learned rule, which waits
   for an admin. Give both servers the same `filter`, `review` and `llm` settings in
@@ -310,8 +331,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   from GitHub still needs Python.
 - New and uninstalled repositories do not ask what to do. Python still does.
 - With `--publish`, webhooks that Rust skips are listed under skipped webhooks with
-  the same reasons as in Python. Pushes to the default branch are not, because Rust
-  does not index them.
+  the same reasons as in Python.
 - Everything else under `/api/` answers 501. The pages do not
   always show that as an error. **They can look empty**, as if there were no
   vulnerabilities.
@@ -347,8 +367,9 @@ each finished review adds its outcome, findings and file progress in one
 transaction. The Python dashboard and `review-rest` can then continue from it, and
 Rust continues from Python's progress in the same way. Back up the database first.
 
-- Rust never creates or migrates tables, except `index_runs` for indexing. It refuses to start if they are missing
-  or outdated. Start the current Python server on the database once to fix that.
+- Rust never creates or migrates tables, except `index_runs` for indexing. It refuses
+  to start if they are missing or outdated. Start the current Python server on the
+  database once to fix that.
 - Without `--publish` the database is only read, so a trial cannot change the
   progress Python relies on.
 - An unset `DATABASE_URL` disables history. SQLite is not supported yet and a

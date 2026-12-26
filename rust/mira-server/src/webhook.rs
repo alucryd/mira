@@ -3,6 +3,7 @@ use crate::{
     command::{Actor, Inline, PAUSE_LABEL, Verb, addressed, ignores, parse, parse_inline},
     dispatch::Command,
     github::{Branch, Head, Label, valid_name, valid_sha},
+    push::Push,
     skips::{self, Reason},
     stats,
     store::Merge,
@@ -290,6 +291,15 @@ pub(crate) async fn receive(
         }
         "pull_request_review" | "push" => {
             if stats::record(&endpoint.shared, event, &body, false) {
+                if event == "push"
+                    && let Some(push) = Push::read(&body)
+                    && endpoint
+                        .tx
+                        .try_send(Command::Index(Box::new(push), origin))
+                        .is_err()
+                {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 return status("processing");
             }
             return ignored(unrecorded(&endpoint.shared, event, &body));
@@ -325,8 +335,8 @@ pub(crate) async fn receive(
     }
 }
 
-/// Why a review or a push has no statistics. Unlike Python, Rust does not index
-/// pushes, so it has nothing to say about those to the default branch.
+/// Why nothing happens with a review or a push. Pushes to the default branch
+/// that are not indexed get their reason later.
 fn unrecorded(shared: &Shared, event: &str, body: &[u8]) -> Option<Reason> {
     let data: serde_json::Value = serde_json::from_slice(body).ok()?;
     if event == "push" {

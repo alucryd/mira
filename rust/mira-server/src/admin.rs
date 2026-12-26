@@ -24,7 +24,7 @@ static OPTIONS: LazyLock<Value> = LazyLock::new(|| {
 
 /// Models Python knows, with what they are recommended for.
 // shortcut: ignores MIRA_MODELS_JSON_PATH. Read it if an operator has a list.
-static MODELS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
+pub(crate) static MODELS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../src/mira/llm/models.json"))
         .expect("valid embedded models")
 });
@@ -222,7 +222,7 @@ fn choices(openrouter: bool, listed: Option<&[(String, String)]>, purpose: &str)
 }
 
 /// A temperature the indexer accepts: a number from zero, or `omit`.
-fn temperature(value: &Value) -> Option<Value> {
+pub(crate) fn temperature(value: &Value) -> Option<Value> {
     match value.as_f64() {
         Some(n) if n >= 0.0 => Some(json!(n)),
         _ if value == "omit" => Some(value.clone()),

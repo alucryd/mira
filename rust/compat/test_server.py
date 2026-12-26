@@ -2,12 +2,14 @@
 
 import asyncio
 import hmac
+import io
 import json
 import queue
 import re
 import select
 import socket
 import subprocess
+import tarfile
 import threading
 import time
 import uuid
@@ -87,7 +89,8 @@ class Services(BaseHTTPRequestHandler):
         pass
 
     def send(self, code, payload):
-        body = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
+        body = payload.encode() if isinstance(payload, str) else payload
+        body = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -104,6 +107,14 @@ class Services(BaseHTTPRequestHandler):
             assert self.headers.get("Authorization") is None
             advisory = sim.advisories.get(self.path.rsplit("/", 1)[1])
             return self.send(200 if advisory else 500, advisory or "private-canary")
+        if self.path.endswith("/branches/main"):
+            commit = {"sha": sim.sha, "commit": {"tree": {"sha": "b" * 40}}}
+            return self.send(sim.branch_status, {"commit": commit})
+        if "/git/trees/" in self.path:
+            tree = [{"path": p, "mode": "100644", "type": "blob"} for p in sim.files]
+            return self.send(200, {"truncated": False, "tree": tree})
+        if "/tarball/" in self.path:
+            return self.send(sim.archive_status, sim.archive())
         if "/contents/" in self.path:
             path, _, ref = self.path.partition("/contents/")[2].partition("?ref=")
             assert ref == sim.sha
@@ -236,6 +247,7 @@ class Simulation:
         self.writes = []
         self.graphql = []
         self.files = {}
+        self.branch_status = self.archive_status = 200
         self.lookups = []
         self.vulnerable = {}
         self.advisories = {}
@@ -272,6 +284,15 @@ class Simulation:
         self.done = threading.Event()
         self.calls = queue.Queue()
         self.results = queue.Queue()
+
+    def archive(self):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as tar:
+            for path, content in self.files.items():
+                info = tarfile.TarInfo(f"demo-repo-aaaaaaa/{path}")
+                info.size = len(content.encode())
+                tar.addfile(info, io.BytesIO(content.encode()))
+        return out.getvalue()
 
     def request(self, method, path, body=None, headers=None):
         conn = HTTPConnection(self.host, timeout=4)
@@ -391,6 +412,7 @@ def serve(mira, tmp_path):
         database=None,
         pages=None,
         mcp=None,
+        index=None,
     ):
         sim = Simulation()
         with ThreadingHTTPServer(("127.0.0.1", 0), Services) as http:
@@ -420,6 +442,7 @@ def serve(mira, tmp_path):
                         },
                         "filter": filters or {},
                         "commands": commands or {},
+                        "index": index or {},
                     }
                 )
             )

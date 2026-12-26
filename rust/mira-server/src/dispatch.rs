@@ -6,6 +6,7 @@ use crate::{
     github::{State, Target},
     learn,
     model::Usage,
+    push::{self, Push},
     resolve,
     settings::Settings,
     skips,
@@ -36,6 +37,7 @@ pub(crate) enum Command {
     /// A manual review that already passed authorization.
     /// The flag limits it to files earlier reviews left out.
     Review(PullRequest, Option<u64>, bool, skips::From),
+    Index(Box<Push>, skips::From),
 }
 
 #[derive(Clone, Default)]
@@ -258,6 +260,10 @@ pub(crate) async fn serve(
                 Command::Delivery(trigger,respond)=>{let _=respond.send(dispatcher.delivery(*trigger));}
                 Command::Head(run,sha)=>dispatcher.apply(Event::Head{run,sha},Job::default()),
                 Command::Review(pr,installation,rest,origin)=>dispatcher.apply(Event::Request{pr},Job{installation,manual:true,rest,origin}),
+                Command::Index(push,origin)=>{
+                    let work=push::run(dispatcher.shared.clone(),*push,origin,dispatcher.alive.subscribe());
+                    dispatcher.tasks.spawn(async{work.await;Ok(Value::Null)});
+                }
             },
             Some(joined)=dispatcher.tasks.join_next_with_id(),if !dispatcher.tasks.is_empty()=>match joined{
                 Ok((id,result))=>dispatcher.finished(id,result),

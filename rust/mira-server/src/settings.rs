@@ -15,6 +15,9 @@ pub(crate) struct Dashboard {
     pub model: Option<String>,
     pub security: Option<String>,
     pub thinking: Option<String>,
+    pub indexing: Option<String>,
+    /// For indexing, as JSON.
+    pub temperature: Option<String>,
     /// The repository's Review Policy tab.
     pub branches: Option<String>,
 }
@@ -30,11 +33,29 @@ struct Review {
     auto_resolve_conversations: Option<bool>,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub(crate) struct Index {
+    pub llm_concurrency: usize,
+    /// In bytes. Zero means no limit.
+    pub max_file_size: usize,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            llm_concurrency: 8,
+            max_file_size: 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Settings {
     pub config: Config,
     pub policy: Policy,
     pub model: Model,
+    pub index: Index,
     /// Reviews running at once, or zero for no limit.
     pub limit: usize,
     pub on_sync: bool,
@@ -62,11 +83,15 @@ impl Settings {
             if section.is_null() {
                 return Ok(T::default());
             }
-            T::deserialize(section).map_err(|_| "invalid filter or review settings")
+            T::deserialize(section).map_err(|_| "invalid filter, review or index settings")
         }
         let review: Review = read(&document["review"])?;
         let config: Config = read(document)?;
         Plan::prepare("", config.clone(), |_| 0)?;
+        let index: Index = read(&document["index"])?;
+        if !(1..=32).contains(&index.llm_concurrency) {
+            return Err("index.llm_concurrency must be 1–32");
+        }
         let minimum = match review.min_merge_confidence {
             0 => None,
             n => Some(Score::try_from(n).map_err(|_| "review.min_merge_confidence must be 0–5")?),
@@ -75,6 +100,7 @@ impl Settings {
             config,
             policy: Policy::new(read(&document["filter"])?)?,
             model,
+            index,
             limit: review.max_concurrent_reviews,
             on_sync: review.review_on_synchronize.unwrap_or(true),
             minimum,
@@ -107,6 +133,7 @@ impl Settings {
             &set(&dashboard.security),
             &set(&dashboard.thinking),
         );
+        let model = model.with_indexing(&set(&dashboard.indexing), &set(&dashboard.temperature));
         Self::new(&document, model, publish)
     }
 }

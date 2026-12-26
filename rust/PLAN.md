@@ -271,7 +271,10 @@ Port indexing in these steps:
    Python and Rust never index at the same time and need no shared claims.
 3. **Done.** Read from GitHub: branch head, file tree, single files and the archive,
    within size limits. `compat/test_fetch.py` compares this with Python.
-4. Update the index after a push, one run per repository at a time, with the repository's status and skip reasons.
+4. **Done.** Update the index after a push, one run at a time, with the repository's
+   status and skip reasons. Unlike Python, each run reads the branch's latest commit,
+   skips files whose hash is unchanged, and checks every file after a forced push.
+   `compat/test_push.py` covers failures, restarts and simultaneous pushes.
 5. Index a whole repository, with the dashboard's index, cancel and estimate
    actions, the prompt for new repositories and `/api/events`.
 6. Store the full package inventory and the conventions.

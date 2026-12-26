@@ -1,5 +1,9 @@
 //! OpenAI-compatible Chat Completions. No implicit network endpoint.
-use crate::{Result, base_url, limited_body};
+use crate::{
+    Result,
+    admin::{MODELS, temperature},
+    base_url, limited_body,
+};
 use mira_core::confidence::Score;
 use mira_core::review::{ChangedFile, Message, Outcome, Pass, Plan, diagram, review_object};
 use reqwest::{Client, RequestBuilder, StatusCode};
@@ -32,6 +36,11 @@ pub(crate) struct Settings {
     model: String,
     review_model: Option<String>,
     security_model: Option<String>,
+    indexing_model: Option<String>,
+    /// A number, or "omit" for models that refuse one.
+    indexing_temperature: Value,
+    #[serde(skip)]
+    omit_temperature: bool,
     fallback_model: Option<String>,
     prompt_caching: bool,
     review_reasoning_effort: Option<String>,
@@ -52,6 +61,9 @@ impl Default for Settings {
             model: String::new(),
             review_model: None,
             security_model: None,
+            indexing_model: None,
+            indexing_temperature: json!(0.0),
+            omit_temperature: false,
             fallback_model: None,
             prompt_caching: true,
             review_reasoning_effort: None,
@@ -225,6 +237,14 @@ impl Model {
             return Err("this preview requires llm.provider=openai and llm.api_style=chat");
         }
         let url = format!("{}/chat/completions", base_url(&settings.base_url)?);
+        // Without its own model, indexing uses the general one.
+        if settings
+            .indexing_model
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            settings.indexing_model = Some(settings.model.clone());
+        }
         if let Some(model) = settings
             .review_model
             .take()
@@ -239,6 +259,7 @@ impl Model {
             || settings.max_retries == 0
             || settings.max_tokens == 0
             || !settings.temperature.is_finite()
+            || temperature(&settings.indexing_temperature).is_none()
         {
             return Err("invalid model settings");
         }
@@ -334,6 +355,35 @@ impl Model {
         self
     }
 
+    pub fn with_indexing(mut self, name: &str, stored: &str) -> Self {
+        if !name.is_empty() {
+            self.settings.indexing_model = Some(name.into());
+        }
+        let stored = serde_json::from_str(stored).ok();
+        if let Some(value) = stored.and_then(|value| temperature(&value)) {
+            self.settings.indexing_temperature = value;
+        }
+        self
+    }
+
+    /// The model for the code index. It does not think, and has room to
+    /// describe several files.
+    pub fn indexing(&self) -> Self {
+        let mut model = self.clone();
+        let settings = &mut model.settings;
+        let name = settings.indexing_model.take();
+        if let Some(name) = name.filter(|s| !s.trim().is_empty()) {
+            settings.model = name;
+        }
+        settings.review_reasoning_effort = Some("off".into());
+        settings.temperature = settings.indexing_temperature.as_f64().unwrap_or_default();
+        settings.omit_temperature = settings.indexing_temperature == "omit";
+        let known = MODELS.get(&settings.model);
+        let most = known.and_then(|m| m["max_output_tokens"].as_u64());
+        settings.max_tokens = most.map_or(16384, |n| u32::try_from(n).unwrap_or(32768).min(32768));
+        model
+    }
+
     /// How hard to think. Defaults to medium, as in Python.
     fn effort(&self) -> Option<&str> {
         let effort = self.settings.review_reasoning_effort.as_deref();
@@ -423,6 +473,9 @@ impl Model {
     fn body(&self, messages: &[Message], temperature: f64, json_mode: bool) -> Value {
         let mut body =
             json!({"model":self.api_name(),"messages":messages,"temperature":temperature});
+        if self.settings.omit_temperature {
+            body.as_object_mut().unwrap().remove("temperature");
+        }
         body[self.budget_field()] = json!(self.settings.max_tokens.min(self.budget_cap()));
         if json_mode {
             body["response_format"] = json!({"type":"json_object"});

@@ -46,6 +46,14 @@ pub(crate) const DEFAULT_BRANCH: Reason = (
     "default_branch",
     "Only pushes to the default branch trigger indexing.",
 );
+pub(crate) const INDEX_STATUS: Reason = (
+    "index_status",
+    "Incremental indexing requires a ready or indexing repository.",
+);
+pub(crate) const NO_CHANGES: Reason = (
+    "file_changes",
+    "The push provided no file changes for incremental indexing.",
+);
 pub(crate) const EVENT: Reason = ("event", "This event or action does not trigger a review.");
 
 /// Where a decision came from. Holds nothing else of the delivery.

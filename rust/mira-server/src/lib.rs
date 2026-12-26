@@ -12,6 +12,7 @@ mod learn;
 mod mcp;
 mod model;
 mod pages;
+mod push;
 mod resolve;
 mod rules;
 mod settings;
@@ -79,6 +80,8 @@ struct Shared {
     store: Option<store::Store>,
     /// Answers comments one at a time, so they add one model request at most.
     answering: Semaphore,
+    /// Index runs take turns.
+    indexing: Semaphore,
     github: github::Github,
     osv: vulnerabilities::Osv,
     show_findings: bool,
@@ -204,6 +207,7 @@ async fn listen(options: Options) -> Result<()> {
     let shared = Arc::new(Shared {
         store,
         answering: Semaphore::new(1),
+        indexing: Semaphore::new(1),
         document,
         model,
         current: Mutex::new(settings),
