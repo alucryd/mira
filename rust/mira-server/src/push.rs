@@ -487,7 +487,11 @@ impl Run {
         }
         let files = store.indexed(&self.repo).await?;
         let files = files.into_iter().map(|(path, k)| (path, k.summary));
-        let groups = folders(&files.collect(), Some(touched));
+        let files = files.collect();
+        let all = folders(&files, None);
+        let all: Vec<_> = all.iter().flatten().map(|f| f.path.clone()).collect();
+        store.keep_folders(&self.repo, &all).await?;
+        let groups = folders(&files, Some(touched));
         let saved = each(groups, limit, |group| {
             let run = self.clone();
             async move {

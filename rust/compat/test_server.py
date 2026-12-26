@@ -334,8 +334,9 @@ class Simulation:
         with tarfile.open(fileobj=out, mode="w:gz") as tar:
             for path, content in self.files.items():
                 info = tarfile.TarInfo(f"demo-repo-aaaaaaa/{path}")
-                info.size = len(content.encode())
-                tar.addfile(info, io.BytesIO(content.encode()))
+                content = content if isinstance(content, bytes) else content.encode()
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
         return out.getvalue()
 
     def request(self, method, path, body=None, headers=None):

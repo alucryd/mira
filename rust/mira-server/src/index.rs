@@ -356,6 +356,19 @@ impl Store {
             .map_err(failed)
     }
 
+    /// Forget all folders but these, whose files are gone or have no summary.
+    pub async fn keep_folders(&self, repo: &str, paths: &[String]) -> Result<()> {
+        let (owner, repo) = names(repo)?;
+        sqlx::query("DELETE FROM directories WHERE owner=$1 AND repo=$2 AND path<>ALL($3)")
+            .bind(owner)
+            .bind(repo)
+            .bind(paths)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(failed)
+    }
+
     /// Store descriptions by path. Folders without one keep what they had.
     pub async fn save_folders(
         &self,

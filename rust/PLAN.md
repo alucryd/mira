@@ -334,8 +334,13 @@ repositories without an index, and tools to read and search the repository
     diagnostics are left out, a delivery without an answer is not repeated,
     `100.64.0.0/10` counts as internal, and proxies are ignored.
 
+13. **Done.** `compat/test_rebuild.py` compares random series of pushes, some with files that
+    cannot be read, with an index built from scratch. Every table matches. This led to one
+    fix, which Python lacks: the description of a folder goes away with its last summarized
+    file. Known limit: a push that turns a file into a symbolic link keeps it in the index
+    until the next check of every file.
+
 The learning loop was finished with [the server's learning](README.md#learn-from-feedback).
-Next, verify incremental indexing against full rebuilds on small fixture repositories.
 
 **Done when** fixture repositories answer the same queries and supply equivalent
 review context, historical feedback still applies, and notification tests show
