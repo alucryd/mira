@@ -2,7 +2,7 @@
 //! to do with new and uninstalled repositories.
 use crate::{
     Result, Shared,
-    dashboard::{App, Reply, done, store},
+    dashboard::{App, Failure, Reply, done, missing, store},
     github::valid_name,
     pages::read,
     push::{READS, each},
@@ -11,6 +11,7 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{Path, State},
+    http::StatusCode,
     response::{
         IntoResponse,
         sse::{Event, KeepAlive, Sse},
@@ -22,7 +23,7 @@ use mira_core::index::Scope;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
-use std::{convert::Infallible, sync::Arc};
+use std::{collections::BTreeSet, convert::Infallible, sync::Arc};
 use tokio::sync::{broadcast::error::RecvError, watch};
 
 pub(crate) enum Change {
@@ -31,6 +32,10 @@ pub(crate) enum Change {
     Removed(Vec<String>),
     /// The installation and whose it was.
     Uninstalled(i32, String),
+    /// The owner, the old name and the new one.
+    Renamed(String, String, String),
+    /// Events may have been missed while the server was stopped.
+    Started,
 }
 
 fn repos(list: &Value) -> Vec<(String, Option<bool>)> {
@@ -65,6 +70,17 @@ impl Change {
             _ => return None,
         })
     }
+
+    /// The same for events about a repository, of which only new names matter.
+    pub fn renamed(body: &[u8]) -> Option<Self> {
+        let data: Value = serde_json::from_slice(body).ok()?;
+        let repo = &data["repository"];
+        let name = |value: &Value| Some(value.as_str().filter(|n| valid_name(n))?.to_owned());
+        let owner = name(&repo["owner"]["login"])?;
+        let old = name(&data["changes"]["repository"]["name"]["from"])?;
+        let new = name(&repo["name"])?;
+        (data["action"] == "renamed" && old != new).then_some(Self::Renamed(owner, old, new))
+    }
 }
 
 pub(crate) async fn run(shared: Arc<Shared>, change: Change, mut alive: watch::Receiver<()>) {
@@ -97,16 +113,8 @@ async fn apply(shared: &Arc<Shared>, change: Change) -> Result<()> {
             if new.is_empty() {
                 return Ok(());
             }
-            // Before the prompt, which shows the cost only once.
-            let counted = each(new.clone(), READS, |repo| {
-                let shared = shared.clone();
-                async move {
-                    if let Err(reason) = count(&shared, &repo, id).await {
-                        eprintln!("Mira files not counted for {repo}: {reason}");
-                    }
-                }
-            });
-            counted.await?;
+            let uncounted = new.iter().map(|repo| (repo.clone(), id)).collect();
+            count_all(shared, uncounted).await?;
             announce(event, json!({"installation_id":id,"repos":new}));
         }
         Change::Removed(repos) => store.unregister(&repos).await?,
@@ -117,8 +125,70 @@ async fn apply(shared: &Arc<Shared>, change: Change) -> Result<()> {
                 json!({"installation_id":id,"owner":owner}),
             );
         }
+        Change::Renamed(owner, old, new) => {
+            // An index run would go on writing under the old name.
+            let turn = shared.indexing.acquire().await;
+            let _turn = turn.map_err(|_| "indexing stopped")?;
+            store.rename(&owner, &old, &new).await?;
+        }
+        Change::Started => drop(synchronize(shared, false).await?),
     }
     Ok(())
+}
+
+/// Compare the list with where the App is installed. Returns how many repositories
+/// there are and how many were taken off the list, which needs `prune`.
+async fn synchronize(shared: &Arc<Shared>, prune: bool) -> Result<(usize, u64)> {
+    let store = shared.store.as_ref().ok_or("missing database")?;
+    // Read first, so that one added in the meantime is not taken for a removed one.
+    let known: Vec<(String, i32)> =
+        sqlx::query_as("SELECT owner||'/'||repo, installation_id FROM repos WHERE platform=$1")
+            .bind(PLATFORM)
+            .fetch_all(&store.pool)
+            .await
+            .map_err(failed)?;
+    let installations = shared.github.installations().await?;
+    let mut found = BTreeSet::new();
+    let mut read = vec![];
+    for &id in &installations {
+        let listed = match shared.github.installed(id).await {
+            Ok(listed) => repos(&listed.into()),
+            Err(reason) => {
+                eprintln!("Mira repositories of installation {id} not listed: {reason}");
+                continue;
+            }
+        };
+        for (repo, private) in listed {
+            store.register(&repo, id, private).await?;
+            found.insert(repo);
+        }
+        read.push(id);
+    }
+    // Before the prompt, which shows the cost only once.
+    count_all(shared, store.uncounted(&found).await?).await?;
+    // An empty list is more likely a mistake than the end of every installation.
+    if !prune || found.is_empty() {
+        return Ok((found.len(), 0));
+    }
+    let all_read = read.len() == installations.len();
+    let gone = known
+        .into_iter()
+        .filter(|(repo, id)| !found.contains(repo) && (read.contains(id) || all_read));
+    let gone: Vec<_> = gone.map(|(repo, _)| repo).collect();
+    Ok((found.len(), store.prune_repos(&gone).await?))
+}
+
+/// Count the files of new repositories, for the estimate.
+async fn count_all(shared: &Arc<Shared>, repos: Vec<(String, i32)>) -> Result<()> {
+    let counted = each(repos, READS, |(repo, id)| {
+        let shared = shared.clone();
+        async move {
+            if let Err(reason) = count(&shared, &repo, id).await {
+                eprintln!("Mira files not counted for {repo}: {reason}");
+            }
+        }
+    });
+    counted.await.map(|_| ())
 }
 
 /// Store how many files an index would cover, for the estimate.
@@ -135,6 +205,34 @@ async fn count(shared: &Shared, repo: &str, installation: i32) -> Result<()> {
     let files = files.iter().filter(|path| scope.contains(path)).count();
     let store = shared.store.as_ref().ok_or("missing database")?;
     store.set_file_count(repo, files).await
+}
+
+/// Every other table with an owner and a repository. `test_indexing.py` checks that
+/// none is missing.
+const RENAMED: [&str; 18] = [
+    "files",
+    "symbols",
+    "imports",
+    "symbol_refs",
+    "directories",
+    "external_refs",
+    "review_events",
+    "review_comments",
+    "pr_replies",
+    "pr_fingerprints",
+    "review_context",
+    "feedback_events",
+    "learned_rules",
+    "package_manifests",
+    "vulnerabilities",
+    "contributions",
+    "pull_requests",
+    "pr_reviewers",
+];
+
+async fn exists(tx: &mut PgConnection, table: &str) -> Result<bool> {
+    let query = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL").bind(table);
+    query.fetch_one(tx).await.map_err(failed)
 }
 
 /// Clear skipped webhooks with one of these scopes. The marks stop decisions
@@ -194,6 +292,86 @@ impl Store {
         );
         let query = query.bind(PLATFORM).bind(repo).bind(int(files));
         query.execute(&self.pool).await.map(|_| ()).map_err(failed)
+    }
+
+    /// Those of these repositories that the prompt offers without an estimate.
+    async fn uncounted(&self, repos: &BTreeSet<String>) -> Result<Vec<(String, i32)>> {
+        let query = sqlx::query_as(
+            "SELECT owner||'/'||repo, installation_id FROM repos WHERE platform=$1 \
+             AND owner||'/'||repo=ANY($2) AND status='pending' AND index_mode<>'none' \
+             AND coalesce(file_count_estimate, 0)=0",
+        );
+        let repos: Vec<_> = repos.iter().map(String::as_str).collect();
+        let query = query.bind(PLATFORM).bind(repos);
+        query.fetch_all(&self.pool).await.map_err(failed)
+    }
+
+    /// Take repositories off the list that the App can no longer read, unless an
+    /// admin still has to decide about their data. Everything else stays.
+    async fn prune_repos(&self, repos: &[String]) -> Result<u64> {
+        let query = sqlx::query(
+            "DELETE FROM repos WHERE platform=$1 AND owner||'/'||repo=ANY($2) \
+             AND installation_id NOT IN (SELECT installation_id FROM pending_uninstalls)",
+        );
+        let done = query.bind(PLATFORM).bind(repos).execute(&self.pool).await;
+        done.map(|done| done.rows_affected()).map_err(failed)
+    }
+
+    /// Move everything about a repository to its new name, or nothing if there is
+    /// already something in its place.
+    async fn rename(&self, owner: &str, old: &str, new: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let row = "platform='github' AND owner=$1 AND repo";
+        let mut statements = vec![
+            // The list may already have the new name, which was not indexed yet.
+            format!(
+                "DELETE FROM repos WHERE {row}=$3 AND status='pending' \
+                 AND EXISTS (SELECT 1 FROM repos WHERE {row}=$2)"
+            ),
+            format!(
+                "UPDATE repos SET repo=$3 WHERE {row}=$2 \
+                 AND NOT EXISTS (SELECT 1 FROM repos WHERE {row}=$3)"
+            ),
+            format!("DELETE FROM repos WHERE {row}=$2 AND $3<>''"),
+            format!("UPDATE pr_review_progress SET repo=$3 WHERE {row}=$2"),
+        ];
+        for table in RENAMED {
+            statements.push(format!(
+                "UPDATE {table} SET repo=$3 WHERE owner=$1 AND repo=$2"
+            ));
+        }
+        if exists(&mut tx, "index_runs").await? {
+            statements.push(
+                "DELETE FROM index_runs WHERE owner=$1 AND repo=$3 \
+                 AND EXISTS (SELECT 1 FROM index_runs WHERE owner=$1 AND repo=$2)"
+                    .into(),
+            );
+            statements.push("UPDATE index_runs SET repo=$3 WHERE owner=$1 AND repo=$2".into());
+        }
+        if exists(&mut tx, "relationship_overrides").await? {
+            for (end, other) in [
+                ("source_repo", "target_repo"),
+                ("target_repo", "source_repo"),
+            ] {
+                // A decision under the new name wins.
+                statements.push(format!(
+                    "DELETE FROM relationship_overrides o WHERE {end}=$1||'/'||$2 AND EXISTS \
+                     (SELECT 1 FROM relationship_overrides n WHERE n.{end}=$1||'/'||$3 \
+                     AND n.{other}=o.{other})"
+                ));
+                for table in ["relationship_overrides", "custom_edges"] {
+                    statements.push(format!(
+                        "UPDATE {table} SET {end}=$1||'/'||$3 WHERE {end}=$1||'/'||$2"
+                    ));
+                }
+            }
+        }
+        for statement in statements {
+            let query = sqlx::query(sqlx::AssertSqlSafe(statement));
+            let query = query.bind(owner).bind(old).bind(new);
+            query.execute(&mut *tx).await.map_err(failed)?;
+        }
+        tx.commit().await.map_err(failed)
     }
 
     /// Take repositories off the list. As in Python, their reviews and index
@@ -290,6 +468,21 @@ async fn delete(State(app): State<App>, Path(id): Path<i32>) -> Reply {
     Ok(Json(json!({"ok":true,"removed":removed})).into_response())
 }
 
+/// The dashboard asks for this when an admin opens it.
+async fn sync(State(app): State<App>) -> Reply {
+    // A read-only trial must not change the list of repositories.
+    if !app.publish {
+        return Err(missing().await);
+    }
+    if !app.github.needs_installation() {
+        let reason = "GitHub App not configured".into();
+        return Err(Failure(StatusCode::BAD_REQUEST, "detail", reason));
+    }
+    let (synced, removed) = synchronize(&app, true).await?;
+    let body = json!({"synced":synced,"removed":removed,"installations_reachable":true});
+    Ok(Json(body).into_response())
+}
+
 async fn events(State(app): State<App>) -> impl IntoResponse {
     let stream = unfold(app.events.subscribe(), |mut events| async move {
         loop {
@@ -310,6 +503,7 @@ async fn events(State(app): State<App>) -> impl IntoResponse {
 
 pub(crate) fn admin_routes() -> Router<App> {
     Router::new()
+        .route("/api/repos/sync", post(sync))
         .route("/api/uninstalls/{id}/keep", post(keep))
         .route("/api/uninstalls/{id}/delete", post(delete))
 }

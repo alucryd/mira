@@ -128,6 +128,18 @@ class Services(BaseHTTPRequestHandler):
         sim.gets.append((self.path, self.headers.get("Authorization")))
         if self.path == "/app":
             return self.send(200, {"slug": "acme-reviewer"})
+        if self.path.startswith(("/app/installations?", "/installation/repositories?")):
+            assert "per_page=100&" in self.path
+            start = 100 * (int(self.path.rsplit("page=", 1)[1]) - 1)
+            if self.path.startswith("/app"):
+                if sim.installations is None:
+                    return self.send(500, "private-canary")
+                return self.send(200, [{"id": id} for id in sim.installations][start:][:100])
+            id = int(self.headers["Authorization"].rpartition("-")[2].replace("key", "17"))
+            rows = sim.installations[id]
+            if rows is None or start >= 100 * sim.pages_until_failure:
+                return self.send(500, "private-canary")
+            return self.send(200, {"repositories": rows[start:][:100]})
         if self.recorded(sim):
             return None
         if self.path == "/v1/models":
@@ -220,6 +232,8 @@ class Services(BaseHTTPRequestHandler):
         if self.path == "/app/installations/17/access_tokens":
             sim.jwt = self.headers["Authorization"].removeprefix("Bearer ")
             return self.send(201, {"token": "installation-key"})
+        if self.path == "/app/installations/18/access_tokens":
+            return self.send(201, {"token": "installation-key-18"})
         if self.path == "/graphql":
             args = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             sim.graphql.append(args)
@@ -289,6 +303,8 @@ class Simulation:
         self.graphql = []
         self.records = {}
         self.limits = []
+        self.installations = {}
+        self.pages_until_failure = 99
         self.files = {}
         self.unreadable = set()
         self.branch_status = self.archive_status = 200

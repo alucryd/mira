@@ -327,6 +327,11 @@ async fn listen(mut options: Options) -> Result<()> {
     }
     if publish {
         tokio::spawn(history::watch(shared.clone()));
+        if shared.store.is_some() && shared.github.needs_installation() {
+            // The queue is still empty.
+            let started = dispatch::Command::Installed(installs::Change::Started);
+            let _ = shared.tx.try_send(started);
+        }
     }
     let (stop, shutdown) = oneshot::channel();
     let dispatcher = tokio::spawn(dispatch::serve(shared, rx, shutdown));

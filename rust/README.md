@@ -5,14 +5,16 @@ Chat Completions endpoint. It reports results locally by default. The
 [`--publish` option](#publish-github-reviews-and-checks) enables GitHub reviews
 and checks. The [first deployment target](PLAN.md#first-github-deployment)
 is one private GitHub repository backed by a local model. Keep Python available
-for rollback. The dashboard, MCP and additional Git platforms come later.
+for rollback. It also serves the [dashboard](#try-the-dashboard) and
+[tools for coding agents](#connect-coding-agents-over-mcp). GitHub is the only platform
+so far, and shared data needs PostgreSQL.
 
 ## Run a read-only GitHub preview
 
 Use a test repository with its own webhook. Routing the same events to Python
 and Rust doubles model traffic. The preview sends the PR title, description
 and selected diffs to your configured model. Treat the endpoint and deployment
-file as trusted. The preview has no dashboard. It can
+file as trusted. It can
 [share Python's PostgreSQL database](#share-review-history-with-python).
 
 1. Copy [serve.example.yaml](serve.example.yaml) outside the repository. Set
@@ -100,7 +102,6 @@ without a check. The local `conclusion` describes the intended result.
   Inspect `check_error` and stderr if GitHub did not confirm a check update.
 - The preview suppresses a finding matching an open bot thread by path,
   anchor, severity and title.
-- Mira does not read other source files of the repository during a review yet.
 
 ### Summary and walkthrough
 
@@ -382,8 +383,16 @@ does not offer it.
 
 - When the App is installed or gets more repositories, open dashboards ask admins
   whether to index them and show an estimated cost. GitHub sends these events to
-  every App. Repositories added while Mira was stopped are missed, because
-  listing them from GitHub is not ported yet.
+  every App.
+- Mira also compares its list with GitHub at the start, and when an admin opens the
+  dashboard. This adds repositories it missed while it was stopped. Only the dashboard's
+  comparison takes repositories off the list, and only if GitHub's list could be read
+  completely. **Their reviews and index stay in the database.** Older activity of
+  repositories added this way needs a refresh on the reviewers page.
+- When a repository is renamed, its settings, rules, reviews and index move to the new
+  name, once a running index has finished. This needs the App's **Repository** event. If
+  Mira was stopped at that moment, redeliver the event from the App's settings on GitHub.
+  Nothing moves if both names already have data for the same pull request or file.
 - A repository's page can update its index, or summarize every file again. Until a new
   summary is stored, the old one stays.
 - Cancelling keeps the finished files. If it was the first index, the repository counts
@@ -452,7 +461,6 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - The overview does not show indexing in progress on the Python server.
 - The reviewers page and each contributor's details work for admins. Refreshing them
   from GitHub needs `--publish`.
-- Listing repositories from GitHub and following renamed ones still need Python.
 - With `--publish`, webhooks that Rust skips are listed under skipped webhooks with
   the same reasons as in Python.
 - Everything else under `/api/` answers 501. The pages do not

@@ -308,9 +308,13 @@ pub(crate) async fn receive(
         "issue_comment" | "pull_request_review_comment" => {
             comment(&endpoint.shared, &headers, &body).await
         }
-        "installation" | "installation_repositories" => {
+        "installation" | "installation_repositories" | "repository" => {
             let shared = &endpoint.shared;
-            let Some(change) = Change::read(&body) else {
+            let change = match event {
+                "repository" => Change::renamed(&body),
+                _ => Change::read(&body),
+            };
+            let Some(change) = change else {
                 return ignored(Some(skips::EVENT));
             };
             // A read-only trial must not change the list of repositories.

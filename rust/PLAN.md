@@ -8,10 +8,10 @@ deployment YAML and webhook URL. Keep the queue, cancellation and merge
 confidence behavior from this fork. Use local JSON logs for the first rollout.
 
 The preview already exercises this path against simulated services. The next
-steps are a real model smoke test, then a private repository trial and a
+steps are a private repository trial and a
 rollback rehearsal using the [packaged service](packaging/arch/README.md). The
-[server guide](README.md) covers the current binary. Dashboard and MCP compatibility, standalone CLI features and
-other Git platforms can ship independently after the GitHub server is usable.
+[server guide](README.md) covers the current binary, which also serves the dashboard and
+MCP. Other Git platforms can follow once the GitHub server is in use.
 
 ## Compatibility target
 
@@ -80,13 +80,14 @@ before transport, which can intentionally change a prompt. Test additional
 provider JSON repairs, unusual Git path quoting and secret scanning before
 enabling production traffic.
 
-### 2 · Local model transport — loopback tests passing
+### 2 · Local model transport — complete
 
 The [read-only preview](README.md#run-a-read-only-github-preview) connects
 the scheduler and first review pass to Chat Completions. The [server tests](compat/test_server.py)
 exercise delayed calls, disconnects, retries, deadlines, malformed replies,
 token counts and 500-push bursts with limits of 1, 2 and unlimited.
-The next acceptance step is a smoke review with a real local model.
+Done on 2026-12-26: dry runs of `mira review` with a real local model, on a local branch,
+a diff and a pull request of 1,400 lines. No credential reached the output.
 
 **Done when** the corpus passes through a local mock HTTP server, both
 concurrency settings hold under delays, and a real local endpoint completes
@@ -134,7 +135,7 @@ one at a time.
 - Done for PostgreSQL. [Shared review history](README.md#share-review-history-with-python)
   stores delivery outcomes, diagnostics, findings and file progress in Python's
   tables, and `review-rest` continues from either backend.
-- Add SQLite as a second implementation inside
+- Not needed here, as this fork runs on PostgreSQL. Add SQLite as a second implementation inside
   [the store](mira-server/src/store.rs), selected at runtime from `DATABASE_URL`
   so one binary replaces Python for both. Use sqlx's native SQLite driver. The
   `Any` driver has no `TIMESTAMPTZ`, and SQLite splits the tables across
@@ -212,19 +213,18 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
 
 ### 5 · Existing data, dashboard and MCP
 
-- Add dashboard settings to the configuration precedence tests.
-- Open copies of existing SQLite stores and PostgreSQL databases selected by
-  `DATABASE_URL`. Compare schemas, migrations and data round trips. Start with
-  read-only access. Test fresh installs separately from upgrades.
-- Respect `MIRA_INDEX_DIR`. Without it the dashboard uses `./data/indexes/_app.db`
+- Done for existing PostgreSQL databases: the tests share one with Python in both
+  directions. Still open: create the tables and the first admin of a new one, which
+  Python does.
+- Only for SQLite: respect `MIRA_INDEX_DIR`. Without it the dashboard uses `./data/indexes/_app.db`
   relative to the working directory while repository indexes default to
   `/data/indexes`. Preserve `_relationships.db`, platform prefixes such as
   `_gitlab/group/sub/repo.db` and existing admin credentials. Fail clearly if
   expected data cannot be opened.
-- Started. The [dashboard preview](README.md#try-the-dashboard) serves the UI and
+- Done. The [dashboard](README.md#try-the-dashboard) serves the UI and
   its accounts, checked request by request against Python in
   [test_dashboard.py](compat/test_dashboard.py). It is opt-in through
-  `MIRA_UI_DIST`, and other API routes answer 501.
+  `MIRA_UI_DIST`, and API routes that no page needs answer 501.
 - Done. The read-only pages show repositories, reviews, activity and statistics,
   compared with Python on the same rows. The number of groups in `/api/stats` stays
   empty, because no page shows it.
@@ -245,10 +245,7 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   admin and a member. Intentional differences: it answers one request at a time, and
   also signs out when it is terminated.
 - Done. `/api/events` announces new and uninstalled repositories (milestone 6).
-- Serve the current UI with `MIRA_UI_DIST` and its deployment fallbacks.
-  Compare HTTP methods, bodies, errors, cookies, roles and `/api/events`
-  streaming. Keep API errors out of the SPA fallback. Verify admin-only
-  diagnostics, session expiry, password checks and revocable API keys.
+- The [Arch package](packaging/arch/README.md) does not install the built pages yet.
 
 **Done when** the unmodified dashboard passes login, settings, review history
 and live progress tests on both backends. Test dashboard and MCP operations
@@ -281,8 +278,10 @@ Port indexing in these steps:
    `compat/test_indexing.py` covers them. Intentional differences: a full index
    replaces summaries one by one instead of deleting them first, cancelling also works
    on a first index, files are counted before the prompt opens, and the estimate leaves
-   out skipped repositories. Not ported: `/api/repos/sync`, which finds repositories
-   added while Mira was stopped, and renamed repositories.
+   out skipped repositories. The comparison with GitHub's list and renamed repositories
+   followed on 2026-12-26. Intentional differences: an installation or page that cannot be
+   read takes nothing off the list, a rename is one transaction, keeps the index's status
+   if the new name was already listed, and waits for a running index.
 6. **Done.** Store the full package inventory (`mira-core/src/inventory.rs`) and the
    conventions. `compat/test_index.py` compares the parsers with Python, and
    `compat/test_push.py` covers storage and unreadable files. Intentional differences:

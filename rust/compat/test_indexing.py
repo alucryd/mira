@@ -4,12 +4,14 @@ import json
 import time
 from contextlib import contextmanager
 
+import psycopg
 import pytest
 from test_dashboard import pages, rust_client, sign_in  # noqa: F401
 from test_push import answer, code, finish, pending, push, repo  # noqa: F401
 from test_server import serve  # noqa: F401
 
 from mira.dashboard.models_config import estimate_indexing_cost
+from mira.index.pg_store import PgIndexStore
 
 INDEX = "/api/repos/demo/repo/index"
 
@@ -340,3 +342,154 @@ def test_removed_repositories_match_python(connect):
         assert client.post("/api/uninstalls/0/delete").json()["removed"] == 0
     # The index itself stays, as in Python.
     assert index.all_paths()
+
+
+def test_list_follows_the_installations(connect):
+    launch, app, _ = connect
+
+    def names():
+        return {r.repo for r in app.list_repos()}
+
+    def sync(client):
+        return client.post("/api/repos/sync").json()
+
+    app.register_repo("demo", "gone", 17)
+    app.register_repo("demo", "elsewhere", 18)
+    app.register_repo("demo", "unknown", 19)
+    app.register_repo("demo", "gitlab", 17, platform="gitlab")
+    before = names()
+    many = [f"many{n}" for n in range(150)]
+    installed = {17: listed("repo", "open", *many), 18: None}
+    with launch(app=True, installations=installed, files={"a.py": ""}) as sim:
+        sim.expected_error = "installation 18 not listed"
+        # Those added while the server was stopped, but none goes at the start.
+        until(lambda: len(names()) == len(before) + 151)
+        assert before < names()
+        rows = {r.repo: r for r in app.list_repos()}
+        assert (rows["open"].private, rows["many149"].private) == (False, True)
+        assert (rows["repo"].status, rows["open"].status) == ("ready", "pending")
+        until(lambda: all(r.file_count_estimate == 1 for r in app.list_repos() if r.repo in many))
+        with admin(sim) as client:
+            # Only what was read completely can take something off the list.
+            sim.pages_until_failure = 1
+            assert sync(client) == {"synced": 0, "removed": 0, "installations_reachable": True}
+            sim.pages_until_failure = 99
+            assert sync(client) == {"synced": 152, "removed": 1, "installations_reachable": True}
+            assert before - names() == {"gone"}
+            sim.installations = None
+            assert client.post("/api/repos/sync").status_code == 500
+            sim.installations = {17: [], 18: []}
+            assert sync(client)["removed"] == 0
+            # An admin still decides about 19.
+            app._exec("INSERT INTO pending_uninstalls (installation_id, owner) VALUES (19, 'x')")
+            sim.installations = {17: listed("repo"), 18: []}
+            assert sync(client)["removed"] == 152
+            assert names() == {"repo", "unknown", "gitlab"}
+            app._exec("DELETE FROM pending_uninstalls")
+            assert sync(client)["removed"] == 1
+            app.create_user("ann", "synthetic")
+            with rust_client(sim)() as member:
+                sign_in(member, "ann")
+                assert member.post("/api/repos/sync").status_code == 403
+    for options, code_ in (({"publish": False, "app": True}, 501), ({}, 400)):
+        with launch(**options) as sim, admin(sim) as client:
+            assert client.post("/api/repos/sync").status_code == code_
+            assert not any("installation" in path for path, _ in sim.gets)
+
+
+def test_renamed_repository_keeps_everything(connect, repo):  # noqa: F811
+    launch, app, _ = connect
+    url = repo[0]
+
+    def fill(name):
+        """One row in every table about a repository."""
+        for table, columns in tables.items():
+            values = {c: 1 if "int" in t or "double" in t else "x" for c, t in columns}
+            for column, kind in columns:
+                if kind == "boolean":
+                    values[column] = True
+                elif "time" in kind or kind == "date":
+                    values[column] = "2026-01-01"
+            values |= {"owner": "demo", "repo": name}
+            if "platform" in values:
+                values["platform"] = "github"
+            conn.execute(
+                f"INSERT INTO {table} ({', '.join(values)}) "
+                f"VALUES ({', '.join(['%s'] * len(values))}) ON CONFLICT DO NOTHING",
+                list(values.values()),
+            )
+
+    def counts(name):
+        where = "WHERE owner='demo' AND repo=%s"
+        return {
+            t: conn.execute(f"SELECT count(*) FROM {t} {where}", (name,)).fetchone()[0]
+            for t in tables
+        }
+
+    def links():
+        found = [
+            conn.execute(f"SELECT source_repo, target_repo, {column} FROM {table}").fetchall()
+            for table, column in (("relationship_overrides", "status"), ("custom_edges", "reason"))
+        ]
+        return [sorted(rows) for rows in found]
+
+    def rename(old, new, action="renamed", **changes):
+        repository = {"owner": {"login": "demo"}, "name": new}
+        body = {"action": action, "repository": repository, "installation": {"id": 17}}
+        body["changes"] = {"repository": {"name": {"from": old}}} | changes
+        return sim.deliver("repository", json.dumps(body).encode())[1]["status"]
+
+    with launch(app=True) as sim, admin(sim) as client, psycopg.connect(url) as conn:
+        conn.autocommit = True
+        conn.execute("SET session_replication_role = replica")  # Without foreign keys.
+        PgIndexStore("demo", "repo", url).claim_index_run()  # Creates its table.
+        edge = {"source_repo": "demo/repo", "target_repo": "demo/lib", "reason": "why"}
+        made = client.post("/api/relationships/custom", json=edge)
+        assert made.status_code == 200, made.text
+        conn.execute(
+            "INSERT INTO relationship_overrides VALUES ('demo/lib', 'demo/repo', 'denied', 1), "
+            "('demo/lib', 'demo/new', 'confirmed', 1), ('demo/repo', 'demo/app', 'denied', 1)"
+        )
+        tables = {}
+        for table, column, kind in conn.execute(
+            "SELECT c.table_name, c.column_name, c.data_type FROM information_schema.columns c "
+            "WHERE c.table_schema='public' AND c.is_nullable='NO' AND c.column_default IS NULL "
+            "AND EXISTS (SELECT 1 FROM information_schema.columns o WHERE "
+            "o.table_name=c.table_name AND o.column_name='owner') AND EXISTS (SELECT 1 FROM "
+            "information_schema.columns r WHERE r.table_name=c.table_name AND r.column_name='repo')"
+        ):
+            tables.setdefault(table, []).append((column, kind))
+        assert len(tables) == 21
+        try:
+            fill("repo")
+            before = counts("repo")
+            assert all(before.values())
+            assert rename("repo", "repo") == rename("repo", "../x") == "ignored"
+            assert rename("repo", "new", action="edited") == "ignored"
+            app.register_repo("demo", "new", 17)  # The list was compared in the meantime.
+            assert rename("repo", "new") == "processing"
+            until(lambda: counts("new") == before)
+            assert not any(counts("repo").values())
+            assert row(app, "new")[0] == "ready"
+            assert links() == [
+                [("demo/lib", "demo/new", "confirmed"), ("demo/new", "demo/app", "denied")],
+                [("demo/new", "demo/lib", "why")],
+            ]
+            # Nothing is overwritten, and nothing moves only in part.
+            fill("other")
+            other = counts("other")
+            sim.expected_error = "list of repositories not updated"
+            assert rename("new", "other") == "processing"
+            push_next = listed("later")
+            installation(
+                sim, "added", event="installation_repositories", repositories_added=push_next
+            )
+            until(lambda: "later" in {r.repo for r in app.list_repos()})
+            time.sleep(0.2)
+            assert (counts("new"), counts("other")) == (before, other)
+        finally:
+            for table in tables:
+                conn.execute(f"DELETE FROM {table} WHERE owner='demo'")
+            conn.execute("DROP TABLE IF EXISTS relationship_overrides, custom_edges")
+    with launch(publish=False) as sim:
+        assert rename("a", "b") == "ignored"

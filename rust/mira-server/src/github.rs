@@ -1,11 +1,11 @@
 //! GitHub API access. Construct every request from a trusted API base and
 //! validated repository coordinates, never from URLs supplied by a webhook.
-use crate::{Result, base_url, command::Actor, limited_body};
+use crate::{Result, base_url, command::Actor, fetch, limited_body};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use mira_core::scheduler::PullRequest;
 use reqwest::{Client, Url};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 
@@ -174,6 +174,50 @@ impl Github {
                 None
             }
         }
+    }
+
+    /// Where the App is installed. A failed page fails the whole list, so that nothing
+    /// looks uninstalled by mistake.
+    pub async fn installations(&self) -> Result<Vec<i32>> {
+        let Credentials::App { id, key } = &self.credentials else {
+            return Err("GitHub App not configured");
+        };
+        let found = self
+            .list("app/installations", &app_jwt(*id, key)?, |page| page)
+            .await?;
+        let ids = found.iter().map(|one| one["id"].as_i64()?.try_into().ok());
+        ids.collect::<Option<_>>().ok_or("invalid installation")
+    }
+
+    /// The repositories of an installation.
+    pub async fn installed(&self, installation: i32) -> Result<Vec<Value>> {
+        let token = self.token(u64::try_from(installation).ok()).await?;
+        self.list(
+            "installation/repositories",
+            &token,
+            |page| &page["repositories"],
+        )
+        .await
+    }
+
+    async fn list(
+        &self,
+        path: &str,
+        token: &str,
+        rows: impl Fn(&Value) -> &Value,
+    ) -> Result<Vec<Value>> {
+        let mut found = vec![];
+        for page in 1.. {
+            let url = format!("{}/{path}?per_page=100&page={page}", self.base);
+            let request = self.client.get(url).bearer_auth(token).send();
+            let body = fetch::json(request.await.map_err(|_| "GitHub request failed")?).await?;
+            let more = rows(&body).as_array().ok_or("invalid GitHub list")?;
+            found.extend_from_slice(more);
+            if more.len() < 100 {
+                break;
+            }
+        }
+        Ok(found)
     }
 
     /// Any lookup failure except an unknown collaborator is an error.

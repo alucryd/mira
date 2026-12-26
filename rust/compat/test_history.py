@@ -156,9 +156,11 @@ def test_history_matches_python(serve, github, pages):  # noqa: F811
         ]
         assert {key for path, key in sim.gets if REPO in path} == {"Bearer installation-key"}
         # Reading everything again changes nothing.
-        before = len(sim.gets)
+        # The start also asks where the App is installed.
+        asked = lambda: sum(REPO in path for path, _ in sim.gets)  # noqa: E731
+        before = asked()
         refresh(sim)
-        wait(lambda: len(sim.gets) == 2 * before)
+        wait(lambda: asked() == 2 * before)
         time.sleep(0.3)
         assert statistics(app) == ours
         reset(app)
