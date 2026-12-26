@@ -328,8 +328,9 @@ repositories without an index, and tools to read and search the repository
     leaving out commits and `/api/contributors/backfill/status`. The `backfill-contributors`
     command belongs to CLI compatibility.
 
-Then port the learning loop. Match learning feedback by comment text. Verify
-incremental indexing against full rebuilds on small fixture repositories. Preserve outgoing webhook payloads, retries and
+The learning loop was finished with [the server's learning](README.md#learn-from-feedback).
+Next, port outgoing webhooks. Verify incremental indexing against full rebuilds on
+small fixture repositories. Preserve outgoing webhook payloads, retries and
 destination restrictions for completion, failure, high severity and indexing.
 
 **Done when** fixture repositories answer the same queries and supply equivalent
