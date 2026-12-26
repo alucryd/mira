@@ -255,9 +255,8 @@ or the upgrade must include a tested restore procedure.
 
 ### 6 · Repository intelligence, integrations and CLI compatibility
 
-Round out CLI compatibility with `--stdin` and a real model. Keep the
-safeguards on `--trust-execution-settings`. Test Responses, Bedrock Converse and Codex CLI
-against recorded requests, including missing credentials and process cleanup.
+Keep the safeguards on `--trust-execution-settings`. Test Responses, Bedrock Converse and
+Codex CLI against recorded requests, including missing credentials and process cleanup.
 
 Port indexing in these steps:
 
@@ -349,7 +348,10 @@ repositories without an index, and tools to read and search the repository
     committed changes of a local branch, with the conventions of the same commit.
     `compat/test_cli.py` compares the prompts and output with Python. Not ported: reading
     other files (`review.agentic_tools`) and `review.python_call_verification`.
-    Next: `--stdin` with a real model.
+
+16. **Done.** [`mira review --stdin`](README.md#review-any-diff) with a real model.
+    `compat/test_cli.py` compares it with Python. Intentional difference: an unreadable
+    database is an error, where Python goes on without its settings.
 
 The learning loop was finished with [the server's learning](README.md#learn-from-feedback).
 

@@ -6,6 +6,7 @@ use crate::{
     model::{Model, Report, Usage},
     prepare, runtime,
     settings::{self, Settings},
+    store::Store,
     walkthrough,
 };
 use mira_core::{
@@ -25,6 +26,8 @@ pub enum Source {
     PullRequest { address: String, token: String },
     /// The commits of the current branch since it left this one.
     Base(String),
+    /// A diff from anywhere.
+    Diff(String),
 }
 
 pub struct Review {
@@ -173,11 +176,23 @@ pub(crate) fn detail(
     ));
 }
 
-/// Only the model is asked. GitHub, the database and OSV.dev are not, as in Python.
-async fn review_branch(document: Value, model: &str, branch: Branch) -> Result<Value> {
+/// Without a pull request, GitHub and OSV.dev are not asked, as in Python. The
+/// database is only used for the dashboard's settings.
+async fn review_diff(
+    document: Value,
+    local: Local,
+    branch: Branch,
+    database_url: Option<String>,
+) -> Result<Value> {
     let deployment = Deployment::deserialize(&document).map_err(|_| "invalid configuration")?;
-    let model = Model::new(deployment.llm, client()?)?.with(model, "", "");
-    let settings = Settings::new(&document, model, true)?;
+    let model = Model::new(deployment.llm, client()?)?.with(&local.model, "", "");
+    let settings = match database_url.as_deref().map(str::trim) {
+        None | Some("") => Settings::new(&document, model, true)?,
+        Some(url) => {
+            let dashboard = Store::open(url).await?.dashboard("").await?;
+            Settings::layered(document, &dashboard, model, true, Some(&local))?
+        }
+    };
     let mut config = settings.config.clone();
     config.conventions = branch.conventions;
     config.bot_name = BOT.into();
@@ -199,21 +214,29 @@ async fn review_branch(document: Value, model: &str, branch: Branch) -> Result<V
 
 /// The result of the review, for people or programs. Posts that of a pull request
 /// if `publish` is set.
-pub fn review(options: Review) -> std::result::Result<Value, String> {
+pub fn review(mut options: Review) -> std::result::Result<Value, String> {
+    let local = Local {
+        model: options.model.take().unwrap_or_default().trim().into(),
+    };
     let (address, token) = match &options.source {
         Source::PullRequest { address, token } => (address, token),
         Source::Base(base) => {
             let branch = git::branch(base)?;
             let document = document(&options)?;
-            let model = options.model.as_deref().unwrap_or_default().trim();
-            return Ok(runtime()?.block_on(review_branch(document, model, branch))?);
+            return Ok(runtime()?.block_on(review_diff(document, local, branch, None))?);
+        }
+        Source::Diff(diff) => {
+            let branch = Branch {
+                diff: diff.clone(),
+                conventions: String::new(),
+            };
+            let document = document(&options)?;
+            let work = review_diff(document, local, branch, options.database_url);
+            return Ok(runtime()?.block_on(work)?);
         }
     };
     let pr = parse(address, &options.github_api_url)?;
     let document = document(&options)?;
-    let local = Local {
-        model: options.model.unwrap_or_default().trim().into(),
-    };
     let server = Options {
         token: Some(token.clone()),
         bot_name: BOT.into(),

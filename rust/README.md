@@ -645,8 +645,7 @@ refused, because it could send your API key and code elsewhere. For your own fil
 
 Other differences from Python: `--model` also wins over `review_model` and the dashboard,
 a pull request that is not open can only be reviewed with `--dry-run`, a dry run is not
-added to the history, and `--verbose` does not exist. `--stdin` with a real model is not
-ported yet.
+added to the history, and `--verbose` does not exist.
 
 ### Review a branch before pushing it
 
@@ -662,6 +661,18 @@ As in Python, the server's database, rules and index are not used, even if `DATA
 is set, and packages are not looked up on OSV.dev. Python also lets the model read other
 files of the repository and checks calls between Python files. Rust does neither yet, so it
 can miss callers that the branch breaks.
+
+### Review any diff
+
+```sh
+git diff | rust/target/release/mira review --stdin
+```
+
+This sends the diff to the model and posts nothing. Mira does not know which repository the
+diff belongs to, so there are no team conventions, repository rules or index. With
+`DATABASE_URL`, the dashboard's settings and models apply, as in Python. If the database
+cannot be read, the command fails instead of using other settings. Add `--recording` to
+[replay a review](#replay-a-single-review) without a model.
 
 ## Replay a single review
 

@@ -1,6 +1,7 @@
-"""Review a pull request or branch from the command line, with Python's `mira` as the reference."""
+"""Review a pull request, branch or diff from the command line, with Python's `mira` as the reference."""
 
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from test_server import REPLY, Services, Simulation, add_thread, verdicts
+from test_server import DIFF, REPLY, Services, Simulation, add_thread, verdicts
 
 URL = "https://github.com/demo/repo/pull/1"
 QUIET = {
@@ -70,7 +71,9 @@ def review(mira, github, tmp_path):
     """Starts a dry run, unless the arguments include `--post`."""
 
     @contextmanager
-    def launch(*args, config=None, trust=True, env=(), pr=URL, base=None, cwd=".", command=None):
+    def launch(
+        *args, config=None, trust=True, env=(), pr=URL, base=None, diff=None, cwd=".", command=None
+    ):
         document = {
             "llm": {
                 "model": "fallback",
@@ -91,6 +94,9 @@ def review(mira, github, tmp_path):
             **dict(env),
         }
         source = ["--pr", pr] if base is None else [f"--base={base}"]
+        if diff is not None:
+            source = ["--stdin"]
+            (tmp_path / "input.diff").write_bytes(diff)
         args = [*(command or [mira]), "review", *source, "--config", str(path), *args]
         if not command:
             args += ["--osv-api-url", github.api]
@@ -100,14 +106,18 @@ def review(mira, github, tmp_path):
             args.append("--dry-run")
         if trust:
             args.append("--trust-execution-settings")
-        with subprocess.Popen(
-            args,
-            env=env,
-            cwd=tmp_path / cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        ) as process:
+        with (
+            open(os.devnull if diff is None else tmp_path / "input.diff") as stdin,
+            subprocess.Popen(
+                args,
+                env=env,
+                cwd=tmp_path / cwd,
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as process,
+        ):
             try:
                 yield Run(process)
             finally:
@@ -316,33 +326,37 @@ def checkout(tmp_path):
     return tmp_path
 
 
-@pytest.mark.parametrize("reply", [REPLY, BLOCKER, '{"comments": []}'])
-def test_branch_like_python(review, github, checkout, reply):
+def compare(review, github, reply, env=(), **source):
+    """The review prompt, after checking it and the result against Python's."""
     python = [str(Path(sys.executable).with_name("mira"))]
-    code = int(reply == BLOCKER)
     results, prompts = [], []
-    # Neither a token nor the database is needed.
-    env = {"MIRA_GIT_TOKEN": "", "DATABASE_URL": "postgresql://127.0.0.1:1/none"}
     for command in (None, python):
         own = env if command is None else {}
-        args = {"base": "main", "cwd": "src", "env": own, "command": command}
-        with review("--output", "json", **args) as run:
+        with review("--output", "json", env=own, command=command, **source) as run:
             prompts.append(answer(github, reply)[False])
-            out, err = run.finish(code)
+            out, err = run.finish(int(reply == BLOCKER))
         results.append(json.loads(out[out.index("{\n") :]))
     rust, reference = results
     assert rust["token_usage"].pop("attempts") == 2
-    assert rust == reference and rust["reviewed_files"] == 2
+    assert rust == reference
     # Rust asks for JSON where Python offers a tool.
     (system, guide, diff), (expected, expected_guide, expected_diff) = prompts
     assert guide == expected_guide
     assert system.partition("\nReturn a JSON")[0] == expected.partition("\nUse the `submit")[0]
     assert diff.partition("\n\nRespond with a JSON")[0] == expected_diff
-    text = system + guide + diff
+    assert github.gets == github.writes == github.lookups == []
+    return rust, system + guide + diff
+
+
+@pytest.mark.parametrize("reply", [REPLY, BLOCKER, '{"comments": []}'])
+def test_branch_like_python(review, github, checkout, reply):
+    # Neither a token nor the database is needed.
+    env = {"MIRA_GIT_TOKEN": "", "DATABASE_URL": "postgresql://127.0.0.1:1/none"}
+    result, text = compare(review, github, reply, env, base="main", cwd="src")
+    assert result["reviewed_files"] == 2
     assert "price + quantity" in text and "src/caf\u00e9.rs" in text
     assert text.count("Prices are in cents.") == 1
     assert "UNCOMMITTED" not in text and "BASE_ONLY" not in text
-    assert github.gets == github.writes == github.lookups == []
 
 
 def test_branch_without_changes(review, github, checkout):
@@ -368,3 +382,46 @@ def test_base_excludes_other_sources(mira, other):
     command = [mira, "review", "--base", "main", *other]
     result = subprocess.run(command, capture_output=True, text=True, timeout=10)
     assert result.returncode == 2 and "cannot be used with" in result.stderr
+
+
+@pytest.mark.parametrize("reply", [REPLY, BLOCKER, '{"comments": []}'])
+def test_diff_like_python(review, github, checkout, reply):
+    env = {"MIRA_GIT_TOKEN": ""}
+    result, text = compare(review, github, reply, env, diff=DIFF.encode())
+    assert result["reviewed_files"] == 1
+    # The diff can come from another repository than the current one.
+    assert "cents" not in text and "UNCOMMITTED" not in text
+
+
+def test_diff_mistakes(review, github):
+    with review(diff=b"\xff") as run:
+        assert "could not read UTF-8 diff" in run.finish(1)[1]
+    with review(diff=DIFF.encode(), trust=False) as run:
+        assert "--trust-execution-settings" in run.finish(1)[1]
+    with review(diff=DIFF.encode(), env={"TEST_MODEL_KEY": ""}) as run:
+        assert "missing model API key" in run.finish(1)[1]
+    with review(diff=b"") as run:
+        assert "No files to review." in run.finish()[0]
+    assert github.calls.empty()
+
+
+def test_diff_uses_the_settings_of_the_server(review, github, database):
+    url, app, _ = database
+    app.set_setting("review_model", "from-dashboard")
+    app.set_global_review_overrides({"filter": {"confidence_threshold": 0.99}})
+    source = {"diff": DIFF.encode(), "env": {"DATABASE_URL": url}}
+    try:
+        with review("--no-walkthrough", **source) as run:
+            call = github.call()
+            assert call.body["model"] == "from-dashboard"
+            call.reply()
+            assert "No issues found." in run.finish()[0]
+        options = ["--no-walkthrough", "--confidence", "0.5", "--model", "chosen"]
+        with review(*options, **source) as run:
+            call = github.call()
+            assert call.body["model"] == "chosen"
+            call.reply()
+            assert "[WARNING]" in run.finish()[0]
+    finally:
+        app.set_setting("review_model", "")
+        app.set_global_review_overrides({})

@@ -204,12 +204,10 @@ def test_first_pass(mira, monkeypatch, tmp_path, name, diff, replies, settings):
     assert json.loads(result.stdout) == json.loads(expected.stdout)
 
 
-def test_refuse_missing_recordings(mira, tmp_path):
+def test_refuse_missing_replies(mira, tmp_path):
     recording = tmp_path / "empty.json"
     recording.write_text('{"replies":[]}')
-    for extra in ([], ["--recording", recording]):
-        result = subprocess.run(
-            [mira, *ARGS, *extra], input=EXAMPLE, capture_output=True, text=True
-        )
-        assert result.returncode and not result.stdout
-        assert "price" not in result.stderr
+    command = [mira, *ARGS, "--recording", recording]
+    result = subprocess.run(command, input=EXAMPLE, capture_output=True, text=True)
+    assert result.returncode and not result.stdout
+    assert "price" not in result.stderr

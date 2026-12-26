@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use mira_core::review::{Config, Plan};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{self, Read};
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -66,8 +66,7 @@ enum Command {
             value_parser = ["off", "read-only", "read-write"])]
         mcp: String,
     },
-    /// Review a GitHub pull request and post the result, review the current branch, or
-    /// replay a recorded review of a diff.
+    /// Review a GitHub pull request and post the result, or review the current branch or a diff.
     Review {
         /// Address of the pull request, or owner/repo#1.
         #[arg(long, required_unless_present_any = ["base", "stdin"], conflicts_with_all = ["base", "stdin"])]
@@ -76,7 +75,7 @@ enum Command {
         /// changes are not included and nothing is posted.
         #[arg(long, conflicts_with = "stdin")]
         base: Option<String>,
-        /// Read a diff and use --recording instead of a model. No network access.
+        /// Review a diff from standard input. Nothing is posted.
         #[arg(long)]
         stdin: bool,
         /// Print the result without posting anything.
@@ -84,10 +83,10 @@ enum Command {
         dry_run: bool,
         #[arg(long, value_enum, default_value = "text")]
         output: output::Format,
-        /// Synthetic JSON recording. Required if the diff has reviewable files.
+        /// Synthetic JSON recording that replaces the model for --stdin. No network access.
         #[arg(long, conflicts_with_all = ["pr", "base"])]
         recording: Option<PathBuf>,
-        /// Settings to use instead of the closest .mira.yaml. With --stdin, only the
+        /// Settings to use instead of the closest .mira.yaml. With --recording, only the
         /// first-pass review and filter settings are read.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -117,8 +116,8 @@ enum Command {
         github_api_url: String,
         #[arg(long, default_value = "https://api.osv.dev")]
         osv_api_url: String,
-        /// Database of the server, for its settings, rules and index. Not written with --dry-run
-        /// and not used with --base.
+        /// Database of the server, for its settings, rules and index. Not written with --dry-run.
+        /// Only its settings are used with --stdin, and nothing with --base.
         #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
         database_url: Option<String>,
     },
@@ -132,6 +131,10 @@ struct Recording {
     token_usage: std::collections::BTreeMap<String, u64>,
     // Optional parity assertion. Never dump a mismatched request to stderr.
     expected_requests: Option<Vec<Value>>,
+}
+
+fn diff() -> Result<String, &'static str> {
+    io::read_to_string(io::stdin()).map_err(|_| "could not read UTF-8 diff")
 }
 
 fn run(command: Command) -> Result<ExitCode, String> {
@@ -179,7 +182,7 @@ fn run(command: Command) -> Result<ExitCode, String> {
         Command::Review {
             pr,
             base,
-            stdin: false,
+            recording: None,
             dry_run,
             output,
             config,
@@ -195,10 +198,11 @@ fn run(command: Command) -> Result<ExitCode, String> {
             database_url,
             ..
         } => {
-            let source = match base {
-                Some(base) => mira_server::Source::Base(base),
-                None => mira_server::Source::PullRequest {
-                    address: pr.unwrap_or_default(),
+            let source = match (pr, base) {
+                (None, None) => mira_server::Source::Diff(diff()?),
+                (_, Some(base)) => mira_server::Source::Base(base),
+                (Some(address), _) => mira_server::Source::PullRequest {
+                    address,
                     token: [token, github_token]
                         .into_iter()
                         .flatten()
@@ -236,7 +240,7 @@ fn run(command: Command) -> Result<ExitCode, String> {
             });
         }
         Command::Review {
-            recording,
+            recording: Some(recording),
             config,
             max_comments,
             confidence,
@@ -258,19 +262,9 @@ fn run(command: Command) -> Result<ExitCode, String> {
     if let Some(floor) = confidence {
         settings.filter.confidence_threshold = floor
     }
-    let mut text = String::new();
-    io::stdin()
-        .read_to_string(&mut text)
-        .map_err(|_| "could not read UTF-8 diff")?;
-    let plan = Plan::prepare(&text, settings, |s| s.chars().count() / 4)?;
-    let recording = if let Some(path) = recording {
-        let bytes = std::fs::read(path).map_err(|_| "could not read recording")?;
-        serde_json::from_slice::<Recording>(&bytes).map_err(|_| "invalid recording")?
-    } else if plan.requests().len() == 0 {
-        Recording::default()
-    } else {
-        return Err("this offline preview requires --recording for reviewable diffs".into());
-    };
+    let plan = Plan::prepare(&diff()?, settings, |s| s.chars().count() / 4)?;
+    let bytes = std::fs::read(recording).map_err(|_| "could not read recording")?;
+    let recording: Recording = serde_json::from_slice(&bytes).map_err(|_| "invalid recording")?;
     if let Some(expected) = &recording.expected_requests
         && expected.len() != plan.requests().len()
     {
