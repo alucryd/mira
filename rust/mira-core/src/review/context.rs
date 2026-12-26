@@ -1,5 +1,6 @@
 //! What a review learns from the code index about files the diff only names.
 use super::{language, symbols::symbols};
+use crate::links::Edge;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Files to read for one review.
@@ -32,6 +33,8 @@ pub struct Nearby {
     pub folders: Vec<(String, String, i32)>,
     /// By depth and path.
     pub dependents: Vec<Dependent>,
+    /// Links from other repositories to this one.
+    pub repos: Vec<Edge>,
 }
 
 /// Cut after the last line that fits.
@@ -47,7 +50,10 @@ pub(super) fn cut(text: &str, chars: usize) -> &str {
 
 impl Nearby {
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.folders.is_empty() && self.dependents.is_empty()
+        self.files.is_empty()
+            && self.folders.is_empty()
+            && self.dependents.is_empty()
+            && self.repos.iter().all(|edge| edge.refs.is_empty())
     }
 
     /// Files worth reading, the most important first.
@@ -136,7 +142,29 @@ impl Nearby {
                 "### Blast Radius (code that depends on changed files)\n{dependents}"
             ));
         }
-        shorten(&parts.join("\n"), budget)
+        let repos = self.repos();
+        let repos = cut(&repos, share(1));
+        shorten(&parts.join("\n"), budget - repos.chars().count()) + repos
+    }
+
+    /// Other repositories that may break, or empty.
+    fn repos(&self) -> String {
+        let used = self.repos.iter().filter(|edge| !edge.refs.is_empty());
+        let lines = used.map(|edge| {
+            let refs = edge.refs.iter().take(5);
+            let refs: Vec<_> = refs.map(|r| format!("`{}` ({})", r.path, r.kind)).collect();
+            let (repo, count) = (&edge.source, edge.refs.len());
+            format!("- **{repo}** — {count} reference(s): {}", refs.join(", "))
+        });
+        let lines: Vec<_> = lines.collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n\n### Cross-Repo Impact\nOther repositories depend on code in this repo. \
+             Breaking changes here may affect:\n{}\n",
+            lines.join("\n")
+        )
     }
 
     /// Whole functions and types that fit, and the files they are from. A

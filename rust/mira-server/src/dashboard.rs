@@ -1,6 +1,6 @@
 //! The dashboard's pages and its accounts, on the same rows as Python.
 use crate::{
-    Result, Shared, admin, indexing, insights, installs, pages, rules,
+    Result, Shared, admin, indexing, insights, installs, links, pages, rules,
     store::{Store, User},
 };
 use axum::{
@@ -480,6 +480,7 @@ pub(crate) fn api(app: App) -> Router {
         .merge(pages::routes())
         .merge(indexing::routes())
         .merge(installs::routes())
+        .merge(links::routes())
         .route_layer(from_fn_with_state(app.clone(), signed_in))
         .route("/api/auth/login", post(login))
         .with_state(app)

@@ -145,7 +145,7 @@ class Services(BaseHTTPRequestHandler):
             {
                 "state": "open",
                 "head": {"sha": sim.sha},
-                "base": {"ref": "main"},
+                "base": {"ref": "main", "repo": {"private": sim.private}},
                 "title": "Test PR",
                 "html_url": f"https://github.com{self.path.removeprefix('/repos')}",
                 "user": {"login": "author", "avatar_url": "https://example.com/a.png"},
@@ -245,6 +245,7 @@ class Simulation:
         self.sha = "a" * 40
         self.diff = DIFF
         self.labels = []
+        self.private = None
         self.label_status = 200
         self.permissions = {"dev": (200, "write"), "reader": (200, "read"), "broken": (500, "")}
         self.gets = []

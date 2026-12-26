@@ -441,8 +441,7 @@ def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F81
     def normal(body, path):
         if path.startswith("/api/stats"):
             if isinstance(body, dict):
-                # Rust does not know relationships, and says so.
-                body.pop("total_edges"), body.pop("total_groups")
+                body.pop("total_groups")  # No page shows it.
             else:
                 for point in body:  # Shared with the totals, and ignored by the page.
                     point.pop("duration_ms", None), point.pop("files_reviewed", None)
@@ -461,9 +460,8 @@ def test_read_only_pages_answer_like_python(serve, history, pages):  # noqa: F81
             assert normal(ours.json(), path) == normal(theirs.json(), path), path
         assert len(rust.get(f"{repo}/reviews").json()) == len(OUTCOMES)
         assert rust.get(f"{repo}/reviews").json()[0]["outcome"]["delivered"] == 2
-        assert rust.get("/api/stats").json()["total_edges"] is None
         # Views that are not ported must not look like empty repositories.
-        for view in ("files", "blast-radius", "learned-rules"):
+        for view in ("files", "blast-radius.svg", "blast-radius?changed_paths=a", "learned-rules"):
             assert rust.get(f"{repo}/{view}").status_code == 501
         assert rust.post("/api/repos/sync").status_code == 501
 

@@ -12,6 +12,7 @@ mod indexing;
 mod insights;
 mod installs;
 mod learn;
+mod links;
 mod mcp;
 mod model;
 mod pages;

@@ -61,6 +61,20 @@ pub(crate) struct Label {
 pub(crate) struct Branch {
     #[serde(rename = "ref")]
     pub name: String,
+    #[serde(default)]
+    repo: Option<Visibility>,
+}
+
+#[derive(Deserialize)]
+struct Visibility {
+    private: Option<bool>,
+}
+
+impl State {
+    /// Whether the repository is private, if known.
+    pub fn private(&self) -> Option<bool> {
+        self.base.repo.as_ref()?.private
+    }
 }
 
 impl Github {

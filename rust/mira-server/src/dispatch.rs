@@ -6,7 +6,7 @@ use crate::{
     github::{State, Target},
     indexing::Job as Indexing,
     installs::{self, Change},
-    learn,
+    learn, links,
     model::Usage,
     push::{self, Push, Update},
     resolve,
@@ -461,7 +461,8 @@ async fn analyze(
     cfg.only_paths = only;
     cfg.bot_name = shared.bot.clone();
     let mut plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
-    context::add(shared, target, &mut plan).await;
+    let dependents = links::dependents(shared, pr, state.private()).await;
+    context::add(shared, target, &mut plan, &dependents).await;
     vulnerabilities::check(shared, target, &mut plan).await;
     if plan.asks_about_dependencies()
         && let Some(store) = &shared.store
@@ -579,7 +580,8 @@ async fn analyze(
             &report,
             &review,
             settings.minimum,
-            settings.config.review.walkthrough_sequence_diagram,
+            &settings.config.review,
+            &dependents,
             &shared.bot,
         )
     {

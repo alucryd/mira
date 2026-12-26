@@ -125,6 +125,11 @@ merge score with its reason, and any files that failed or were skipped.
 - **Key files to review** lists the model's most critical findings, if they were
   kept, and threads still open from earlier reviews. Unlike Python, Rust does not
   repeat them in the review's own summary.
+- **Blast Radius** lists indexed repositories that depend on this one, unless
+  `review.blast_radius` is `false`. A review only names private repositories if its own
+  repository is private. Mira learns that a repository became private from its next
+  review or when the App is installed on it. **Until then, reviews of public repositories
+  can still name it.**
 - `review.pr_summary` adds release notes to the pull request's description, with
   one more model request. It is `disable` by default. `append` keeps the author's
   text and updates Mira's own block. `replace` **overwrites the whole description**.
@@ -313,6 +318,8 @@ request also has:
 - Functions and types from the changed files, and the functions that use them,
   directly or through one other file. Mira reads up to 20 files at the reviewed
   commit for this.
+- Other repositories that depend on this one, under the same privacy rule as the
+  walkthrough.
 
 This takes up to `review.context_token_budget` tokens, 8,000 by default, but only
 what the diff and the rules leave of `llm.max_context_tokens`. Requests to a small
@@ -346,8 +353,8 @@ does not offer it.
 
 The Rust server can serve the built dashboard, sign people in and show
 repositories, reviews, activity, statistics and reviewers. Admins can change
-settings, models, rules and branch policies, and index repositories. **Packages across
-repositories, relationships and outgoing webhooks do not work yet.** Keep the
+settings, models, rules and branch policies, index repositories and edit relationships.
+**Packages across repositories and outgoing webhooks do not work yet.** Keep the
 Python server running for them. Set
 `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
 
@@ -360,7 +367,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
   and share Python's rows. Someone signed in to one server is signed in to the other
   if both use the same host name.
 - The overview, the activity page, the list of repositories and each repository's
-  details read the database. The blast radius still needs Python.
+  details read the database.
 - Settings, models, global and repository rules, learned rules and branch policies
   can be changed by admins. Anyone signed in can suggest a learned rule, which waits
   for an admin. Give both servers the same `filter`, `review` and `llm` settings in
@@ -370,8 +377,12 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - The API style can be saved for Python, but Rust always uses Chat Completions.
 - The list of models comes from `{llm.base_url}/models`. If that fails, Mira offers
   the models it knows.
-- The overview always shows 0 repository relationships, because Rust does not
-  compute them yet. It does not show indexing in progress on the Python server.
+- Relationships and the blast radius are found like in Python. **Links that admins
+  confirm, dismiss or add are not shared with Python**, which keeps them in
+  `_relationships.db`. Enter them again in Rust. No page brings back a dismissed link, but
+  `DELETE /api/relationships/overrides?source_repo=…&target_repo=…` does.
+- With hundreds of large repositories, the relationships page can take many seconds.
+- The overview does not show indexing in progress on the Python server.
 - The reviewers page and each contributor's details work for admins. Refreshing them
   from GitHub still needs Python.
 - Listing repositories from GitHub and following renamed ones still need Python.
@@ -412,7 +423,8 @@ each finished review adds its outcome, findings and file progress in one
 transaction. The Python dashboard and `review-rest` can then continue from it, and
 Rust continues from Python's progress in the same way. Back up the database first.
 
-- Rust never creates or migrates tables, except `index_runs` for indexing. It refuses
+- Rust never creates or migrates tables, except `index_runs` for indexing, and
+  `relationship_overrides` and `custom_edges` when an admin first edits a link. It refuses
   to start if they are missing or outdated. Start the current Python server on the
   database once to fix that.
 - Without `--publish` the database is only read, so a trial cannot change the

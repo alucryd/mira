@@ -1,6 +1,10 @@
 //! The comment that describes the whole pull request. Each review updates it.
 use crate::{command::MARKER as REPLY, delivery::Review, model::Report};
-use mira_core::confidence::{Basis, Score, Severity};
+use mira_core::{
+    confidence::{Basis, Score, Severity},
+    links::Edge,
+    review::Review as Options,
+};
 use serde::Deserialize;
 
 /// Python looks for the same marker, so either server continues the comment.
@@ -126,7 +130,8 @@ pub(crate) fn render(
     report: &Report,
     review: &Review,
     minimum: Option<Score>,
-    diagram: bool,
+    options: &Options,
+    dependents: &[Edge],
     bot: &str,
 ) -> Option<String> {
     let summary = report.described.summary.as_ref()?;
@@ -161,7 +166,9 @@ pub(crate) fn render(
             list(&paths, 6)
         ));
     }
-    if diagram && let Some(diagram) = &report.described.diagram {
+    if options.walkthrough_sequence_diagram
+        && let Some(diagram) = &report.described.diagram
+    {
         parts.push(format!("```mermaid\n{diagram}\n```"));
     }
     if let Some(score) = review.verdict.score {
@@ -200,6 +207,25 @@ pub(crate) fn render(
             unverified.len(),
             lines.join("\n")
         ));
+    }
+    if options.blast_radius && !dependents.is_empty() {
+        let repos = match dependents.len() {
+            1 => "repository",
+            _ => "repositories",
+        };
+        let total: usize = dependents.iter().map(|edge| edge.refs.len()).sum();
+        let mut lines = vec![format!(
+            "> **Blast Radius** — {} dependent {repos}, {total} total references\n>",
+            dependents.len()
+        )];
+        lines.extend(dependents.iter().take(20).map(|edge| {
+            let refs = count(edge.refs.len(), "reference");
+            format!("> `{}` — {refs}", edge.source)
+        }));
+        if dependents.len() > 20 {
+            lines.push(format!("> _…and {} more_", dependents.len() - 20));
+        }
+        parts.push(lines.join("\n"));
     }
     let totals = totals(report, review);
     if !totals.is_empty() {

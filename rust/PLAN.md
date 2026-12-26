@@ -195,7 +195,7 @@ one at a time.
   description. Intentional differences: sequence diagrams are dropped, since the
   prompt forbids them, link labels are quoted because brackets break Mermaid, and
   Mira's own block is not part of the description the model reads.
-  Related pull requests and dependent repositories need the index (milestone 6).
+  Dependent repositories came with milestone 6. Related pull requests are not listed yet.
 - Done. A push cancels every additional model call before it is answered, as
   [tested](compat/test_server.py) for each kind.
 
@@ -225,7 +225,8 @@ answered within 10 ms, and a push stopped the old request in 11 ms. Repeat it wi
   [test_dashboard.py](compat/test_dashboard.py). It is opt-in through
   `MIRA_UI_DIST`, and other API routes answer 501.
 - Done. The read-only pages show repositories, reviews, activity and statistics,
-  compared with Python on the same rows. Relationship counts wait for milestone 6.
+  compared with Python on the same rows. The number of groups in `/api/stats` stays
+  empty, because no page shows it.
 - Done. Reviewers, review health and contributor details, for admins. Not ported,
   because no page asks for them: `/api/contributors`, its `/summary` and
   `/backfill/status`, and `/api/review-insights/open-prs`.
@@ -298,8 +299,18 @@ Python also gives reviews the commit history of each file, imported code for
 repositories without an index, and tools to read and search the repository
 (`review.agentic_tools`). None of these need the index, and they are not ported yet.
 
-Then port cross-repository relationships, vulnerability scanning of the whole
-inventory, contributor backfill and the learning loop. Match learning
+8. **Done.** Links between repositories (`mira-core/src/links.rs`): the Relationships
+   page and its edits, the blast radius, and dependent repositories in the prompt and the
+   walkthrough. `compat/test_links.py` compares them with Python, including random
+   organizations. Intentional differences: edits are stored in PostgreSQL and not shared
+   with Python, the prompt only names repositories the walkthrough may name, a
+   repository's own visibility comes from GitHub rather than the database, and SSH
+   addresses match repositories with a dot in their name. Not ported, because no page
+   asks for them: `/api/relationships/{owner}/{repo}`, `changed_paths` and
+   `blast-radius.svg`.
+
+Then port vulnerability scanning of the whole inventory, contributor backfill and the
+learning loop. Match learning
 feedback by comment text. Verify incremental indexing against full rebuilds on
 small fixture repositories. Preserve outgoing webhook payloads, retries and
 destination restrictions for completion, failure, high severity and indexing.

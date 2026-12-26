@@ -8,6 +8,7 @@ use crate::{
 use futures_util::future::join_all;
 use mira_core::{
     index::folder,
+    links::Edge,
     review::{Dependent, Entry, Nearby, Plan},
     scheduler::PullRequest,
 };
@@ -17,7 +18,12 @@ use std::{
 };
 
 /// A failure is logged and never stops the review.
-pub(crate) async fn add(shared: &Shared, target: &Target<'_>, plan: &mut Plan) {
+pub(crate) async fn add(
+    shared: &Shared,
+    target: &Target<'_>,
+    plan: &mut Plan,
+    dependents: &[Edge],
+) {
     let (Some(store), changed) = (&shared.store, plan.changed()) else {
         return;
     };
@@ -25,7 +31,7 @@ pub(crate) async fn add(shared: &Shared, target: &Target<'_>, plan: &mut Plan) {
         return;
     }
     let load = tokio::time::timeout(Duration::from_secs(20), store.nearby(target.pr, changed));
-    let nearby = match load.await.unwrap_or(Err("database timed out")) {
+    let mut nearby = match load.await.unwrap_or(Err("database timed out")) {
         Ok(nearby) => nearby,
         Err(reason) => {
             eprintln!(
@@ -35,6 +41,7 @@ pub(crate) async fn add(shared: &Shared, target: &Target<'_>, plan: &mut Plan) {
             return;
         }
     };
+    nearby.repos = dependents.to_vec();
     if nearby.is_empty() {
         return;
     }
@@ -172,6 +179,7 @@ impl Store {
             files,
             folders,
             dependents,
+            repos: vec![],
         })
     }
 }

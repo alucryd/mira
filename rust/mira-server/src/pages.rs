@@ -3,7 +3,7 @@
 use crate::{
     Result,
     dashboard::{App, Failure, Reply, missing, store},
-    rules,
+    links, rules,
     store::{Store, User, failed, now},
 };
 use axum::{
@@ -52,6 +52,7 @@ macro_rules! stored_owner {
         "CASE platform WHEN 'github' THEN owner ELSE '_' || platform || '/' || owner END"
     };
 }
+pub(crate) use stored_owner;
 
 /// Every review `e` of a registered repository `r`.
 macro_rules! reviews {
@@ -199,6 +200,7 @@ struct Page {
     limit: Option<i64>,
     pr_number: Option<i32>,
     failures_only: Option<bool>,
+    changed_paths: Option<String>,
 }
 
 /// Owner, repository and view. GitLab owners can contain slashes, so this
@@ -214,8 +216,8 @@ fn split(path: &str) -> Option<(&str, &str, &str)> {
             | "rules"
             | "branch-policy"
             | "review-logs"
-            // Not ported yet.
             | "blast-radius"
+            // Not ported yet.
             | "blast-radius.svg"
             | "dependencies"
             | "external-refs"
@@ -360,6 +362,11 @@ async fn repo(
                  severity), 5), LOWER(package_name), id",
             );
             read(query.bind(&key).bind(repo).fetch_all(&store.pool)).await?
+        }
+        // No page asks about certain files.
+        "blast-radius" if page.changed_paths.is_none() => {
+            let found = links::blast_radius(store, &key, owner, repo).await?;
+            return Ok(Json(found).into_response());
         }
         "context" | "rules" => {
             let query = query_scalar(
@@ -616,9 +623,9 @@ async fn stats(State(app): State<App>, Query(period): Query<Period>) -> Reply {
         " AS stored FROM repos) r ON f.owner=r.stored AND f.repo=r.repo)"
     ));
     let (repos, files) = read(query.fetch_one(&store.pool)).await?;
-    // Relationships between repositories are not ported yet, so they are
-    // unknown rather than zero.
-    let body = json!({"total_repos":repos,"total_files":files,"total_edges":null,
+    let links = read(store.link_count()).await.ok();
+    // No page shows the number of groups, which takes long to find.
+    let body = json!({"total_repos":repos,"total_files":files,"total_edges":links,
     "total_groups":null,"review_stats":{"total_reviews":reviews,
     "total_comments":sum("comments"),"total_blockers":sum("blockers"),
     "total_warnings":sum("warnings"),"total_suggestions":sum("suggestions"),

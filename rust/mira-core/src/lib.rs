@@ -2,5 +2,6 @@
 pub mod confidence;
 pub mod index;
 pub mod inventory;
+pub mod links;
 pub mod review;
 pub mod scheduler;

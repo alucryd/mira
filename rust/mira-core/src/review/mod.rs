@@ -114,6 +114,8 @@ pub struct Review {
     pub show_unverified_findings: bool,
     /// Ask for a diagram of the changed files in the walkthrough.
     pub walkthrough_sequence_diagram: bool,
+    /// List the repositories that depend on this one in the walkthrough.
+    pub blast_radius: bool,
     /// Trusted text for every prompt. Never read it from a repository.
     pub custom_instructions: Option<String>,
 }
@@ -135,6 +137,7 @@ impl Default for Review {
             osv_scan: true,
             show_unverified_findings: false,
             walkthrough_sequence_diagram: true,
+            blast_radius: true,
             custom_instructions: None,
         }
     }
