@@ -579,7 +579,7 @@ the self-check, thread replies and rule learning never ask for thinking.
 Mira uses Python's [provider table](../src/mira/llm/providers.json), matched by
 `llm.base_url`, for the model name, headers, output budget field, thinking mode
 and Anthropic prompt caching through OpenRouter. The code under review goes to
-whatever endpoint you set. Unlike Python, there is no default endpoint, and the
+whatever endpoint you set. Unlike Python, the server has no default endpoint, and its
 key only comes from the variable named in `llm.api_key_env`.
 
 - As in Python, everything up to the first `/` in a model name is dropped, except
@@ -610,6 +610,43 @@ if it ignores disconnects. Merges remove queued reviews. Workers fetch current
 state on admission and recheck the SHA before reporting findings. Queued work
 and duplicate delivery IDs live in memory. Shutdown cancels active workers and
 discards the queue.
+
+## Review one pull request from the terminal
+
+`mira review --pr` runs the same review as the server, once, without a webhook.
+
+```sh
+export MIRA_GIT_TOKEN=... OPENROUTER_API_KEY=...
+rust/target/release/mira review --pr https://github.com/owner/repo/pull/1 --dry-run
+```
+
+**Without `--dry-run`, it posts the review to GitHub**, as in Python: the check, the
+comments and the walkthrough. It also resolves threads that are fixed. `owner/repo#1`
+works as an address too. Only GitHub is supported.
+
+- The token comes from `--token`, `MIRA_GIT_TOKEN`, `--github-token` or `GITHUB_TOKEN`.
+  GitHub only lets Apps create checks, so a personal token logs that the check is
+  unavailable. The rest of the review is not affected.
+- Settings come from `--config`, or else the closest `.mira.yaml` in this directory or
+  above. Without a model endpoint, OpenRouter is used, as in Python.
+  `--model`, `--max-comments`, `--confidence` and `--no-walkthrough` win over the file.
+- With `DATABASE_URL`, the review uses the server's rules, index and dashboard settings.
+  The file and the options win over the dashboard, except that the dashboard's models win
+  over the file's. The review is added to the history unless it is a dry run.
+- `--output json` prints the findings for programs. Problems go to stderr. The exit code
+  is 1 for a blocker, a failed review, or findings that could not be posted. A review in
+  which some model requests failed says so and exits with 0, as in Python.
+
+A repository can contain a `.mira.yaml`, so that file is not trusted. As in Python, the
+provider, command permissions, custom instructions, minimum score and review limit in it
+are ignored. Unlike Python, a file that sets `llm.base_url` or `llm.api_key_env` is
+refused, because it could send your API key and code elsewhere. For your own file, use
+`--config FILE --trust-execution-settings`.
+
+Other differences from Python: `--model` also wins over `review_model` and the dashboard,
+a pull request that is not open can only be reviewed with `--dry-run`, a dry run is not
+added to the history, and `--verbose` does not exist. `--base`, and `--stdin` with a real
+model, are not ported yet.
 
 ## Replay a single review
 

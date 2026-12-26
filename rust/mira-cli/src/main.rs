@@ -1,9 +1,11 @@
-//! Offline compatibility driver and read-only GitHub server.
-use clap::{Parser, Subcommand, ValueEnum};
+//! Reviews from the terminal, the GitHub server and an offline compatibility driver.
+mod output;
+
+use clap::{Parser, Subcommand};
 use mira_core::review::{Config, Plan};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -64,31 +66,56 @@ enum Command {
             value_parser = ["off", "read-only", "read-write"])]
         mcp: String,
     },
-    /// Review a unified diff using recorded model responses. No network access.
+    /// Review a GitHub pull request and post the result, or replay a recorded review of a diff.
     Review {
-        #[arg(long, required = true)]
-        stdin: bool,
-        #[arg(long, value_enum, default_value = "json")]
-        output: Format,
-        /// Synthetic JSON recording. Required if the diff has reviewable files.
+        /// Address of the pull request, or owner/repo#1.
+        #[arg(long, required_unless_present = "stdin", conflicts_with = "stdin")]
+        pr: Option<String>,
+        /// Read a diff and use --recording instead of a model. No network access.
         #[arg(long)]
+        stdin: bool,
+        /// Print the result without posting anything.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, value_enum, default_value = "text")]
+        output: output::Format,
+        /// Synthetic JSON recording. Required if the diff has reviewable files.
+        #[arg(long, conflicts_with = "pr")]
         recording: Option<PathBuf>,
-        /// Read only the first-pass review and filter settings from this YAML.
+        /// Settings to use instead of the closest .mira.yaml. With --stdin, only the
+        /// first-pass review and filter settings are read.
         #[arg(long)]
         config: Option<PathBuf>,
-        #[arg(long)]
+        /// The file from --config is your own, so it may also choose the model's address,
+        /// its API key and the other settings a repository must not change.
+        #[arg(long, requires = "config")]
+        trust_execution_settings: bool,
+        #[arg(long, env = "MIRA_MODEL")]
+        model: Option<String>,
+        #[arg(long, env = "MIRA_MAX_COMMENTS")]
         max_comments: Option<usize>,
-        #[arg(long)]
+        #[arg(long, env = "MIRA_CONFIDENCE_THRESHOLD")]
         confidence: Option<f64>,
-        /// Walkthroughs are always disabled in this preview.
+        /// Leave out the walkthrough, which saves a model request.
         #[arg(long)]
         no_walkthrough: bool,
+        #[arg(long, env = "MIRA_GIT_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Used without --token.
+        #[arg(long, env = "GITHUB_TOKEN", hide_env_values = true)]
+        github_token: Option<String>,
+        #[arg(
+            long,
+            env = "MIRA_GITHUB_API_URL",
+            default_value = "https://api.github.com"
+        )]
+        github_api_url: String,
+        #[arg(long, default_value = "https://api.osv.dev")]
+        osv_api_url: String,
+        /// Database of the server, for its settings, rules and index. Not written with --dry-run.
+        #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+        database_url: Option<String>,
     },
-}
-
-#[derive(Clone, ValueEnum)]
-enum Format {
-    Json,
 }
 
 #[derive(Default, Deserialize)]
@@ -101,8 +128,8 @@ struct Recording {
     expected_requests: Option<Vec<Value>>,
 }
 
-fn run(command: Command) -> Result<ExitCode, &'static str> {
-    let (recording, config, max_comments, confidence) = match command {
+fn run(command: Command) -> Result<ExitCode, String> {
+    let (recording, config, max_comments, confidence, format) = match command {
         Command::Serve {
             host,
             port,
@@ -144,12 +171,65 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::Review {
+            pr: Some(pr),
+            dry_run,
+            output,
+            config,
+            trust_execution_settings,
+            model,
+            max_comments,
+            confidence,
+            no_walkthrough,
+            token,
+            github_token,
+            github_api_url,
+            osv_api_url,
+            database_url,
+            ..
+        } => {
+            let token = [token, github_token]
+                .into_iter()
+                .flatten()
+                .find(|token| !token.trim().is_empty())
+                .ok_or("set MIRA_GIT_TOKEN or GITHUB_TOKEN")?;
+            let result = mira_server::review(mira_server::Review {
+                pr,
+                config,
+                trusted: trust_execution_settings,
+                model,
+                max_comments,
+                confidence,
+                walkthrough: !no_walkthrough,
+                token,
+                github_api_url,
+                osv_api_url,
+                database_url,
+                publish: !dry_run,
+            })?;
+            output::print(&result, &output)?;
+            for error in result["model_errors"].as_array().into_iter().flatten() {
+                eprintln!("Mira model request failed: {error}");
+            }
+            if matches!(
+                result["delivery"].as_str(),
+                Some("failed" | "partial" | "unknown")
+            ) {
+                return Err("not every finding could be posted".into());
+            }
+            return Ok(if result["has_blocker"] == true {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            });
+        }
+        Command::Review {
             recording,
             config,
             max_comments,
             confidence,
+            output,
             ..
-        } => (recording, config, max_comments, confidence),
+        } => (recording, config, max_comments, confidence, output),
     };
     let mut settings = if let Some(path) = config {
         let bytes = std::fs::read(path).map_err(|_| "could not read configuration")?;
@@ -176,15 +256,15 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
     } else if plan.requests().len() == 0 {
         Recording::default()
     } else {
-        return Err("this offline preview requires --recording for reviewable diffs");
+        return Err("this offline preview requires --recording for reviewable diffs".into());
     };
     if let Some(expected) = &recording.expected_requests
         && expected.len() != plan.requests().len()
     {
-        return Err("unexpected number of model requests");
+        return Err("unexpected number of model requests".into());
     }
     if recording.replies.len() != plan.requests().len() {
-        return Err("reply count does not match review chunks");
+        return Err("reply count does not match review chunks".into());
     }
     let mut replies = recording.replies;
     let outcome = futures_executor::block_on(plan.execute(
@@ -201,15 +281,14 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
         recording.summary.as_deref(),
     ))?;
     let result = json!({
+        "status":if outcome.failed_chunks > 0 {"incomplete"} else {"completed"},
         "summary":outcome.summary,
         "walkthrough":null,
         "comments":outcome.comments,
         "reviewed_files":outcome.reviewed_paths.len(),
         "token_usage":if outcome.skip_reason.is_some(){json!({})}else{json!(recording.token_usage)},
     });
-    let mut output = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut output, &result).map_err(|_| "cannot write JSON")?;
-    writeln!(output).map_err(|_| "cannot write JSON")?;
+    output::print(&result, &format)?;
     Ok(if outcome.has_blocker() {
         ExitCode::FAILURE
     } else {

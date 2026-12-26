@@ -163,6 +163,8 @@ pub(crate) struct Description {
     /// Checked, so that GitHub can show it.
     pub diagram: Option<String>,
     pub changes: Vec<ChangedFile>,
+    /// Level, label and minutes, only for the command line.
+    pub effort: Value,
 }
 
 /// One line, to stay inside the surrounding markup.
@@ -201,6 +203,27 @@ fn changes(groups: &Value) -> Vec<ChangedFile> {
 }
 
 impl Description {
+    /// As Python's command line prints it.
+    pub fn json(&self) -> Value {
+        let Some(summary) = &self.summary else {
+            return Value::Null;
+        };
+        let mut groups: Vec<(&str, Vec<Value>)> = vec![];
+        for file in &self.changes {
+            let entry = json!({"path":file.path,"change_type":file.kind.to_lowercase(),
+                "description":file.description});
+            match groups.iter_mut().find(|(label, _)| *label == file.group) {
+                Some((_, files)) => files.push(entry),
+                None => groups.push((&file.group, vec![entry])),
+            }
+        }
+        let groups = groups
+            .iter()
+            .map(|(label, files)| json!({"label":label,"files":files}));
+        json!({"summary":summary,"change_groups":groups.collect::<Vec<_>>(),
+            "effort":self.effort,"sequence_diagram":self.diagram})
+    }
+
     fn parse(content: &str) -> Self {
         let data = review_object(content).unwrap_or_default();
         let score = &data["confidence_score"];
@@ -215,6 +238,14 @@ impl Description {
             reason: line(&score["reason"]),
             diagram: data["sequence_diagram"].as_str().and_then(diagram),
             changes: changes(&data["change_groups"]),
+            effort: match &data["effort"] {
+                Value::Object(effort) => json!({
+                    "level":effort.get("level").and_then(Value::as_i64).unwrap_or(3),
+                    "label":effort.get("label").map_or("Moderate".into(), line),
+                    "minutes":effort.get("minutes").and_then(Value::as_i64).unwrap_or(15),
+                }),
+                _ => Value::Null,
+            },
         }
     }
 }

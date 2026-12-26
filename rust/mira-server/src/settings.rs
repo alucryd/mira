@@ -1,6 +1,6 @@
 //! Settings an admin can change while the server runs. The dashboard's values
 //! replace the deployment YAML's, as in Python.
-use crate::{Result, model::Model, walkthrough::Mode, webhook::Policy};
+use crate::{Result, local::Local, model::Model, walkthrough::Mode, webhook::Policy};
 use mira_core::{
     confidence::Score,
     review::{Config, Plan},
@@ -110,12 +110,14 @@ impl Settings {
         })
     }
 
-    /// The deployment's settings with the dashboard's on top.
+    /// The deployment's settings with the dashboard's on top. On the command line,
+    /// its file and options are on top, as in Python.
     pub fn layered(
         mut document: Value,
         dashboard: &Dashboard,
         model: Model,
         publish: bool,
+        local: Option<&Local>,
     ) -> Result<Self> {
         if let Some(raw) = dashboard.overrides.as_deref().filter(|s| !s.is_empty()) {
             let mut overrides: Value =
@@ -123,7 +125,12 @@ impl Settings {
             // Credentials, endpoints and command permissions stay in the file.
             for section in ["filter", "review"] {
                 if let Some(value) = overrides.get_mut(section) {
-                    merge(&mut document[section], value.take());
+                    let (mut base, mut over) = (document[section].take(), value.take());
+                    if local.is_some() && !base.is_null() {
+                        std::mem::swap(&mut base, &mut over);
+                    }
+                    merge(&mut base, over);
+                    document[section] = base;
                 }
             }
         }
@@ -134,7 +141,11 @@ impl Settings {
             &set(&dashboard.thinking),
         );
         let model = model.with_indexing(&set(&dashboard.indexing), &set(&dashboard.temperature));
-        Self::new(&document, model, publish)
+        let model = match local {
+            Some(local) => model.with(&local.model, "", ""),
+            None => model,
+        };
+        Self::new(&document, model, publish || local.is_some())
     }
 }
 

@@ -40,15 +40,21 @@ fn category(name: &str) -> &'static str {
         .map_or("Note", |(_, label)| label)
 }
 
+fn bold(line: Option<&str>) -> String {
+    line.map(str::trim)
+        .and_then(|s| s.strip_prefix("**")?.strip_suffix("**"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The title of one of Mira's comments.
+pub(crate) fn title(body: &str) -> String {
+    bold(body.lines().nth(3))
+}
+
 /// Category, severity and title read back from a posted finding. Python's
 /// learned rules group feedback by category.
 pub(crate) fn metadata(t: &Thread) -> (&'static str, &'static str, String) {
-    let bold = |line: Option<&str>| {
-        line.map(str::trim)
-            .and_then(|s| s.strip_prefix("**")?.strip_suffix("**"))
-            .unwrap_or_default()
-            .to_owned()
-    };
     let label = bold(t.body.lines().next());
     let category = CATEGORIES
         .iter()
@@ -61,7 +67,7 @@ pub(crate) fn metadata(t: &Thread) -> (&'static str, &'static str, String) {
         Some(Severity::Nitpick) => "nitpick",
         None => "",
     };
-    (category, severity, bold(t.body.lines().nth(3)))
+    (category, severity, title(&t.body))
 }
 
 fn inline(c: &Comment) -> Value {

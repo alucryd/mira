@@ -14,6 +14,7 @@ mod insights;
 mod installs;
 mod learn;
 mod links;
+mod local;
 mod mcp;
 mod model;
 mod notices;
@@ -28,6 +29,8 @@ mod store;
 mod vulnerabilities;
 mod walkthrough;
 mod webhook;
+
+pub use local::{Review, review};
 
 use axum::{
     Json, Router,
@@ -48,6 +51,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+#[derive(Default)]
 pub struct Options {
     pub host: String,
     pub port: u16,
@@ -105,6 +109,8 @@ struct Shared {
     webhook_hosts: Vec<String>,
     show_findings: bool,
     publish: bool,
+    /// Only set for a review from the command line.
+    local: Option<local::Local>,
 }
 
 impl Shared {
@@ -120,6 +126,7 @@ impl Shared {
                 &dashboard,
                 self.model.clone(),
                 self.publish,
+                self.local.as_ref(),
             )?;
             Ok((settings, dashboard.branches))
         });
@@ -182,22 +189,28 @@ async fn limited_body(mut response: reqwest::Response, limit: usize) -> Result<V
     Ok(bytes)
 }
 
-pub fn serve(options: Options) -> Result<()> {
+fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|_| "could not start runtime")?
-        .block_on(listen(options))
+        .map_err(|_| "could not start runtime")
 }
 
-async fn listen(options: Options) -> Result<()> {
-    if options.webhook_secret.trim().is_empty() {
-        return Err("empty webhook secret");
-    }
-    let yaml = std::fs::read(options.config).map_err(|_| "could not read deployment config")?;
-    let deployment: Deployment =
-        yaml_serde::from_slice(&yaml).map_err(|_| "invalid deployment config")?;
-    let document: Value = yaml_serde::from_slice(&yaml).map_err(|_| "invalid deployment config")?;
+pub fn serve(options: Options) -> Result<()> {
+    runtime()?.block_on(listen(options))
+}
+
+/// Also returns the receivers of the dispatcher's work and of repositories to scan.
+async fn prepare(
+    options: Options,
+    document: Value,
+    local: Option<local::Local>,
+) -> Result<(
+    Arc<Shared>,
+    mpsc::Receiver<dispatch::Command>,
+    mpsc::UnboundedReceiver<String>,
+)> {
+    let deployment = Deployment::deserialize(&document).map_err(|_| "invalid deployment config")?;
     let http = Client::builder()
         .user_agent("mira-rust-preview")
         .redirect(redirect::Policy::none())
@@ -205,24 +218,15 @@ async fn listen(options: Options) -> Result<()> {
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|_| "could not create HTTP client")?;
-    let model = Model::new(deployment.llm, http.clone())?;
-    let settings = Settings::new(&document, model.clone(), options.publish)?;
+    let mut model = Model::new(deployment.llm, http.clone())?;
+    if let Some(local) = &local {
+        model = model.with(&local.model, "", "");
+    }
+    let settings = Settings::new(&document, model.clone(), options.publish || local.is_some())?;
     let store = match options.database_url.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(url) => Some(store::Store::open(url).await?),
     };
-    if options.mcp.is_some() && store.is_none() {
-        return Err("MCP needs DATABASE_URL");
-    }
-    let pages = options.ui_dist.filter(|p| !p.as_os_str().is_empty());
-    if let Some(pages) = &pages {
-        if store.is_none() {
-            return Err("the dashboard needs DATABASE_URL");
-        }
-        if !pages.join("index.html").is_file() {
-            return Err("MIRA_UI_DIST has no index.html");
-        }
-    }
     let (tx, rx) = mpsc::channel(256);
     let (scans, indexed) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
@@ -232,7 +236,7 @@ async fn listen(options: Options) -> Result<()> {
         indexing: Semaphore::new(1),
         jobs: indexing::Jobs::default(),
         history: history::Queue::default(),
-        tx: tx.clone(),
+        tx,
         events: broadcast::channel(100).0,
         document,
         model,
@@ -254,10 +258,38 @@ async fn listen(options: Options) -> Result<()> {
             .map(|host| host.trim().to_lowercase())
             .collect(),
         show_findings: options.show_findings,
+        local,
     });
+    Ok((shared, rx, indexed))
+}
+
+async fn listen(mut options: Options) -> Result<()> {
+    if options.webhook_secret.trim().is_empty() {
+        return Err("empty webhook secret");
+    }
+    let yaml = std::fs::read(&options.config).map_err(|_| "could not read deployment config")?;
+    let document = yaml_serde::from_slice(&yaml).map_err(|_| "invalid deployment config")?;
+    let secret = std::mem::take(&mut options.webhook_secret);
+    let host = std::mem::take(&mut options.host);
+    let pages = options.ui_dist.take();
+    let (port, mcp) = (options.port, options.mcp);
+    let (publish, scan_interval) = (options.publish, options.scan_interval);
+    let (shared, rx, indexed) = prepare(options, document, None).await?;
+    if mcp.is_some() && shared.store.is_none() {
+        return Err("MCP needs DATABASE_URL");
+    }
+    let pages = pages.filter(|p| !p.as_os_str().is_empty());
+    if let Some(pages) = &pages {
+        if shared.store.is_none() {
+            return Err("the dashboard needs DATABASE_URL");
+        }
+        if !pages.join("index.html").is_file() {
+            return Err("MIRA_UI_DIST has no index.html");
+        }
+    }
     let endpoint = webhook::Endpoint {
         shared: shared.clone(),
-        secret: options.webhook_secret.into(),
+        secret: secret.into(),
     };
     let mut app = Router::new()
         .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
@@ -266,35 +298,31 @@ async fn listen(options: Options) -> Result<()> {
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(endpoint);
     let api = dashboard::api(shared.clone());
-    if let Some(writes) = options.mcp {
+    if let Some(writes) = mcp {
         app = app.merge(mcp::routes(shared.clone(), api.clone(), writes));
     }
     if let Some(pages) = pages {
-        app = app.merge(dashboard::with_pages(api, pages, options.mcp.is_none()));
+        app = app.merge(dashboard::with_pages(api, pages, mcp.is_none()));
     }
-    let listener = tokio::net::TcpListener::bind((options.host.as_str(), options.port))
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
         .map_err(|_| "cannot bind server")?;
     eprintln!(
         "Mira {} preview listening on {}",
-        if options.publish {
-            "publishing"
-        } else {
-            "read-only"
-        },
+        if publish { "publishing" } else { "read-only" },
         listener
             .local_addr()
             .map_err(|_| "invalid listen address")?
     );
-    if options.publish && options.scan_interval > 0 {
-        let every = Duration::from_secs(options.scan_interval);
+    if publish && scan_interval > 0 {
+        let every = Duration::from_secs(scan_interval);
         tokio::spawn(vulnerabilities::watch(shared.clone(), indexed, every));
     }
-    if options.publish {
+    if publish {
         tokio::spawn(history::watch(shared.clone()));
     }
     let (stop, shutdown) = oneshot::channel();
-    let dispatcher = tokio::spawn(dispatch::serve(shared, tx, rx, shutdown));
+    let dispatcher = tokio::spawn(dispatch::serve(shared, rx, shutdown));
     // Cancel reviews as soon as shutdown starts. Waiting for HTTP to drain first
     // would let one stalled client keep checks open until the process is killed.
     let server = axum::serve(listener, app).with_graceful_shutdown(async {

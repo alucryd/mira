@@ -167,12 +167,12 @@ class Services(BaseHTTPRequestHandler):
         if self.path.endswith("/permission"):
             code, permission = sim.permissions.get(self.path.split("/")[-2], (404, ""))
             return self.send(code, {"permission": permission})
-        if self.headers.get("Accept") == "application/vnd.github.diff":
+        if self.headers.get("Accept", "").endswith("diff"):
             return self.send(200, sim.diff)
         return self.send(
             200,
             {
-                "state": "open",
+                "state": sim.state,
                 "head": {"sha": sim.sha},
                 "base": {"ref": "main", "repo": {"private": sim.private}},
                 "title": "Test PR",
@@ -278,6 +278,7 @@ class Services(BaseHTTPRequestHandler):
 class Simulation:
     def __init__(self):
         self.sha = "a" * 40
+        self.state = "open"
         self.diff = DIFF
         self.labels = []
         self.private = None

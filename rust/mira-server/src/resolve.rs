@@ -1,6 +1,12 @@
 //! Close Mira's own threads once the model confirms the finding is gone.
 //! Runs before the review so it never adds a parallel model request.
-use crate::{Result, Shared, delivery::severity, github::Target, model::Usage, settings::Settings};
+use crate::{
+    Result, Shared,
+    delivery::{severity, title},
+    github::Target,
+    model::Usage,
+    settings::Settings,
+};
 use mira_core::review::{
     instruct,
     verify::{FileIssues, Issue, requests},
@@ -67,6 +73,14 @@ pub(crate) async fn run(
             None => failed += 1,
         }
     }
+    let threads: Vec<_> = readable
+        .iter()
+        .flat_map(|file| file.issues.iter().map(move |issue| (file, issue)))
+        .map(|(file, issue)| {
+            json!({"path":file.path,"line":issue.line,"fixed":fixed.contains(&issue.id),
+                "title":title(&issue.body)})
+        })
+        .collect();
     let mut resolved = 0;
     if shared.publish && !fixed.is_empty() {
         // The verdict only holds for the commit whose files were read.
@@ -89,5 +103,10 @@ pub(crate) async fn run(
             );
         }
     }
-    Ok(json!({"checked":checked,"fixed":fixed.len(),"resolved":resolved,"failed_requests":failed}))
+    let mut result =
+        json!({"checked":checked,"fixed":fixed.len(),"resolved":resolved,"failed_requests":failed});
+    if shared.local.is_some() {
+        result["threads"] = json!(threads);
+    }
+    Ok(result)
 }

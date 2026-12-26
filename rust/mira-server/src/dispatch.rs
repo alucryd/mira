@@ -12,7 +12,7 @@ use crate::{
     push::{self, Push, Update},
     resolve,
     settings::Settings,
-    skips,
+    shutdown_signal, skips,
     store::Record,
     vulnerabilities,
     walkthrough::{self, Mode},
@@ -258,7 +258,6 @@ impl Dispatcher {
 
 pub(crate) async fn serve(
     shared: Arc<Shared>,
-    tx: mpsc::Sender<Command>,
     mut rx: mpsc::Receiver<Command>,
     stop: oneshot::Receiver<()>,
 ) {
@@ -266,8 +265,8 @@ pub(crate) async fn serve(
     let mut dispatcher = Dispatcher {
         scheduler: Scheduler::new(limit),
         limit,
+        tx: shared.tx.clone(),
         shared,
-        tx,
         seen: Deliveries::default(),
         pending: HashMap::new(),
         workers: HashMap::new(),
@@ -299,6 +298,21 @@ pub(crate) async fn serve(
     while dispatcher.tasks.join_next().await.is_some() {}
 }
 
+/// One review from the command line. Interrupting it closes its check.
+pub(crate) async fn once(shared: Arc<Shared>, pr: PullRequest) -> Result<Value> {
+    let (stop, cancelled) = oneshot::channel();
+    tokio::spawn(async {
+        shutdown_signal().await;
+        let _ = stop.send(());
+    });
+    let job = Job {
+        manual: true,
+        ..Job::default()
+    };
+    let tx = shared.tx.clone();
+    review(shared, tx, pr, RunId::default(), job, cancelled).await
+}
+
 async fn eligible(
     shared: &Shared,
     settings: &Settings,
@@ -306,7 +320,7 @@ async fn eligible(
     state: &State,
     manual: bool,
 ) -> bool {
-    if state.merged || state.state != "open" {
+    if !shared.any_state() && (state.merged || state.state != "open") {
         return false;
     }
     let body = state.body.as_deref();
@@ -416,7 +430,8 @@ async fn review(
         if let Err(reason) = result {
             eprintln!("Mira {what} for {}#{}: {reason}", pr.repo, pr.number);
         }
-        if output["status"] != "stale" {
+        // As in Python, only the server announces reviews.
+        if output["status"] != "stale" && shared.local.is_none() {
             notices::reviewed(&shared, &pr, &record);
         }
     }
@@ -669,6 +684,18 @@ async fn analyze(
         result["comments"] = json!(outcome.comments);
         result["summary"] = json!(review.summary);
         result["walkthrough"] = json!(report.described.summary);
+    }
+    if shared.local.is_some() {
+        result["token_usage"]["total_tokens"] = json!(report.usage.tokens());
+        result["walkthrough"] = report.described.json();
+        result["walkthrough_comment"] = json!(walkthrough::render(
+            &report,
+            &review,
+            settings.minimum,
+            &settings.config.review,
+            &dependents,
+            &shared.bot,
+        ));
     }
     Ok((result, check, record))
 }

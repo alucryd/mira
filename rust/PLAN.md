@@ -255,9 +255,8 @@ or the upgrade must include a tested restore procedure.
 
 ### 6 · Repository intelligence, integrations and CLI compatibility
 
-Round out CLI compatibility with `review --pr`, text output, dry runs and
-`--base` using the committed snapshot. Preserve the safeguards
-on `--trust-execution-settings`. Test Responses, Bedrock Converse and Codex CLI
+Round out CLI compatibility with `--base` using the committed snapshot. Keep the
+safeguards on `--trust-execution-settings`. Test Responses, Bedrock Converse and Codex CLI
 against recorded requests, including missing credentials and process cleanup.
 
 Port indexing in these steps:
@@ -339,6 +338,13 @@ repositories without an index, and tools to read and search the repository
     fix, which Python lacks: the description of a folder goes away with its last summarized
     file. Known limit: a push that turns a file into a symbolic link keeps it in the index
     until the next check of every file.
+
+14. **Done.** [`mira review --pr`](README.md#review-one-pull-request-from-the-terminal) for
+    GitHub, with dry runs, text and JSON output, and the safeguards on configuration files.
+    `compat/test_cli.py` compares the output with Python. Intentional differences: an
+    untrusted file cannot choose the model's address or key, `--model` always wins, closed
+    pull requests are only reviewed with `--dry-run`, and dry runs leave no history.
+    Next: `--base` with the committed snapshot, and `--stdin` with a real model.
 
 The learning loop was finished with [the server's learning](README.md#learn-from-feedback).
 

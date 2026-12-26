@@ -23,7 +23,7 @@ pub struct PullRequest {
     pub number: NonZeroU64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Deserialize, Serialize)]
 pub struct RunId(u64);
 
 #[derive(Debug, Deserialize)]
