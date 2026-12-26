@@ -5,6 +5,7 @@ use mira_core::{
         summarize,
     },
     inventory::packages,
+    review::symbols::symbols,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +24,9 @@ pub struct Sample {
     conventions: Vec<BTreeMap<String, String>>,
     #[serde(default)]
     manifests: Vec<(String, String)>,
+    /// Language and code.
+    #[serde(default)]
+    code: Vec<(String, String)>,
 }
 
 pub fn replay(sample: Sample) -> Result<Value, String> {
@@ -66,6 +70,7 @@ pub fn replay(sample: Sample) -> Result<Value, String> {
         "descriptions": descriptions(&sample.described, &all),
         "conventions": sample.conventions.iter().map(conventions).collect::<Vec<_>>(),
         "manifests": sample.manifests.iter().map(|(p, c)| packages(p, c)).collect::<Vec<_>>(),
+        "symbols": sample.code.iter().map(|(l, c)| symbols(c, l)).collect::<Vec<_>>(),
         "batches": batches(files).iter()
             .map(|batch| batch.iter().map(|f| &f.path).collect::<Vec<_>>())
             .collect::<Vec<_>>(),

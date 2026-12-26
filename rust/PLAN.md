@@ -287,7 +287,16 @@ Port indexing in these steps:
    a push that changes a conventions file updates them, removing the last such file
    clears them, and manifests over 16 MiB are left out. The parsers for review comments
    stay separate, as those only take packages OSV.dev can look up.
-7. Give reviews the index as context, with symbol search.
+7. **Done.** Give reviews the index as context, with symbol search, and the team
+   conventions. `compat/test_context.py` compares the prompt with Python. Intentional
+   differences: the context only fills what is left of `max_context_tokens`, at most 20
+   files are read, methods are not repeated after their type, functions with a
+   parameter list over several lines are not cut, methods in Rust's `impl` blocks are
+   found, and a repository without an index gets no context.
+
+Python also gives reviews the commit history of each file, imported code for
+repositories without an index, and tools to read and search the repository
+(`review.agentic_tools`). None of these need the index, and they are not ported yet.
 
 Then port cross-repository relationships, vulnerability scanning of the whole
 inventory, contributor backfill and the learning loop. Match learning

@@ -1,6 +1,7 @@
 //! Server preview. Only an explicit command-line flag enables GitHub writes.
 mod admin;
 mod command;
+mod context;
 mod dashboard;
 mod delivery;
 mod dispatch;

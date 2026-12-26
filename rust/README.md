@@ -150,10 +150,12 @@ follows what is set in the dashboard, served by either server.
   repository are added to the review prompt.
 - [Learned rules](#learn-from-feedback) apply once approved. The ten with the
   most samples are used.
+- The team conventions in the [code index](#keep-the-index-up-to-date), up to 8,000
+  characters.
 
 Changes take effect on the next review without a restart. If the rules cannot be
 read, the review runs without them and stderr says so.
-Rules come on top of `llm.max_context_tokens`, so leave room for long ones.
+Rules and conventions come on top of `llm.max_context_tokens`, so leave room for long ones.
 
 ## Change settings in the dashboard
 
@@ -300,7 +302,24 @@ needs read access to **Contents**. Admins start the first index
   `filter.exclude_patterns` says. This needs no model request.
 - Team conventions come from `AGENTS.md`, `CONTRIBUTING.md`, `CONVENTIONS.md`,
   `STYLE.md`, `STYLEGUIDE.md`, `.github/copilot-instructions.md` and `.cursorrules`.
-  Reviews do not use them yet.
+- [Reviews use the index](#what-reviews-learn-from-the-index), also without `--publish`.
+
+### What reviews learn from the index
+
+If the index covers a changed file, its folder or code that uses it, the review
+request also has:
+
+- Summaries of these folders, of the changed files and of files they import.
+- Functions and types from the changed files, and the functions that use them,
+  directly or through one other file. Mira reads up to 20 files at the reviewed
+  commit for this.
+
+This takes up to `review.context_token_budget` tokens, 8,000 by default, but only
+what the diff and the rules leave of `llm.max_context_tokens`. Requests to a small
+local model therefore stay within the limit, though they **get longer and slower**. Set
+`review.code_context` to `false` to turn it off. The security pass and the
+walkthrough do not get this context. If the index cannot be read, the review runs
+without it and stderr says so.
 
 ### Index repositories from the dashboard
 

@@ -169,7 +169,7 @@ pub(crate) fn now() -> Result<f64> {
         .map_err(|_| "invalid clock")
 }
 
-fn coordinates(pr: &PullRequest) -> Result<(&str, &str, i32)> {
+pub(crate) fn coordinates(pr: &PullRequest) -> Result<(&str, &str, i32)> {
     let (owner, repo) = pr.repo.split_once('/').ok_or("invalid repository")?;
     let number = i32::try_from(pr.number.get()).map_err(|_| "invalid pull request number")?;
     Ok((owner, repo, number))

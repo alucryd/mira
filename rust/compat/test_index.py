@@ -12,6 +12,7 @@ from test_parity import binary, replay  # noqa: F401
 from mira.core.file_types import EXTENSION_LANGUAGES
 from mira.index import indexer
 from mira.index.conventions import extract_conventions
+from mira.index.extract import extract_symbols
 from mira.index.manifests import is_manifest, parse_manifest
 from mira.index.store import FileSummary, _manifest_packages_for_write
 
@@ -245,6 +246,38 @@ MANIFESTS = [
     *((path, "[]") for path in ("package.json", "composer.lock", "a/package-lock.json")),
 ]
 
+CODE = [
+    (
+        "python",
+        "import os\n\n@a\n@b(1)\nasync def f(x):\n    if x:\n\n        return 1\n\n\n"
+        "class C(B):\n    y = 1\n\n    @p\n    def m(self):\n        def inner():\n"
+        "            pass\n        return 2\n\ndef last(): pass",
+    ),
+    ("ruby", "class A\n  def b\n    1\n  end\nend\n"),
+    (
+        "go",
+        "package a\n\ntype S struct {\n\tn int\n}\ntype I interface {\n\tGet() int\n}\n"
+        "func (s *S) Get() int {\n\tif true {\n\t\treturn 1\n\t}\n\treturn s.n\n}\n"
+        "func (c *Cache[K, V]) Put(k K) {\n}\nfunc New() *S { return &S{} }\n",
+    ),
+    (
+        "java",
+        "package a;\n\npublic final class A {\n    private int n;\n    public A(int n) {\n"
+        "        this.n = n;\n    }\n    static List<String> all(String[] x) {\n"
+        "        return load(x);\n    }\n    interface I {\n        int size();\n    }\n}\n"
+        "enum E { X }\n",
+    ),
+    (
+        "typescript",
+        "import x\nexport default class A {\n  run() {\n  }\n}\nexport async function f() {\n"
+        "  return { a: 1 }\n}\nexport const g = async (a) => {\n  a()\n}\nlet n = 1\n",
+    ),
+    ("php", "<?php\nclass A {\n  function b() {\n  }\n}\nfunction c() {\n}\n"),
+    ("rust", "struct S {\n}\npub fn f() {\n    if x {\n    }\n}\nasync fn g() {\n"),
+    ("", "nothing {\n}\n"),
+    ("css", ""),
+]
+
 
 class Model:
     """Answers every request alike and keeps what it was asked."""
@@ -324,6 +357,7 @@ def test_indexing_matches_python(binary):  # noqa: F811
         "described": json.dumps(DESCRIBED),
         "conventions": CONVENTIONS,
         "manifests": MANIFESTS,
+        "code": CODE,
     }
     report = replay(binary, {"index": sample})["index"]
     assert report["wanted"] == [p for p in PATHS if indexer._should_index(p, EXCLUDE)]
@@ -352,6 +386,10 @@ def test_indexing_matches_python(binary):  # noqa: F811
             found, expected = (sorted(rows, key=lambda p: p["name"]) for rows in (found, expected))
         assert found == expected, path
         assert bool(found) == (is_manifest(path) and len(content) > 2), path
+    for (language, code), found in zip(CODE, report["symbols"], strict=True):
+        python = [(s.name, s.start_line, s.end_line) for s in extract_symbols(code, language)]
+        assert [(s["name"], s["start"], s["end"]) for s in found] == python, language
+        assert python or language in ("", "css")
     assert report["conventions"] == [extract_conventions(files) for files in CONVENTIONS]
 
 

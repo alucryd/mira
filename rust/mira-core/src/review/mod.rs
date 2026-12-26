@@ -1,5 +1,6 @@
 //! Transport-independent first review pass. The caller supplies a model
 //! transport and owns the future for the entire review.
+mod context;
 mod critique;
 mod diagram;
 mod diff;
@@ -10,10 +11,12 @@ pub(crate) mod packages;
 mod prompt;
 mod secrets;
 mod select;
+pub mod symbols;
 pub mod talk;
 pub mod verify;
 
 use crate::confidence::Severity;
+pub use context::{Dependent, Entry, Nearby};
 pub use critique::Critic;
 pub use diagram::diagram;
 pub use findings::{Comment, KeyIssue, review_object, without_thoughts};
@@ -96,6 +99,9 @@ pub struct Review {
     pub focus_only_on_problems: bool,
     /// Grade each finding in a second model call and drop unsupported ones.
     pub self_critique: bool,
+    /// Add what the code index knows about the changed files.
+    pub code_context: bool,
+    pub context_token_budget: usize,
     /// Read the diff once more, looking for vulnerabilities.
     pub security_pass: bool,
     /// Look for hardcoded credentials, without a model.
@@ -121,6 +127,8 @@ impl Default for Review {
             include_summary: true,
             focus_only_on_problems: false,
             self_critique: true,
+            code_context: true,
+            context_token_budget: 8000,
             security_pass: true,
             secrets_scan: true,
             dependency_overlap: true,
@@ -173,6 +181,9 @@ pub struct Config {
     /// Rules written by the team.
     #[serde(skip)]
     pub custom_rules: Vec<Rule>,
+    /// Taken from the repository's documentation for contributors.
+    #[serde(skip)]
+    pub conventions: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -194,6 +205,7 @@ impl Default for Config {
             only_paths: None,
             learned_rules: vec![],
             custom_rules: vec![],
+            conventions: String::new(),
         }
     }
 }
@@ -228,6 +240,8 @@ pub struct Plan {
     manifests: Vec<diff::File>,
     /// Names the repository already depends on.
     packages: Vec<String>,
+    /// What the index knows about the changed files.
+    context: String,
     /// Findings made without a model.
     scanned: Vec<Comment>,
     all: Vec<String>,
@@ -329,6 +343,7 @@ impl Plan {
             security,
             manifests,
             packages: vec![],
+            context: String::new(),
             scanned,
             all,
             selected,
@@ -366,6 +381,19 @@ impl Plan {
         self.packages = names;
     }
 
+    /// Files whose surroundings the review could use.
+    pub fn changed(&self) -> &[String] {
+        if self.config.review.code_context && self.skip_reason.is_none() {
+            &self.selected
+        } else {
+            &[]
+        }
+    }
+
+    pub fn set_context(&mut self, nearby: &Nearby, sources: &[(String, String)]) {
+        self.context = nearby.text(sources, self.config.review.context_token_budget);
+    }
+
     /// The files of each request, in request order.
     fn batches(&self) -> impl Iterator<Item = (Pass, &[diff::File])> {
         let review = self.chunks.iter().map(|f| (Pass::Review, f.as_slice()));
@@ -381,7 +409,7 @@ impl Plan {
     ) -> impl ExactSizeIterator<Item = Result<Vec<Message>, &'static str>> + '_ {
         let batches: Vec<_> = self.batches().collect();
         batches.into_iter().map(|(pass, files)| match pass {
-            Pass::Review => prompt::messages(files, &self.config),
+            Pass::Review => prompt::messages(files, &self.context, &self.config),
             Pass::Security => prompt::security(files, &self.config),
             Pass::Dependency => prompt::dependency(files, &self.packages, &self.config),
         })

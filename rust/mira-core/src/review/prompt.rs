@@ -1,5 +1,6 @@
 use super::{
     Config, DATA, Message,
+    context::shorten,
     diff::{Change, File},
     instruct,
 };
@@ -138,12 +139,41 @@ pub(super) fn redact(text: &str) -> String {
         .into_owned()
 }
 
-pub(super) fn messages(files: &[File], config: &Config) -> Result<Vec<Message>, &'static str> {
+/// Tokens for the output format, which the caller adds.
+const OUTPUT: usize = 100;
+
+/// `context` is what the index knows. It only takes the room that is left, as
+/// a small local model would refuse a larger request.
+pub(super) fn messages(
+    files: &[File],
+    context: &str,
+    config: &Config,
+) -> Result<Vec<Message>, &'static str> {
+    if context.is_empty() {
+        return review(files, None, config);
+    }
+    // The instructions are longer with a context.
+    let messages = review(files, Some(""), config)?;
+    let used: usize = messages.iter().map(|m| m.content.chars().count()).sum();
+    let limit = config.llm.max_context_tokens.saturating_sub(OUTPUT);
+    match shorten(context, limit.saturating_mul(4).saturating_sub(used)) {
+        context if context.is_empty() => review(files, None, config),
+        context => review(files, Some(&context), config),
+    }
+}
+
+fn review(
+    files: &[File],
+    context: Option<&str>,
+    config: &Config,
+) -> Result<Vec<Message>, &'static str> {
     let paths: Vec<_> = files.iter().map(|f| &f.path).collect();
     let rendered = REVIEW
         .get_template("review")
         .unwrap()
         .render(context!(
+            has_code_context=>context.is_some(),
+            team_conventions=>config.conventions,
             file_paths=>paths,
             confidence_threshold=>format!("{:?}",config.filter.confidence_threshold),
             max_comments=>config.filter.max_comments,
@@ -156,7 +186,13 @@ pub(super) fn messages(files: &[File], config: &Config) -> Result<Vec<Message>, 
             custom_rules=>config.custom_rules,
         ))
         .map_err(|_| "could not render review prompt")?;
-    Ok(assemble(&rendered, files, config))
+    let mut messages = assemble(&rendered, files, config);
+    if let Some(context) = context
+        && let Some(user) = messages.iter_mut().find(|m| m.role == "user")
+    {
+        user.content = format!("{}\n\n{}", redact(context), user.content);
+    }
+    Ok(messages)
 }
 
 pub(super) fn security(files: &[File], config: &Config) -> Result<Vec<Message>, &'static str> {

@@ -1,7 +1,7 @@
 //! Serialize webhook decisions and worker completions. A cancellation is only
 //! a request to stop. Capacity is returned when JoinSet confirms cleanup.
 use crate::{
-    Result, Shared, command,
+    Result, Shared, command, context,
     delivery::{Check, Delivery, Receipt, Review},
     github::{State, Target},
     indexing::Job as Indexing,
@@ -444,12 +444,24 @@ async fn analyze(
             }
         }
     }
+    if let Some(store) = &shared.store {
+        match store.conventions(pr).await {
+            Ok(text) => cfg.conventions = text,
+            Err(reason) => {
+                eprintln!(
+                    "Mira conventions not loaded for {}#{}: {reason}",
+                    pr.repo, pr.number
+                )
+            }
+        }
+    }
     cfg.title = state.title.clone();
     let description = walkthrough::authored(state.body.as_deref().unwrap_or_default());
     cfg.description = description.clone();
     cfg.only_paths = only;
     cfg.bot_name = shared.bot.clone();
     let mut plan = Plan::prepare(&diff, cfg, |s| s.chars().count() / 4)?;
+    context::add(shared, target, &mut plan).await;
     vulnerabilities::check(shared, target, &mut plan).await;
     if plan.asks_about_dependencies()
         && let Some(store) = &shared.store
