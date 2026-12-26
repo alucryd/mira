@@ -222,6 +222,12 @@ class Services(BaseHTTPRequestHandler):
             sim.lookups.append(body["queries"])
             found = [sim.vulnerable.get(q["package"]["name"], []) for q in body["queries"]]
             results = [{"vulns": [{"id": i} for i in ids]} if ids else {} for ids in found]
+            for query, result, ids in zip(body["queries"], results, found, strict=True):
+                if sim.paged and len(ids) > 1:  # One on each page.
+                    page = int(query.get("page_token", 0))
+                    result["vulns"] = [{"id": ids[page]}]
+                    if page + 1 < len(ids):
+                        result["next_page_token"] = str(page + 1)
             return self.send(sim.osv_status, {"results": results})
         if self.path != "/v1/chat/completions":
             sim.unexpected.append(self.path)
@@ -258,6 +264,7 @@ class Simulation:
         self.vulnerable = {}
         self.advisories = {}
         self.osv_status = 200
+        self.paged = False
         self.resolved = []
         self.unresolvable = set()
         self.threads = []
@@ -419,8 +426,11 @@ def serve(mira, tmp_path):
         pages=None,
         mcp=None,
         index=None,
+        interval=None,
+        **state,
     ):
         sim = Simulation()
+        vars(sim).update(state)  # For what the server asks as soon as it starts.
         with ThreadingHTTPServer(("127.0.0.1", 0), Services) as http:
             http.sim = sim
             threading.Thread(target=http.serve_forever, args=(0.02,), daemon=True).start()
@@ -476,6 +486,8 @@ def serve(mira, tmp_path):
                 env["DATABASE_URL"] = database
             if pages:
                 env["MIRA_UI_DIST"] = str(pages)
+            if interval is not None:
+                env["MIRA_VULN_POLL_INTERVAL"] = str(interval)
             if mcp:
                 env["MIRA_MCP"] = mcp
             args = [mira, "serve", "--port", "0", "--github-api-url", api, "--osv-api-url", api]

@@ -40,6 +40,10 @@ enum Command {
         github_api_url: String,
         #[arg(long, default_value = "https://api.osv.dev")]
         osv_api_url: String,
+        /// Seconds between vulnerability scans of all indexed packages, or 0 for none.
+        /// They need --publish and DATABASE_URL.
+        #[arg(long, env = "MIRA_VULN_POLL_INTERVAL", default_value_t = 3600)]
+        scan_interval: u64,
         /// Include private review text in the local JSON output.
         #[arg(long)]
         show_findings: bool,
@@ -107,6 +111,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
             bot_name,
             github_api_url,
             osv_api_url,
+            scan_interval,
             show_findings,
             publish,
             database_url,
@@ -124,6 +129,7 @@ fn run(command: Command) -> Result<ExitCode, &'static str> {
                 bot_name,
                 github_api_url,
                 osv_api_url,
+                scan_interval,
                 show_findings,
                 publish,
                 database_url,

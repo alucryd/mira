@@ -313,6 +313,10 @@ impl Run {
         store
             .save_packages(repo, &manifests, all.then_some(&listed))
             .await?;
+        if all || !manifests.is_empty() {
+            // Fails if scans are turned off.
+            let _ = self.shared.scans.send(repo.clone());
+        }
 
         let mut files = vec![];
         let same = |path: &str, content: &str| {

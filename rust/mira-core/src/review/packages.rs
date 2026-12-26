@@ -14,6 +14,10 @@ pub(crate) fn regex(source: &str) -> Regex {
 
 pub(crate) static NPM_NAME: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^(@[A-Za-z0-9_~-][A-Za-z0-9._~-]*/)?[A-Za-z0-9~-][A-Za-z0-9._~-]*$"));
+/// One version, not a tag, range, URL or alias.
+pub(crate) static NPM_VERSION: LazyLock<Regex> = LazyLock::new(|| {
+    regex(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+});
 /// "1.2.3" also accepts later releases, so only "=1.2.3" names a crate's version.
 pub(crate) static EXACT: LazyLock<Regex> =
     LazyLock::new(|| regex(r"^=\s*\d+\.\d+\.\d+[0-9A-Za-z.+-]*$"));
@@ -46,9 +50,6 @@ pub(crate) fn entries<'a>(
 
 fn npm(data: &Value) -> Vec<Declared> {
     // Only exact versions. Tags, ranges, URLs and aliases do not name one.
-    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
-        regex(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
-    });
     [
         "dependencies",
         "devDependencies",
@@ -62,7 +63,7 @@ fn npm(data: &Value) -> Vec<Declared> {
         name.len() <= 214
             && NPM_NAME.is_match(name)
             && version.len() <= 256
-            && VERSION.is_match(version)
+            && NPM_VERSION.is_match(version)
     })
     .map(|(name, version)| Declared {
         ecosystem: "npm",
@@ -251,7 +252,7 @@ fn mentions(line: &str, text: &str) -> bool {
 }
 
 /// The version to look up, without operators or further conditions.
-fn lowest(requirement: &str) -> &str {
+pub(crate) fn lowest(requirement: &str) -> &str {
     requirement
         .trim_start_matches(['^', '~', '=', '<', '>', '!'])
         .trim_start()
@@ -368,7 +369,7 @@ fn score(text: &str) -> Option<f64> {
     Some(((total * 100_000.0).round() / 10_000.0).ceil() / 10.0)
 }
 
-fn rating(advisory: &Value) -> String {
+pub(crate) fn rating(advisory: &Value) -> String {
     if let Some(label) = advisory["database_specific"]["severity"].as_str()
         && !label.is_empty()
     {
@@ -385,7 +386,7 @@ fn rating(advisory: &Value) -> String {
     .into()
 }
 
-fn link(advisory: &Value) -> String {
+pub(crate) fn link(advisory: &Value) -> String {
     let id = advisory["id"].as_str().unwrap_or_default();
     let references = advisory["references"].as_array();
     let references = || references.into_iter().flatten();
@@ -398,7 +399,7 @@ fn link(advisory: &Value) -> String {
 }
 
 /// The first few releases with a fix.
-fn fixes(advisory: &Value) -> Vec<&str> {
+pub(crate) fn fixes(advisory: &Value) -> Vec<&str> {
     let mut found = vec![];
     for affected in advisory["affected"].as_array().into_iter().flatten() {
         for range in affected["ranges"].as_array().into_iter().flatten() {

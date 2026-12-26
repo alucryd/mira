@@ -57,6 +57,8 @@ pub struct Options {
     pub bot_name: String,
     pub github_api_url: String,
     pub osv_api_url: String,
+    /// Seconds between vulnerability scans, or zero for none.
+    pub scan_interval: u64,
     pub show_findings: bool,
     pub publish: bool,
     pub database_url: Option<String>,
@@ -93,6 +95,8 @@ struct Shared {
     events: broadcast::Sender<(&'static str, String)>,
     github: github::Github,
     osv: vulnerabilities::Osv,
+    /// Repositories whose packages may have changed.
+    scans: mpsc::UnboundedSender<String>,
     show_findings: bool,
     publish: bool,
 }
@@ -214,7 +218,9 @@ async fn listen(options: Options) -> Result<()> {
         }
     }
     let (tx, rx) = mpsc::channel(256);
+    let (scans, indexed) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
+        scans,
         store,
         answering: Semaphore::new(1),
         indexing: Semaphore::new(1),
@@ -268,6 +274,10 @@ async fn listen(options: Options) -> Result<()> {
             .local_addr()
             .map_err(|_| "invalid listen address")?
     );
+    if options.publish && options.scan_interval > 0 {
+        let every = Duration::from_secs(options.scan_interval);
+        tokio::spawn(vulnerabilities::watch(shared.clone(), indexed, every));
+    }
     let (stop, shutdown) = oneshot::channel();
     let dispatcher = tokio::spawn(dispatch::serve(shared, tx, rx, shutdown));
     // Cancel reviews as soon as shutdown starts. Waiting for HTTP to drain first

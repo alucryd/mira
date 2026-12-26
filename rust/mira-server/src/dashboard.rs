@@ -2,6 +2,7 @@
 use crate::{
     Result, Shared, admin, indexing, insights, installs, links, pages, rules,
     store::{Store, User},
+    vulnerabilities,
 };
 use axum::{
     Extension, Json, Router,
@@ -481,6 +482,7 @@ pub(crate) fn api(app: App) -> Router {
         .merge(indexing::routes())
         .merge(installs::routes())
         .merge(links::routes())
+        .merge(vulnerabilities::routes())
         .route_layer(from_fn_with_state(app.clone(), signed_in))
         .route("/api/auth/login", post(login))
         .with_state(app)

@@ -328,6 +328,23 @@ local model therefore stay within the limit, though they **get longer and slower
 walkthrough do not get this context. If the index cannot be read, the review runs
 without it and stderr says so.
 
+### Scan indexed packages for vulnerabilities
+
+With `--publish` and `DATABASE_URL`, Mira looks up the packages of every indexed
+repository on [OSV.dev](https://osv.dev) at startup, every hour, and for one repository
+after its manifests changed. The dashboard's vulnerability pages show the result.
+
+- As in Python, **the names and versions of all these packages leave your network**, except
+  those an npm or Cargo file marks as coming from elsewhere. Set
+  `MIRA_VULN_POLL_INTERVAL=0` to turn scans off, or to another number of seconds.
+  `review.osv_scan` only controls [the lookup in reviews](#vulnerability-lookup).
+- The version in a lockfile counts, not the range in the manifest. Without a lockfile, Mira
+  looks up the version in the range, which can report a vulnerability you do not have.
+- Alerts disappear when the version is no longer used or OSV.dev no longer lists it. If a
+  lookup fails, they stay and stderr says that the scan is incomplete.
+- Several lockfiles in one repository all count. Python reads one of them outside npm, so
+  running both servers can make these alerts come and go.
+
 ### Index repositories from the dashboard
 
 This needs `--publish` too. Without it, indexing stays with Python and the dashboard
@@ -389,8 +406,7 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - With `--publish`, webhooks that Rust skips are listed under skipped webhooks with
   the same reasons as in Python.
 - Everything else under `/api/` answers 501. The pages do not
-  always show that as an error. **They can look empty**, as if there were no
-  vulnerabilities.
+  always show that as an error. **They can look empty.**
 - Without `MIRA_UI_DIST` the server only takes webhooks, so an existing deployment
   does not start to offer a sign-in page. Unlike Python, it does not look for the
   pages elsewhere.

@@ -34,7 +34,9 @@ fn fits(parts: &[&str]) -> bool {
 }
 
 /// Rows of the same table, as one list per column.
-fn columns<const N: usize>(rows: impl IntoIterator<Item = [String; N]>) -> [Vec<String>; N] {
+pub(crate) fn columns<const N: usize>(
+    rows: impl IntoIterator<Item = [String; N]>,
+) -> [Vec<String>; N] {
     let mut columns = [const { Vec::new() }; N];
     for row in rows {
         for (column, value) in columns.iter_mut().zip(row) {
