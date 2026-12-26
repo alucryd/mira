@@ -26,7 +26,7 @@ pub use packages::Package;
 pub use prompt::{ChangedFile, release_notes, summarize};
 pub(crate) use prompt::{REVIEW, language};
 pub(crate) use select::globs;
-pub use select::{is_lockfile, is_manifest};
+pub use select::{is_lockfile, is_manifest, lockfiles};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;

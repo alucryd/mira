@@ -315,8 +315,11 @@ repositories without an index, and tools to read and search the repository
    private crates are not sent, long answers are read to the end, alerts go away with a
    repository's last manifest, and repositories off the dashboard's list are left out.
 
-Then port the search for packages across repositories, contributor backfill and the
-learning loop. Match learning
+10. **Done.** Search packages across repositories, compared with Python in
+    `compat/test_scans.py`. Intentional differences: `_` and `%` are not wildcards, and
+    repositories off the dashboard's list are left out.
+
+Then port contributor backfill and the learning loop. Match learning
 feedback by comment text. Verify incremental indexing against full rebuilds on
 small fixture repositories. Preserve outgoing webhook payloads, retries and
 destination restrictions for completion, failure, high severity and indexing.

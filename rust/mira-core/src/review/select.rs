@@ -46,9 +46,14 @@ fn priority(file: &File) -> i32 {
     risk * 250 + change + file.changes().min(250) as i32
 }
 
+/// Matches the paths of files that hold resolved package versions, also in SQL.
+pub fn lockfiles() -> &'static str {
+    &DATA.lockfile
+}
+
 /// Whether a file holds resolved package versions.
 pub fn is_lockfile(path: &str) -> bool {
-    static LOCKFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(&DATA.lockfile).unwrap());
+    static LOCKFILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(lockfiles()).unwrap());
     LOCKFILE.is_match(path)
 }
 

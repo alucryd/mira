@@ -1,5 +1,5 @@
 //! Look up packages on OSV.dev: those a pull request adds, and regularly all that
-//! indexed repositories use. Sends names and versions.
+//! indexed repositories use. Sends names and versions. Also finds who uses a package.
 use crate::{
     Result, Shared, base_url,
     dashboard::{App, Reply, store},
@@ -17,7 +17,7 @@ use axum::{
 };
 use mira_core::{
     alerts::{Alert, Listed, installed},
-    review::Plan,
+    review::{Plan, lockfiles},
 };
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Deserialize;
@@ -398,8 +398,44 @@ async fn summary(State(app): State<App>) -> Reply {
     Ok(Json(found).into_response())
 }
 
+#[derive(Deserialize)]
+struct Search {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    kind: String,
+    is_dev: Option<bool>,
+    limit: Option<i64>,
+}
+
+/// One row for each package of a repository, from a lockfile if one matches.
+async fn search(State(app): State<App>, Query(wanted): Query<Search>) -> Reply {
+    let rows = query_scalar::<_, Value>(concat!(
+        registered!(),
+        "SELECT jsonb_build_object('owner', shown, 'repo', repo, 'name', name, 'kind', kind, \
+         'version', version, 'file_path', file_path, 'is_dev', is_dev<>0) FROM (\
+         SELECT DISTINCT ON (shown, repo, kind, LOWER(p.name)) shown, p.* \
+         FROM package_manifests p JOIN registered r ON owner=stored AND repo=r.name \
+         WHERE strpos(LOWER(p.name), LOWER($1)) > 0 AND strpos(LOWER(version), LOWER($2)) > 0 \
+         AND ($3='' OR kind=$3) AND ($4::bool IS NULL OR (is_dev<>0)=$4) \
+         ORDER BY shown, repo, kind, LOWER(p.name), file_path ~ $5 DESC, id) found \
+         ORDER BY LOWER(name), owner, repo, kind LIMIT $6"
+    ))
+    .bind(text(&wanted.name))
+    .bind(text(&wanted.version))
+    .bind(text(&wanted.kind))
+    .bind(wanted.is_dev)
+    .bind(lockfiles())
+    .bind(wanted.limit.unwrap_or(500).clamp(1, 2000));
+    let rows = read(rows.fetch_all(&store(&app)?.pool)).await?;
+    Ok(Json(rows).into_response())
+}
+
 pub(crate) fn routes() -> Router<App> {
     Router::new()
         .route("/api/vulnerabilities", get(list))
         .route("/api/vulnerabilities/summary", get(summary))
+        .route("/api/packages/search", get(search))
 }

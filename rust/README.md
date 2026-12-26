@@ -371,8 +371,7 @@ does not offer it.
 The Rust server can serve the built dashboard, sign people in and show
 repositories, reviews, activity, statistics and reviewers. Admins can change
 settings, models, rules and branch policies, index repositories and edit relationships.
-**Packages across repositories and outgoing webhooks do not work yet.** Keep the
-Python server running for them. Set
+**Outgoing webhooks do not work yet.** Keep the Python server running for them. Set
 `MIRA_UI_DIST` to the built pages and `DATABASE_URL` to the shared database.
 
 ```bash
@@ -394,6 +393,8 @@ MIRA_UI_DIST=ui/mira/dist rust/target/release/mira serve --config /path/to/previ
 - The API style can be saved for Python, but Rust always uses Chat Completions.
 - The list of models comes from `{llm.base_url}/models`. If that fails, Mira offers
   the models it knows.
+- The packages page finds repositories by package and version. Unlike in Python, `_`
+  and `%` stand for themselves.
 - Relationships and the blast radius are found like in Python. **Links that admins
   confirm, dismiss or add are not shared with Python**, which keeps them in
   `_relationships.db`. Enter them again in Rust. No page brings back a dismissed link, but

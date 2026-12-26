@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from contextlib import contextmanager
 
 import pytest
 from fastapi import FastAPI
@@ -199,28 +200,42 @@ def test_scans_can_be_turned_off(serve, org, off):  # noqa: F811
         assert not sim.lookups
 
 
-def test_pages_answer_like_python(serve, org, pages, monkeypatch):  # noqa: F811
-    url, app, add = org
+@pytest.fixture
+def both(serve, org, pages, monkeypatch):  # noqa: F811
+    """Signs in to both servers' dashboards."""
+    url, app, _ = org
     from mira.dashboard import api
 
     monkeypatch.setattr(api, "_app_db", app)
+    server = FastAPI()
+    server.add_middleware(AuthMiddleware, db=app)
+    server.include_router(create_auth_router(app))
+    server.include_router(api.router)
+
+    @contextmanager
+    def connect():
+        with (
+            serve(database=url, pages=pages) as sim,
+            rust_client(sim)() as rust,
+            TestClient(server) as python,
+        ):
+            for path in ("/api/vulnerabilities", "/api/packages/search"):
+                assert rust.get(path).status_code == 401
+            sign_in(rust), sign_in(python)
+            yield rust, python
+
+    return connect
+
+
+def test_pages_answer_like_python(org, both):
+    _, app, add = org
     stores = [add("demo", "repo"), add("group/sub", "app", platform="gitlab")]
     for i, severity in enumerate(
         ("low", "critical", "odd", "unknown", "total", "moderate", "high")
     ):
         found = [{"cve_id": f"CVE-{i}", "summary": "é", "severity": severity, "fixed_in": "2"}]
         stores[i % 2].replace_vulnerabilities_for_package(f"P{i}", "npm", "1", found)
-    server = FastAPI()
-    server.add_middleware(AuthMiddleware, db=app)
-    server.include_router(create_auth_router(app))
-    server.include_router(api.router)
-    with (
-        serve(database=url, pages=pages) as sim,
-        rust_client(sim)() as rust,
-        TestClient(server) as python,
-    ):
-        assert rust.get("/api/vulnerabilities").status_code == 401
-        sign_in(rust), sign_in(python)
+    with both() as (rust, python):
         for path in ("", "?limit=3", "?limit=0", "/summary"):
             ours, theirs = (c.get(f"/api/vulnerabilities{path}") for c in (rust, python))
             assert (ours.status_code, ours.json()) == (theirs.status_code, theirs.json())
@@ -229,3 +244,51 @@ def test_pages_answer_like_python(serve, org, pages, monkeypatch):  # noqa: F811
         app._exec("DELETE FROM repos WHERE platform='gitlab'")
         assert {r["repo"] for r in rust.get("/api/vulnerabilities").json()} == {"repo"}
         assert rust.get("/api/vulnerabilities/summary").json()["total"] == 4
+
+
+def test_package_search_answers_like_python(org, both):
+    _, app, add = org
+    rows = [
+        ("package.json", "npm", "React", "^1.0.0"),
+        ("package-lock.json", "npm", "react", "1.2.0"),
+        ("web/uv.lock", "pip", "react", "3.0"),
+        ("requirements.txt", "pip", "my_pkg", "==1.0"),
+        ("requirements.txt", "pip", "my-pkg", "==2.0"),
+        ("Dockerfile", "docker", "python", "3.12-slim"),
+    ]
+    store = add("demo", "repo", *rows)
+    dev = {"name": "ruff", "kind": "pip", "version": "0.9", "file_path": "dev.txt", "is_dev": True}
+    store.replace_manifest_packages("dev.txt", [dev])
+    add("demo", "other", *rows[:1])
+    add("group/sub", "app", *rows[1:3], platform="gitlab")
+    # The same name on two platforms counts once.
+    add("demo", "repo", *rows[1:2], platform="gitlab")
+    with both() as (rust, python):
+
+        def search(client, **params):
+            answer = client.get("/api/packages/search", params=params)
+            assert answer.status_code == 200
+            return [dict(sorted(row.items())) for row in answer.json()]
+
+        for params in (
+            {},
+            {"name": "REA"},
+            {"name": "react", "version": "^1"},
+            {"name": "react", "kind": "npm", "is_dev": "false"},
+            {"is_dev": "true"},
+            {"version": "SLIM"},
+            {"name": "", "kind": "", "version": ""},
+            {"name": "nothing"},
+            {"limit": 0},
+            {"limit": 9999},
+        ):
+            ours, theirs = search(rust, **params), search(python, **params)
+            assert sorted(ours, key=str) == sorted(theirs, key=str), params
+            order = [(r["name"].lower(), r["owner"], r["repo"]) for r in ours]
+            assert order == [(r["name"].lower(), r["owner"], r["repo"]) for r in theirs], params
+        assert [r["version"] for r in search(rust, name="react", kind="npm")].count("1.2.0") == 2
+        # Unlike Python, `_` and `%` stand for themselves.
+        assert [r["name"] for r in search(rust, name="my_pkg")] == ["my_pkg"]
+        assert not search(rust, name="%")
+        app._exec("DELETE FROM repos WHERE owner='group/sub'")
+        assert "app" not in {r["repo"] for r in search(rust)}
